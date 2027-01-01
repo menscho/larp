@@ -1,9 +1,9 @@
 //! Turn a register program into x64 machine code without an external compiler.
 //!
 //! Callees normally precede callers so we know which registers a call
-//! changes. Only calls inside a cycle assume the worst. Allocate disjoint live
-//! segments together, with saves around cold calls when that keeps a hot value
-//! out of the frame.
+//! changes. Only calls inside a cycle assume the worst. Allocate disjoint
+//! live segments together, with saves around cold calls when that keeps a
+//! hot value out of the frame.
 use super::asm::*;
 use super::build::system::Sys;
 use super::*;
