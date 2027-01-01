@@ -1097,3 +1097,56 @@ pub(super) fn traps(
     }
     Some(texts)
 }
+
+pub(super) fn object<'a>(
+    m: &'a Module,
+    code: Vec<u8>,
+    relocs: Vec<crate::link::Reloc>,
+    consts: Vec<u8>,
+    texts: Vec<u8>,
+    area: u32,
+    symbols: Vec<&'static str>,
+) -> crate::link::Object<'a> {
+    use crate::link::{self, Object, Section, Symbol};
+    let mut object = Object::default();
+    let mut code = Section::new(link::TEXT, code, 16);
+    code.relocs = relocs;
+    let zero = |size: u32| {
+        let mut s = Section::new(link::BSS, Vec::new(), 32);
+        s.size = size;
+        s
+    };
+    let sections = [
+        code,
+        Section::new(link::RDATA, &m.data[..], 16),
+        zero(m.storage),
+        Section::new(link::RDATA, consts, 8),
+        Section::new(link::RDATA, texts, 1),
+        zero(8 * area),
+    ];
+    object.sections.extend(sections);
+    // The fixed symbols name the sections after the code.
+    for k in 0..CODE {
+        object.symbols.push(Symbol {
+            name: "",
+            section: Some(k + 1),
+            value: 0,
+            public: false,
+        });
+    }
+    object.symbols.push(Symbol {
+        name: "",
+        section: Some(0),
+        value: 0,
+        public: false,
+    });
+    for name in symbols {
+        object.symbols.push(Symbol {
+            name,
+            section: None,
+            value: 0,
+            public: true,
+        });
+    }
+    object
+}

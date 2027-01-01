@@ -2,7 +2,7 @@
 use super::asm::*;
 use super::build::system::Sys;
 use super::*;
-use crate::link::{self, Object, Section, Symbol};
+use crate::link::{self, Object};
 static HOST: &[u8] = include_bytes!("host.obj");
 
 const INT_ARGS: [u8; 7] = [RCX, RDX, 8, 9, 10, 11, RAX];
@@ -1713,46 +1713,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
 
     g.a.finish(CODE);
-    let mut object = Object::default();
-    let mut code = Section::new(link::TEXT, g.a.code, 16);
-    code.relocs = g.a.relocs;
-    let zero = |size: u32| {
-        let mut s = Section::new(link::BSS, Vec::new(), 32);
-        s.size = size;
-        s
-    };
-    let sections = [
-        code,
-        Section::new(link::RDATA, &m.data[..], 16),
-        zero(m.storage),
-        Section::new(link::RDATA, g.consts, 8),
-        Section::new(link::RDATA, texts, 1),
-        zero(8 * g.area),
-    ];
-    object.sections.extend(sections);
-    // The fixed symbols name the sections after the code.
-    for k in 0..CODE {
-        object.symbols.push(Symbol {
-            name: "",
-            section: Some(k + 1),
-            value: 0,
-            public: false,
-        });
-    }
-    object.symbols.push(Symbol {
-        name: "",
-        section: Some(0),
-        value: 0,
-        public: false,
-    });
-    for name in g.symbols {
-        object.symbols.push(Symbol {
-            name,
-            section: None,
-            value: 0,
-            public: true,
-        });
-    }
+    let mut object = object(m, g.a.code, g.a.relocs, g.consts, texts, g.area, g.symbols);
     object.entry(entry_end, 40);
     let (host, entry) = if config.linux {
         (&include_bytes!("linux.obj")[..], "linux_start")

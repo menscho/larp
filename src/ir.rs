@@ -5,6 +5,8 @@
 //! unsigned types and bool, sign-extended for signed types. Floats are bits.
 use crate::types::*;
 
+#[cfg(test)]
+mod arm64;
 mod asm;
 pub mod build;
 pub mod eval;
