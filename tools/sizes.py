@@ -1,8 +1,8 @@
-"""Compare Windows PE sizes and process cycles with empty stdin.
+"""Compare Windows PE sizes and process cycles with Clang, from the pinned Larp 0.6.
 
     python tools/sizes.py --json bench/sizes.json
 
-Console cycles include all work through exit (including fixed workloads like
+Runs get empty stdin. Console cycles include all work through exit (including fixed workloads like
 sort). GUI programs run hidden until input idle, then receive WM_CLOSE.
 library.larp has no entry point and is compiled via imports.larp.
 """
@@ -17,6 +17,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))
+from codegen import reference
 from compare import LARP, get_cycles
 from race import pin
 from test_ui import callback, enum, owner, post, win, w
@@ -97,9 +98,9 @@ def main():
                 if src.name == "library.larp":
                     continue
                 paths = {}
-                for mode in ("fast", "cc"):
+                for mode, compiler in (("fast", LARP), ("cc", reference())):
                     dest = Path(tmp) / f"{folder}-{src.stem}-{mode}.exe"
-                    report = json.loads(sp.check_output([LARP, "build", src, "--backend", mode,
+                    report = json.loads(sp.check_output([compiler, "build", src, "--backend", mode,
                                                          "--opt", "speed", "--json", "--fresh", "-o", dest]))
                     assert report["backend"] == mode
                     paths[mode] = dest

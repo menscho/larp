@@ -6,11 +6,13 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 
 | Path | Role |
 | --- | --- |
+| `src/start.rs`, `src/main.rs` | Entry point of larp.exe, library root with the commands |
 | `src/syntax.rs` | Reader, spans, parenthesis hints |
 | `src/types.rs`, `src/records.rs`, `src/program.rs` | Signatures, records, effects, reachability, limits |
 | `src/lower.rs`, `src/lower/*` | The type checker. It also emits C for the old C route |
 | `src/ir.rs` | The register program: `Op`, `Host`, `Module`, and the arithmetic in `bin`, `un`, `cast` |
 | `src/ir/build.rs` | Checked syntax tree to IR |
+| `src/ir/opt.rs`, `src/ir/opt/*` | Optimizer on the register program, only for generated code |
 | `src/ir/eval.rs` | Evaluator for `eval`, `test`, `serve` |
 | `src/ir/x64.rs`, `src/ir/asm.rs`, `src/ir/jit.rs` | Own code generator, encoder, in-process run |
 | `src/ir/host.c`, `src/ir/host.obj` | Runtime services for the own generator, compiled ahead by `tools/host.py` and committed |

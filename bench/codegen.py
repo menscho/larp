@@ -1,4 +1,8 @@
-"""Code quality of Larp's own generator against the C route through Clang.
+"""Code quality of Larp's own generator against Clang.
+
+Larp 0.6 could still translate to C and compile it with Clang through Zig. The
+first run builds that version from the history into target/reference. It stays
+the reference, so results are comparable over time. It needs Zig on the path.
 
     python bench/codegen.py                     all programs, 7 rounds
     python bench/codegen.py chacha steps -r 21  some programs, more rounds
@@ -12,6 +16,7 @@ import argparse
 import json
 from math import exp, log
 from pathlib import Path
+import shutil
 from statistics import median
 import subprocess as sp
 import sys
@@ -24,6 +29,23 @@ KERNELS = {p.stem: p for p in sorted((ROOT / "bench/kernels").glob("*.larp"))}
 STREAMS = {k: ROOT / SOURCES[k] for k in ("steps", "steps_fast", "sieve", "sieve_fast", "sum", "sum_fast",
                                            "lines", "lines_fast", "sort", "words")}
 PROGRAMS = {**KERNELS, **STREAMS}
+COMMIT = "83e6318"
+
+
+def reference():
+    """Larp 0.6, shared by all checkouts of this repository on the computer."""
+    def git(*args, **kw):
+        return sp.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True, **kw).stdout.strip()
+    home = (ROOT / git("rev-parse", "--git-common-dir")).resolve().parent / "target/reference"
+    exe = home / "larp-0.6.exe"
+    if not exe.exists():
+        src = home / "src"
+        if not src.exists():
+            git("worktree", "add", "--detach", str(src), COMMIT)
+        sp.run(["cargo", "build", "--release", "--locked"], cwd=src, check=True)
+        shutil.copyfile(src / "target/release/larp.exe", exe)
+        git("worktree", "remove", "--force", str(src))
+    return exe
 
 
 def cached(name):
@@ -42,18 +64,20 @@ def main():
     cli.add_argument("programs", nargs="*", help=" ".join(PROGRAMS))
     cli.add_argument("-r", "--rounds", type=int, default=7)
     cli.add_argument("--cpu", type=int, default=4)
-    cli.add_argument("--flags", nargs="*", default=[], help="options for the C route, such as --native")
+    cli.add_argument("--flags", nargs="*", default=[], help="options for Clang, such as --native")
     cli.add_argument("--json", type=Path)
     opt = cli.parse_args()
     for name in opt.programs:
         if name not in PROGRAMS:
             cli.error(f"unknown program {name}")
     rows = {}
+    clang = reference()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         for name in opt.programs or PROGRAMS:
             exes = {"own": Path(folder) / f"{name}-own.exe", "clang": Path(folder) / f"{name}-clang.exe"}
-            for key, flags in (("own", ["--backend", "fast"]), ("clang", ["--backend", "cc", *opt.flags])):
-                sp.run([LARP, "build", PROGRAMS[name], "--fresh", "-o", exes[key], *flags], check=True,
+            for key, compiler, flags in (("own", LARP, ["--backend", "fast"]),
+                                         ("clang", clang, ["--backend", "cc", *opt.flags])):
+                sp.run([compiler, "build", PROGRAMS[name], "--fresh", "-o", exes[key], *flags], check=True,
                        stdin=sp.DEVNULL, stdout=sp.DEVNULL)
             if name in STREAMS:
                 path, want = cached(name)
