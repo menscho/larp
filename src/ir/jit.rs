@@ -1,6 +1,9 @@
 //! Run a linked image inside this process. The program ends the process.
 use crate::link::{BASE, Image, RDATA, TEXT};
-use std::ffi::{CString, c_void};
+use std::{
+    ffi::{CStr, CString, c_void},
+    num::NonZero,
+};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -8,6 +11,15 @@ unsafe extern "system" {
     fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn LoadLibraryExA(name: *const i8, file: isize, flags: u32) -> isize;
     fn GetProcAddress(library: isize, name: *const i8) -> usize;
+}
+
+/// The address of a system function. Searches the system directory only.
+pub fn symbol(dll: &CStr, name: &CStr) -> Option<NonZero<usize>> {
+    let library = unsafe { LoadLibraryExA(dll.as_ptr().cast(), 0, 0x800) };
+    if library == 0 {
+        return None;
+    }
+    NonZero::new(unsafe { GetProcAddress(library, name.as_ptr().cast()) })
 }
 
 /// Returns only when the image cannot be loaded. `command` replaces the
@@ -37,13 +49,7 @@ pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     }
     for (dll, name, at) in &image.imports {
         let (dll, name) = (CString::new(*dll).ok()?, CString::new(name.as_str()).ok()?);
-        // Search the system directory only.
-        let library = unsafe { LoadLibraryExA(dll.as_ptr().cast(), 0, 0x800) };
-        let f = unsafe { GetProcAddress(library, name.as_ptr().cast()) };
-        if library == 0 || f == 0 {
-            return None;
-        }
-        put(*at, f as u64);
+        put(*at, symbol(&dll, &name)?.get() as u64);
     }
     if let Some(at) = image.find("host_command") {
         put(at, command.as_ptr() as u64);

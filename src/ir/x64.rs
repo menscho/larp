@@ -1254,7 +1254,7 @@ impl Gen<'_> {
                     dead[k] = true;
                     continue;
                 }
-                let heavy = 8f32.powi(nest[k].min(8));
+                let heavy = (1u32 << (3 * nest[k].min(8))) as f32;
                 let at = 2 * k as u32 + 2;
                 writes(op, |r| {
                     let i = local(r);

@@ -5,11 +5,11 @@ use crate::{
     driver::io_error,
     failure,
     ir::eval,
+    json::{self, Map, Value, json},
     program::{self, Fact, Goal, Program},
     syntax::{self, Node, Result},
     types,
 };
-use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
 
 #[derive(Default)]
@@ -94,8 +94,8 @@ fn bad(text: impl Into<String>) -> syntax::Error {
 }
 
 /// A misspelled limit must not pass silently as an unlimited request.
-fn known(fields: &Map<String, Value>, allowed: &[&str], place: &str) -> Result<()> {
-    match fields.keys().find(|k| !allowed.contains(&k.as_str())) {
+fn known(fields: &Map, allowed: &[&str], place: &str) -> Result<()> {
+    match fields.keys().find(|k| !allowed.contains(k)) {
         Some(k) => Err(bad(format!(
             "unknown field '{k}' in {place}, use {}",
             allowed.join(", ")
@@ -171,7 +171,7 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
         let map = e.as_object().filter(|m| m.len() == 1);
         let (kind, value) = map
             .and_then(|m| m.iter().next())
-            .and_then(|(k, v)| Some((k.as_str(), v.as_str()?)))
+            .and_then(|(k, v)| Some((k, v.as_str()?)))
             .ok_or_else(|| {
                 bad("an edit is {\"put\":FORMS}, {\"drop\":NAME} or {\"script\":STATEMENTS}")
             })?;
@@ -560,7 +560,7 @@ fn compiled(forms: &[Node], doc: &mut Document, changed: Option<usize>) -> Resul
     let p = program::compile_inner(forms, goal, doc.budget, doc.storage, session)?;
     let mut r = p.report;
     if doc.emit {
-        r["c"] = Value::String(p.c);
+        r["c"] = Value::Text(p.c);
     }
     doc.facts = p.facts;
     r["source_bytes"] = json!(doc.source.len());
@@ -632,7 +632,7 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
         .ok_or_else(|| bad("unsupported operation, see spec.serve"))?;
     known(map, allowed, op)?;
     match op {
-        "spec" => return Ok(serde_json::from_str(crate::advisor::SPEC).unwrap()),
+        "spec" => return Ok(crate::advisor::spec()),
         "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
         "get" => {
             let Some(name) = req.get("name") else {
@@ -689,28 +689,30 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     Ok(report)
 }
 
-fn response(bytes: &[u8], encoded: &mut Vec<u8>, doc: &mut Document) {
-    let request = serde_json::from_slice::<Value>(bytes);
+fn response(bytes: &[u8], encoded: &mut String, doc: &mut Document) {
+    let request = std::str::from_utf8(bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|s| json::parse(s).map_err(|e| e.to_string()));
     let req = request.as_ref().ok();
     let src = req.and_then(|r| r["source"].as_str()).unwrap_or_default();
     let result = match &request {
         Ok(v) => inspect(v, src, doc),
-        Err(e) => Err(bad(e.to_string())),
+        Err(e) => Err(bad(e.as_str())),
     };
     let id = req.and_then(|r| r.get("id")).unwrap_or(&Value::Null);
     // Write the envelope directly, borrowing the id and moving no JSON trees.
-    encoded.extend_from_slice(b"{\"id\":");
-    serde_json::to_writer(&mut *encoded, id).expect("encode id");
+    encoded.push_str("{\"id\":");
+    id.write(encoded);
     match result {
         Ok(body) => {
-            encoded.extend_from_slice(b",\"ok\":true");
+            encoded.push_str(",\"ok\":true");
             if !body.is_null() {
-                encoded.extend_from_slice(b",\"result\":");
-                serde_json::to_writer(&mut *encoded, &body).expect("encode result");
+                encoded.push_str(",\"result\":");
+                body.write(encoded);
             }
         }
         Err(err) => {
-            encoded.extend_from_slice(b",\"ok\":false,\"diagnostics\":[");
+            encoded.push_str(",\"ok\":false,\"diagnostics\":[");
             let rejected = doc.rejected.take();
             let source = rejected.as_deref().unwrap_or(src);
             for (i, mut diag) in crate::diagnose::all(&err, source).into_iter().enumerate() {
@@ -721,14 +723,14 @@ fn response(bytes: &[u8], encoded: &mut Vec<u8>, doc: &mut Document) {
                     diag["text"] = json!(line(source, at));
                 }
                 if i > 0 {
-                    encoded.push(b',');
+                    encoded.push(',');
                 }
-                serde_json::to_writer(&mut *encoded, &diag).expect("encode diagnostic");
+                diag.write(encoded);
             }
-            encoded.push(b']');
+            encoded.push(']');
         }
     }
-    encoded.push(b'}');
+    encoded.push('}');
 }
 
 pub fn serve() -> Result<i32> {
@@ -738,7 +740,7 @@ pub fn serve() -> Result<i32> {
     // next read with pending responses, including on partial or malformed input.
     let mut output = io::BufWriter::new(io::stdout().lock());
     let mut line = Vec::new();
-    let mut encoded = Vec::new();
+    let mut encoded = String::new();
     let mut doc = Document::default();
     let mut overflow = false;
     loop {
@@ -765,10 +767,10 @@ pub fn serve() -> Result<i32> {
             } else if !line.is_empty() || !eof {
                 encoded.clear();
                 response(&line, &mut encoded, &mut doc);
-                encoded.push(b'\n');
-                output.write_all(&encoded).map_err(io_error)?;
+                encoded.push('\n');
+                output.write_all(encoded.as_bytes()).map_err(io_error)?;
                 if encoded.capacity() > 262144 {
-                    encoded = Vec::new();
+                    encoded = String::new();
                 }
             }
             line.clear();
