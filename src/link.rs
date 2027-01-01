@@ -171,14 +171,15 @@ const HEADERS: usize = 512;
 /// A relocated image. Positions are relative to its load address.
 pub struct Image {
     /// Position, contents, size in memory and flags of each part.
-    pub parts: Vec<(u32, Vec<u8>, u32, u32)>,
-    pub entry: u32,
+    parts: Vec<(u32, Vec<u8>, u32, u32)>,
+    entry: u32,
     /// The library, the function and the position of its pointer.
     pub imports: Vec<(&'static str, String, u32)>,
     /// Positions of absolute addresses.
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
 }
@@ -352,6 +353,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -368,6 +370,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         imports: table,
         absolute,
         directories,
+        #[cfg(all(windows, target_arch = "x86_64"))]
         names,
         size: end,
     })
@@ -552,9 +555,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

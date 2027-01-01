@@ -3,13 +3,9 @@ use crate::{
     failure,
     program::Program,
     syntax::{Error, Result},
+    temp::{Temp, sweep},
 };
-use std::{
-    env, fs,
-    io::{self, Write},
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{env, fs, io, path::Path, process::Command};
 
 pub fn io_error(e: io::Error) -> Error {
     failure("E_IO", e.to_string())
@@ -35,6 +31,7 @@ fn zig_path() -> std::ffi::OsString {
 /// the linker cover only plain console programs. None selects the full driver.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
+    use std::{io::Write, process::Stdio};
     let mut child = Command::new(zig)
         .args([
             "clang",
@@ -87,7 +84,6 @@ fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
 
 /// Machine code from the built-in generator. It covers console programs, and
 /// trades some speed of the result for a build without external tools.
-#[cfg(all(windows, target_arch = "x86_64"))]
 fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Module> {
     let no = |why: String| failure("E_BACKEND", format!("fast does not support {why}"));
     let m = match &p.module {
@@ -115,83 +111,15 @@ fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Mod
     Ok(m)
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::link::Image> {
+pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate::link::Image> {
     let m = module(p, opt)?;
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
         linux: opt.target == "linux-x64",
-        popcnt: here && std::arch::is_x86_feature_detected!("popcnt"),
+        popcnt,
     };
     crate::ir::x64::compile(m, &config)
         .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
-}
-
-/// Replace the output in one step, so that it is never partly written.
-fn publish(dir: &Path, dest: &Path, image: &[u8]) -> io::Result<()> {
-    let mut file = scratch().tempfile_in(dir)?;
-    file.write_all(image)?;
-    // A virus scanner or the last run can hold the old file for a moment.
-    let mut wait = 1;
-    loop {
-        match file.persist(dest) {
-            Ok(_) => return Ok(()),
-            Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32)) && wait < 200 => {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-                wait *= 2;
-                file = e.file;
-            }
-            Err(e) => return Err(e.error),
-        }
-    }
-}
-
-fn scratch() -> tempfile::Builder<'static, 'static> {
-    // The process id tells a later build whether the owner is gone.
-    static PREFIX: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!(".larp-{}-", std::process::id()));
-    let mut b = tempfile::Builder::new();
-    b.prefix(PREFIX.as_str());
-    b
-}
-
-/// Remove what an interrupted build left beside the output.
-fn sweep(dir: &Path) {
-    let Ok(items) = fs::read_dir(dir) else { return };
-    for item in items.flatten() {
-        let name = item.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(".larp-")?.split_once('-')?.0.parse().ok());
-        if owner.is_some_and(|pid| !alive(pid)) {
-            let _ = fs::remove_file(item.path()).or_else(|_| fs::remove_dir_all(item.path()));
-        }
-    }
-}
-
-#[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
-        fn CloseHandle(handle: isize) -> i32;
-    }
-    // SYNCHRONIZE only. A process that cannot be opened for lack of rights
-    // still exists, and error 87 says that there is none.
-    unsafe {
-        let handle = OpenProcess(0x10_0000, 0, pid);
-        if handle == 0 {
-            return io::Error::last_os_error().raw_os_error() != Some(87);
-        }
-        let running = WaitForSingleObject(handle, 0) != 0;
-        CloseHandle(handle);
-        running
-    }
-}
-#[cfg(not(windows))]
-fn alive(pid: u32) -> bool {
-    !cfg!(target_os = "linux") || Path::new(&format!("/proc/{pid}")).exists()
 }
 
 pub fn build(
@@ -316,9 +244,11 @@ pub fn build(
             "direct requires a closed Windows x64 constant-output program",
         ));
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    if fast && opt.backend == "fast" {
+        return Err(failure("E_BACKEND", "fast requires Windows x64"));
+    }
     let linux = opt.target == "linux-x64" && opt.backend == "auto";
-    #[cfg(all(windows, target_arch = "x86_64"))]
     let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
         module(p, opt)
             .ok()
@@ -328,7 +258,7 @@ pub fn build(
             Err(e) if opt.backend == "fast" => return Err(e),
             image => image.ok().map(|image| {
                 if linux {
-                    crate::elf::file(image)
+                    crate::elf::file(&image)
                 } else {
                     image.file(false)
                 }
@@ -337,11 +267,6 @@ pub fn build(
     } else {
         None
     };
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    if fast && opt.backend == "fast" {
-        return Err(failure("E_BACKEND", "fast requires Windows x64"));
-    }
-    #[cfg(all(windows, target_arch = "x86_64"))]
     let kind = if direct {
         "direct"
     } else if fast.is_some() {
@@ -364,31 +289,43 @@ pub fn build(
     fs::create_dir_all(dir).map_err(io_error)?;
     sweep(dir);
     #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        // A custom or native build, and anything beyond console services,
-        // takes the full driver.
+    let image = {
         let plain = windows && !native && !p.ui && p.features & WINDOWS == 0;
-        let image = if direct {
+        if direct {
             let (payload, status) = p.constant.as_ref().unwrap();
             Some(crate::direct::image(payload, *status))
-        } else if let Some(image) = fast {
-            Some(image)
-        } else if plain && env::var_os("LARP_ZIG").is_none() && env::var_os("ZIG_LIB_DIR").is_none()
+        } else if fast.is_none()
+            && plain
+            && env::var_os("LARP_ZIG").is_none()
+            && env::var_os("ZIG_LIB_DIR").is_none()
         {
             compile(p, Path::new(cc.get_program()), small)
         } else {
-            None
-        };
-        if let Some(image) = image {
-            publish(dir, dest, &image).map_err(io_error)?;
-            if let Some(index) = cache {
-                index.remember(&image);
-            }
-            return Ok((image.len() as u64, false, kind));
+            fast
         }
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let image = fast;
+    if let Some(image) = image {
+        let tmp = Temp::file(dir, &image).map_err(io_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Grant execute only where the umask allowed read access.
+            let mut perms = fs::metadata(tmp.path()).map_err(io_error)?.permissions();
+            let mode = perms.mode();
+            perms.set_mode(mode | ((mode & 0o444) >> 2));
+            fs::set_permissions(tmp.path(), perms).map_err(io_error)?;
+        }
+        tmp.persist(dest).map_err(io_error)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(index) = cache {
+            index.remember(&image);
+        }
+        return Ok((image.len() as u64, false, kind));
     }
     // Compile beside the destination, then atomically replace it only on success.
-    let tmp = scratch().tempdir_in(dir).map_err(io_error)?;
+    let tmp = Temp::folder(dir).map_err(io_error)?;
     let work = tmp.path().canonicalize().map_err(io_error)?;
     let src = work.join("unit.c");
     let exe = work.join(format!("unit{}", env::consts::EXE_SUFFIX));

@@ -1,5 +1,3 @@
-#![cfg(all(windows, target_arch = "x86_64"))]
-
 use std::{fs, process::Command};
 
 fn build(target: &str) -> Vec<u8> {
@@ -19,6 +17,13 @@ fn build(target: &str) -> Vec<u8> {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&dest).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0);
+        assert_eq!(mode & 0o111, (mode & 0o444) >> 2);
+    }
     fs::read(dest).unwrap()
 }
 

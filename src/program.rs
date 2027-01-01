@@ -1,10 +1,10 @@
 use crate::ir;
+use crate::json::{Value, json};
 use crate::lower::{Body, emit_batch, lower};
 use crate::memory::{HashMap, HashSet};
 use crate::storage::Layout;
 use crate::syntax::{Node, Result, Span};
 use crate::types::*;
-use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 #[derive(Default)]
