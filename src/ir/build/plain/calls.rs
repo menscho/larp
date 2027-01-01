@@ -316,7 +316,7 @@ impl<'a> Plain<'a> {
         let i = match self.instances.get(&key) {
             Some(i) => *i,
             None => {
-                let (_, def) = self.library[name].call()?;
+                let (_, def) = self.library[name].node().call()?;
                 let (params, body) = (def[1].list()?, &def[3].list()?[1..]);
                 let i = self.declare(name, params, body, None, None);
                 self.insts[i].library = true;
