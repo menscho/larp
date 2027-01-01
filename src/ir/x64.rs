@@ -169,11 +169,45 @@ fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) -> Vec<u8> {
     let mut uses = vec![0u8; names];
     let mut marked = vec![false; ops.len() + 1];
     for op in ops.iter() {
-        reads(op, |r| uses[local(r)] = uses[local(r)].saturating_add(1));
-        writes(op, |r| uses[local(r)] = uses[local(r)].saturating_add(16));
         if let Some(t) = target(op) {
             marked[t] = true;
         }
+    }
+    // A loop's final test often still names the temporary copied to
+    // the induction variable. Use its new name up to the next label.
+    for k in 1..ops.len() {
+        let Op::Set { d, s: Src::R(src) } = ops[k] else {
+            continue;
+        };
+        if d == src {
+            continue;
+        }
+        let rename = |x: &mut Src| {
+            if *x == Src::R(src) {
+                *x = Src::R(d)
+            }
+        };
+        for j in k + 1..ops.len().min(k + 7) {
+            if marked[j] {
+                break;
+            }
+            let op = &mut ops[j];
+            match op {
+                Op::Branch { a, b, .. } | Op::Guard { a, b, .. } | Op::Bin { a, b, .. } => {
+                    rename(a);
+                    rename(b);
+                }
+                Op::Load { i, .. } => rename(i),
+                _ => break,
+            }
+            if pure(op).is_some_and(|r| r == src || r == d) {
+                break;
+            }
+        }
+    }
+    for op in ops.iter() {
+        reads(op, |r| uses[local(r)] = uses[local(r)].saturating_add(1));
+        writes(op, |r| uses[local(r)] = uses[local(r)].saturating_add(16));
     }
     for k in 1..ops.len() {
         let Op::Set { d, s: Src::R(s) } = ops[k] else {
@@ -333,7 +367,7 @@ fn rotation(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<Op> {
     })
 }
 
-fn range(ops: &[Op]) -> Option<(Src, i32, i32, usize)> {
+fn range(ops: &[Op], k: usize) -> Option<(Src, i32, i32, usize, bool)> {
     let [
         Op::Branch {
             op: Bin::Ge,
@@ -348,7 +382,7 @@ fn range(ops: &[Op]) -> Option<(Src, i32, i32, usize)> {
             ty: Ty::U(_),
             a: x,
             b: Src::K(hi),
-            when: false,
+            when,
             to: end,
         },
         ..,
@@ -356,7 +390,14 @@ fn range(ops: &[Op]) -> Option<(Src, i32, i32, usize)> {
     else {
         return None;
     };
-    if a != x || to != end || hi < lo {
+    if a != x
+        || hi < lo
+        || (if *when {
+            *to as usize != k + 2
+        } else {
+            to != end
+        })
+    {
         return None;
     }
     Some((
@@ -364,6 +405,7 @@ fn range(ops: &[Op]) -> Option<(Src, i32, i32, usize)> {
         i32::try_from(*lo).ok()?,
         i32::try_from(hi - lo).ok()?,
         *end as usize,
+        *when,
     ))
 }
 
@@ -1716,7 +1758,10 @@ impl Gen<'_> {
         for (r, p) in f.params.iter().zip(&places) {
             wish[local(*r)] = Some(*p);
         }
-        for op in &ops {
+        for (k, op) in ops.iter().enumerate() {
+            if dead[k] {
+                continue;
+            }
             let pair = match op {
                 Op::Set { d, s: Src::R(s) } => Some((*d, *s)),
                 Op::Bin {
@@ -2057,6 +2102,31 @@ impl Gen<'_> {
             }
 
             let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+            // BSF already sets ZF exactly when ctz(x) reaches the width.
+            if !heads[k + 1]
+                && let Op::Un {
+                    op: Un::Ctz,
+                    ty: Ty::U(64) | Ty::I(64),
+                    d,
+                    a,
+                } = ops[k]
+                && let Op::Guard {
+                    op: Bin::Lt,
+                    ty: Ty::U(64),
+                    a: Src::R(r),
+                    b: Src::K(64),
+                    trap,
+                } = ops[k + 1]
+                && r == d
+            {
+                let x = self.operand(a, RCX);
+                let out = self.out(d);
+                self.a.scan(0xbc, out, x);
+                self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
+                self.done(d, out);
+                skip = k + 2;
+                continue;
+            }
             if !heads[k + 1]
                 && !dead[k + 1]
                 && let Op::Load {
@@ -2123,12 +2193,17 @@ impl Gen<'_> {
                 && let Op::Branch { to, .. } = ops[k]
             {
                 if incoming[k + 1] == 0
-                    && let Some((x, lo, width, end)) = range(&ops[k..])
+                    && let Some((x, lo, width, end, inside)) = range(&ops[k..], k)
                 {
                     let r = self.int(x, RAX);
                     self.a.lea(true, RAX, Rm::Mem(r, None, -lo));
                     self.a.alu_imm(true, Alu::Cmp, Rm::Reg(RAX), width);
-                    if k > 0
+                    if inside {
+                        if end > k || !self.a.short_branch(cc::BE, spots[end]) {
+                            jumps.push((self.a.branch(cc::BE), end));
+                        }
+                        skip = k + 2;
+                    } else if k > 0
                         && end == k + 3
                         && incoming[k] == 0
                         && incoming[k + 2] == 0
@@ -2145,6 +2220,21 @@ impl Gen<'_> {
                         jumps.push((self.a.branch(cc::A), end));
                         skip = k + 2;
                     }
+                    continue;
+                }
+                if to as usize == k + 2
+                    && incoming[k + 1] == 0
+                    && !dead[k + 1]
+                    && let Op::Set { d, s: Src::R(src) } = ops[k + 1]
+                    && let Loc::R(t) = self.at(d)
+                    && let Op::Branch {
+                        op, ty, a, b, when, ..
+                    } = ops[k]
+                    && !ty.float()
+                {
+                    let c = self.compare(op, ty, a, b);
+                    self.a.cmov(c ^ u8::from(when), t, self.rm(self.at(src)));
+                    skip = k + 2;
                     continue;
                 }
                 if to as usize == k + 2
@@ -2591,6 +2681,36 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn join_renames_the_back_edge_only_before_a_label() {
+        let next = Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d: 1,
+            a: Src::R(0),
+            b: Src::K(1),
+        };
+        let test = Op::Branch {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: Src::R(1),
+            b: Src::K(9),
+            when: true,
+            to: 0,
+        };
+        let mut ops = [next, Op::Set { d: 0, s: Src::R(1) }, test.clone(), test];
+        ops[2] = Op::Branch {
+            op: Bin::Eq,
+            ty: Ty::U(64),
+            a: Src::R(1),
+            b: Src::K(7),
+            when: true,
+            to: 3,
+        };
+        join(&mut ops, 2, |r| r as usize);
+        assert!(matches!(ops[2], Op::Branch { a: Src::R(0), .. }));
+        assert!(matches!(ops[3], Op::Branch { a: Src::R(1), .. }));
+    }
     #[test]
     fn conditional_index_can_feed_a_checked_load() {
         let inc = Op::Bin {
