@@ -2,6 +2,7 @@
 use super::*;
 use Src::{K, R};
 mod bounds;
+mod reuse;
 mod simplify;
 
 pub fn optimize(m: &mut Module) {

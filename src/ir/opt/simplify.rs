@@ -21,11 +21,15 @@ pub(super) fn simplify(m: &mut Module) {
             }
         }
         let mut start = 1;
+        let mut cache = reuse::Cache::default();
         let mut keep = vec![true; ops.len()];
         for (i, op) in ops.iter_mut().enumerate() {
             let pc = i + 1;
             if heads[i] {
                 start = pc;
+            }
+            if start == pc {
+                cache.clear();
             }
             inputs(op, |s| {
                 if let R(r) = *s {
@@ -73,6 +77,9 @@ pub(super) fn simplify(m: &mut Module) {
                 } else {
                     *op = Op::Trap { trap };
                 }
+            }
+            if keep[i] {
+                cache.apply(op, i, &mut keep);
             }
             for &mut r in outputs(op) {
                 written[r as usize] = pc;
