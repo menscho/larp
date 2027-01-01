@@ -158,7 +158,11 @@ fn writes(n: &Node) -> bool {
 
 fn short(n: &Node, left: &mut u32) -> bool {
     *left = left.saturating_sub(1);
-    *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
+    *left > 0
+        && match &n.form {
+            Form::List(v) => v.iter().all(|n| short(n, left)),
+            _ => true,
+        }
 }
 
 pub fn build<'a>(
@@ -1449,12 +1453,12 @@ impl<'a> Builder<'a> {
                 self.mark(stop);
             }
             ("for", [id, source, body @ ..]) if self.stream(source) || self.is_view(source) => {
-                self.each(id, std::slice::from_ref(source), |b| {
+                self.each(id, std::slice::from_ref(source), &mut |b| {
                     b.sequence(body, Some(Ty::Unit)).map(|_| ())
                 })?;
             }
             ("for", [id, _, _, body @ ..]) => {
-                self.each(id, &args[1..3], |b| {
+                self.each(id, &args[1..3], &mut |b| {
                     b.sequence(body, Some(Ty::Unit)).map(|_| ())
                 })?;
             }
@@ -1463,7 +1467,7 @@ impl<'a> Builder<'a> {
                 self.guard(Bin::Ne, U64, b.len, Src::K(0), "R_BOUNDS", a.span.start);
                 let saved = self.active;
                 let e = self.digits(b.base, b.len, None, n)?;
-                self.scoped(id, e, |b| b.sequence(body, Some(Ty::Unit)).map(|_| ()))?;
+                self.scoped(id, e, &mut |b| b.sequence(body, Some(Ty::Unit)).map(|_| ()))?;
                 self.active = saved;
             }
             ("break" | "continue", []) => {
@@ -1505,7 +1509,7 @@ impl<'a> Builder<'a> {
             ("count", [id, source @ .., body]) if (1..=2).contains(&source.len()) => {
                 let total = self.reg(U64);
                 self.set(total, Src::K(0));
-                self.each(id, source, |b| {
+                self.each(id, source, &mut |b| {
                     let v = b.typed(body, Ty::Bool)?;
                     b.add(total, v.one);
                     Ok(())
@@ -1517,7 +1521,7 @@ impl<'a> Builder<'a> {
                 let total = self.reg(U64);
                 self.set(total, Src::K(0));
                 let mut ty = U64;
-                self.each(id, source, |b| {
+                self.each(id, source, &mut |b| {
                     let mut v = b.expr(body, None)?;
                     ty = match v.ty {
                         Ty::F(_) => Ty::F(64),
@@ -2046,7 +2050,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: &'a Node<'a>,
         e: Each,
-        body: impl FnOnce(&mut Self) -> R<()>,
+        body: &mut dyn FnMut(&mut Self) -> R<()>,
     ) -> R<()> {
         self.scopes.push(HashMap::default());
         self.bind(id, e.local.clone())?;
@@ -2064,7 +2068,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: &'a Node<'a>,
         source: &'a [Node<'a>],
-        body: impl FnOnce(&mut Self) -> R<()>,
+        body: &mut dyn FnMut(&mut Self) -> R<()>,
     ) -> R<()> {
         let saved = self.active;
         let e = self.open(source)?;
@@ -2152,7 +2156,7 @@ impl<'a> Builder<'a> {
         let v = self.take(b.ty, b.base, i);
         e.local = Local::Val(v.clone(), false);
         let next = e.next;
-        self.scoped(id, e, |c| {
+        self.scoped(id, e, &mut |c| {
             if keep {
                 c.when(body, false, next)?;
                 c.give(b.ty, b.base, Src::R(kept), &v);

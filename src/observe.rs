@@ -7,7 +7,6 @@ use crate::{
     syntax::{Node, Result},
     types::{Ty, effects},
 };
-use std::collections::BTreeMap;
 
 const CASES: usize = 512;
 /// Steps for one call, for one function and for an edit with its callers.
@@ -409,14 +408,14 @@ pub fn diff(old: &[Node], new: &[Node], names: Option<&[String]>) -> Result<Valu
         }
         return Ok(Value::Object(out));
     }
-    let mut callers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut callers = vec![Vec::new(); new.m.funcs.len()];
     for i in 0..new.p.facts.len() {
         for f in new.calls(i) {
-            callers.entry(f).or_default().push(i);
+            callers[f].push(i);
         }
     }
     while let Some(i) = queue.pop() {
-        for &c in callers.get(&i).into_iter().flatten() {
+        for &c in &callers[i] {
             if std::mem::replace(&mut touched[c], true) {
                 continue;
             }
