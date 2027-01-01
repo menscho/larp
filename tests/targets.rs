@@ -46,3 +46,18 @@ fn static_elf() {
         }
     }
 }
+
+#[test]
+fn wasi_command() {
+    let b = build("wasm32-wasi");
+    assert_eq!(&b[..8], b"\0asm\x01\0\0\0");
+    for name in [
+        "wasi_snapshot_preview1",
+        "fd_read",
+        "fd_write",
+        "_start",
+        "memory",
+    ] {
+        assert!(b.windows(name.len()).any(|s| s == name.as_bytes()));
+    }
+}

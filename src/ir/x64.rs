@@ -959,15 +959,17 @@ impl Gen<'_> {
             Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
         }
     }
+}
 
-    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+impl Host {
+    pub(super) fn abi(self) -> (&'static str, Vec<u64>) {
         let kind = |ty: Ty| match ty {
             Ty::I(_) => 1,
             Ty::F(_) => 2,
             _ => 0,
         };
         let mut extra = Vec::new();
-        let name = match h {
+        let name = match self {
             Host::Write => "host_write",
             Host::PutU => "host_put_u",
             Host::PutI => "host_put_i",
@@ -1012,6 +1014,13 @@ impl Gen<'_> {
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
         };
+        (name, extra)
+    }
+}
+
+impl Gen<'_> {
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        let (name, extra) = h.abi();
         let moves: Vec<_> = args
             .iter()
             .map(|s| self.src(*s))

@@ -88,7 +88,7 @@ fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
 /// Machine code from the built-in generator. It covers console programs, and
 /// trades some speed of the result for a build without external tools.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::link::Image> {
+fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Module> {
     let no = |why: String| failure("E_BACKEND", format!("fast does not support {why}"));
     let m = match &p.module {
         Some(Ok(m)) => m,
@@ -112,12 +112,19 @@ pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::
     {
         return Err(no(format!("{} bytes of storage", m.storage)));
     }
+    Ok(m)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::link::Image> {
+    let m = module(p, opt)?;
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
         linux: opt.target == "linux-x64",
         popcnt: here && std::arch::is_x86_feature_detected!("popcnt"),
     };
-    crate::ir::x64::compile(m, &config).ok_or_else(|| no("this much stack".into()))
+    crate::ir::x64::compile(m, &config)
+        .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
 }
 
 /// Replace the output in one step, so that it is never partly written.
@@ -312,7 +319,11 @@ pub fn build(
     #[cfg(all(windows, target_arch = "x86_64"))]
     let linux = opt.target == "linux-x64" && opt.backend == "auto";
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let fast = if linux || fast && windows && !direct {
+    let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
+        module(p, opt)
+            .ok()
+            .map(|m| crate::ir::wasm::compile(m, opt.max_output))
+    } else if linux || fast && windows && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
             image => image.ok().map(|image| {

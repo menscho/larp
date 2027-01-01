@@ -26,7 +26,8 @@ RESULTS = "".join(f"(result R_{t} {t})" for t in (*INTS, *FLOATS))
 TEXTS = ["0", "7", "-7", "255", "256", "-128", "-129", "65535", "4294967296", "18446744073709551615", "00012",
          "18446744073709551616", "-9223372036854775808", "1.5", "-0.0", "1e3", "2.5E-3", "1e400", "0.1", "16777217",
          "1.000000059604644775390625000001", "x", "", "-", "1.", ".5", "1e", "+1", "1 ", "nan", "3.4028236e38"]
-FLAGS = {"linux": ["--target", "linux-x64"], "cc": ["--backend", "cc"], "fast": ["--backend", "fast"], "auto": [],
+FLAGS = {"linux": ["--target", "linux-x64"], "wasm": ["--target", "wasm32-wasi"],
+         "cc": ["--backend", "cc"], "fast": ["--backend", "fast"], "auto": [],
          "size": ["--backend", "cc", "--opt", "size"], "native": ["--backend", "cc", "--native"]}
 
 
@@ -582,9 +583,9 @@ class Backends:
         r = json.loads(p.stdout)
         if not r["ok"]:
             return "rejected", r["diagnostics"][0]
-        if mode == "linux":
-            from targets import linux
-            return linux(exe, stdin, args)
+        if mode in ("linux", "wasm"):
+            import targets
+            return (targets.linux if mode == "linux" else targets.wasm)(exe, stdin, args)
         for attempt in range(20):
             try:
                 p = sp.run([exe, *args], input=stdin, capture_output=True, timeout=20)

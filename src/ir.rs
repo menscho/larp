@@ -12,6 +12,8 @@ pub mod eval;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jit;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod wasm;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod x64;
 
 pub type Reg = u32;
