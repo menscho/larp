@@ -1,6 +1,7 @@
 //! Run a register program inside the compiler, with fixed memory, bounded
 //! work and no access to the system. Input and output are byte buffers.
 use super::*;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -176,7 +177,7 @@ impl<'a> Machine<'a> {
         let ops: Vec<_> = m
             .funcs
             .iter()
-            .map(|f| prepare(&f.ops, m.regs.len()))
+            .map(|f| prune(prepare(&f.ops, m.regs.len())))
             .collect();
         let own = m
             .funcs
@@ -775,16 +776,18 @@ impl<'a> Machine<'a> {
             }
         } else {
             let mut v: Vec<u64> = data
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|c| {
-                    let x = u64::from_le_bytes(c.try_into().unwrap());
+                    let x = u64::from_le_bytes(*c);
                     if signed { x ^ (1 << 63) } else { x }
                 })
                 .collect();
             radix_u64(&mut v, pass);
-            for (out, x) in data.chunks_exact_mut(8).zip(v) {
+            for (out, x) in data.as_chunks_mut::<8>().0.iter_mut().zip(v) {
                 let x = if signed { x ^ (1 << 63) } else { x };
-                out.copy_from_slice(&x.to_le_bytes());
+                *out = x.to_le_bytes();
             }
         }
         true
@@ -814,7 +817,7 @@ impl<'a> Machine<'a> {
         let (ends, bytes) = (at + ENDS, at + ENDS + 4 * KEYS);
         let mut from = 0u64;
         for i in 0..n {
-            let end = u64::from(self.read(Ty::U(32), ends + 4 * i));
+            let end = self.read(Ty::U(32), ends + 4 * i);
             let key = self.memory.bytes(bytes + from, (end - from) as usize);
             let h = key_hash(key);
             let tag = (h >> 32) as u32 & !(mask as u32);
@@ -854,12 +857,12 @@ impl<'a> Machine<'a> {
             if (entry ^ tag) & !(mask as u32) == 0 {
                 let k = (entry & mask as u32) - 1;
                 let from = if k > 0 {
-                    u64::from(self.read(Ty::U(32), ends + 4 * (u64::from(k) - 1)))
+                    self.read(Ty::U(32), ends + 4 * (u64::from(k) - 1))
                 } else {
                     0
                 };
-                let end = u64::from(self.read(Ty::U(32), ends + 4 * u64::from(k)));
-                let n = u64::from(end - from);
+                let end = self.read(Ty::U(32), ends + 4 * u64::from(k));
+                let n = end - from;
                 if n == key.1
                     && self.memory.bytes(bytes + from, n as usize)
                         == self.memory.bytes(key.0, key.1 as usize)
@@ -872,7 +875,7 @@ impl<'a> Machine<'a> {
         let used = if len == 0 {
             0
         } else {
-            u64::from(self.read(Ty::U(32), ends + 4 * (len - 1)))
+            self.read(Ty::U(32), ends + 4 * (len - 1))
         };
         if len == cap || key.1 > room - used {
             return u64::MAX;
@@ -1368,22 +1371,371 @@ fn prepare(ops: &[Op], nregs: usize) -> Vec<Op> {
     let mut map = vec![0u32; ops.len()];
     let mut out: Vec<Op> = Vec::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
-        if let Op::Set { d, s: Src::R(t) } = op {
-            if !target[i] {
-                if d == t {
+        if let Op::Set { d, s: Src::R(t) } = op
+            && !target[i]
+        {
+            if d == t {
+                map[i] = out.len() as u32;
+                continue;
+            }
+            if uses[*t as usize] == 1 && out.last().is_some_and(|p| dest(p) == Some(*t)) {
+                let p = out.last_mut().unwrap();
+                if set_out(p, *d) {
                     map[i] = out.len() as u32;
                     continue;
-                }
-                if uses[*t as usize] == 1 && out.last().is_some_and(|p| dest(p) == Some(*t)) {
-                    let p = out.last_mut().unwrap();
-                    if set_out(p, *d) {
-                        map[i] = out.len() as u32;
-                        continue;
-                    }
                 }
             }
         }
         map[i] = out.len() as u32;
+        out.push(op.clone());
+    }
+    for op in &mut out {
+        match op {
+            Op::Branch { to, .. } | Op::Jump { to } => *to = map[*to as usize],
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One operand of a comparison in the facts below.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Operand {
+    reg: bool,
+    value: u64,
+}
+impl Operand {
+    fn of(s: Src) -> Self {
+        match s {
+            Src::R(r) => Self {
+                reg: true,
+                value: r as u64,
+            },
+            Src::K(v) => Self {
+                reg: false,
+                value: v,
+            },
+        }
+    }
+}
+
+/// A comparison whose result is known along every path to a point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pred {
+    op: Bin,
+    ty: Ty,
+    a: Operand,
+    b: Operand,
+    truth: bool,
+}
+impl Pred {
+    fn key(&self) -> (u8, u32, u8, u64, u8, u64, bool) {
+        (
+            self.op as u8,
+            ty_code(self.ty),
+            self.a.reg as u8,
+            self.a.value,
+            self.b.reg as u8,
+            self.b.value,
+            self.truth,
+        )
+    }
+}
+
+fn ty_code(ty: Ty) -> u32 {
+    match ty {
+        Ty::U(n) => u32::from(n),
+        Ty::I(n) => 1000 + u32::from(n),
+        Ty::F(n) => 2000 + u32::from(n),
+        Ty::Bool => 3000,
+        Ty::Unit => 3001,
+        Ty::Named(n) => 4000 + u32::from(n),
+        Ty::Any(n) => 10000 + u32::from(n),
+    }
+}
+
+/// Register values and comparisons known on every path to one point.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Known {
+    consts: Vec<(Reg, u64)>,
+    preds: Vec<Pred>,
+}
+impl Known {
+    fn get(&self, r: Reg) -> Option<u64> {
+        let i = self.consts.binary_search_by_key(&r, |(r, _)| *r).ok()?;
+        Some(self.consts[i].1)
+    }
+    fn value(&self, s: Src) -> Option<u64> {
+        match s {
+            Src::R(r) => self.get(r),
+            Src::K(v) => Some(v),
+        }
+    }
+    fn operand(&self, o: Operand) -> Option<u64> {
+        if o.reg {
+            self.get(o.value as Reg)
+        } else {
+            Some(o.value)
+        }
+    }
+    /// Forget what is known about a register after it is written.
+    fn set(&mut self, r: Reg, v: Option<u64>) {
+        self.consts.retain(|(x, _)| *x != r);
+        self.preds
+            .retain(|p| !(p.a.reg && p.a.value == r as u64 || p.b.reg && p.b.value == r as u64));
+        if let Some(v) = v {
+            let i = self.consts.partition_point(|(x, _)| *x < r);
+            self.consts.insert(i, (r, v));
+        }
+    }
+    fn add(&mut self, p: Pred) {
+        if let Err(i) = self.preds.binary_search_by_key(&p.key(), Pred::key) {
+            self.preds.insert(i, p);
+        }
+    }
+    fn meet(&self, other: &Known) -> Known {
+        let consts = self
+            .consts
+            .iter()
+            .filter(|(r, v)| other.get(*r) == Some(*v))
+            .copied()
+            .collect();
+        let (mut i, mut j) = (0, 0);
+        let mut preds = Vec::new();
+        while i < self.preds.len() && j < other.preds.len() {
+            match self.preds[i].key().cmp(&other.preds[j].key()) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    preds.push(self.preds[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        Known { consts, preds }
+    }
+    /// Whether every value here makes this comparison come out as said.
+    fn implies(&self, p: &Pred) -> bool {
+        if self.preds.binary_search_by_key(&p.key(), Pred::key).is_ok() {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.operand(p.a), self.operand(p.b)) else {
+            return false;
+        };
+        (bin(p.op, p.ty, a, b) != 0) == p.truth
+    }
+}
+
+/// The facts after one operation that is not a branch.
+fn transfer(k: &Known, op: &Op) -> Known {
+    let mut out = k.clone();
+    match op {
+        Op::Set { d, s } => out.set(*d, k.value(*s)),
+        Op::Bin { op, ty, d, a, b } => {
+            let v = match (k.value(*a), k.value(*b)) {
+                (Some(x), Some(y)) => Some(bin(*op, *ty, x, y)),
+                _ => None,
+            };
+            out.set(*d, v);
+        }
+        Op::Un { op, ty, d, a } => {
+            out.set(*d, k.value(*a).map(|x| un(*op, *ty, x)));
+        }
+        Op::Cast { from, to, d, a } => {
+            out.set(*d, k.value(*a).map(|x| cast(*from, *to, x)));
+        }
+        Op::Load { d, .. } | Op::Addr { d, .. } => out.set(*d, None),
+        Op::Host { d, .. } => {
+            for r in d {
+                out.set(*r, None);
+            }
+        }
+        // The call may change any register that is not saved for the caller.
+        Op::Call { .. } => {
+            out.consts.clear();
+            out.preds.clear();
+        }
+        _ => {}
+    }
+    out
+}
+
+enum Step {
+    Branch {
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+        when: bool,
+        to: u32,
+    },
+    Guard {
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+    },
+    Jump(u32),
+    End,
+    Next,
+}
+
+struct GuardWalk<'a> {
+    ops: &'a [Op],
+    states: Vec<Option<Known>>,
+    queue: VecDeque<usize>,
+    queued: Vec<bool>,
+    needed: Vec<bool>,
+}
+impl<'a> GuardWalk<'a> {
+    fn new(ops: &'a [Op]) -> Self {
+        let n = ops.len();
+        Self {
+            ops,
+            states: vec![None; n],
+            queue: VecDeque::new(),
+            queued: vec![false; n],
+            needed: vec![false; n],
+        }
+    }
+    fn arrive(&mut self, i: usize, cand: Known) {
+        if let Op::Guard { op, ty, a, b, .. } = &self.ops[i] {
+            let p = Pred {
+                op: *op,
+                ty: *ty,
+                a: Operand::of(*a),
+                b: Operand::of(*b),
+                truth: true,
+            };
+            if !cand.implies(&p) {
+                self.needed[i] = true;
+            }
+        }
+        match &mut self.states[i] {
+            None => {
+                self.states[i] = Some(cand);
+                if !self.queued[i] {
+                    self.queued[i] = true;
+                    self.queue.push_back(i);
+                }
+            }
+            Some(old) => {
+                let new = old.meet(&cand);
+                if *old != new {
+                    *old = new;
+                    if !self.queued[i] {
+                        self.queued[i] = true;
+                        self.queue.push_back(i);
+                    }
+                }
+            }
+        }
+    }
+    /// Mark guards that some path reaches with their comparison already true.
+    fn run(mut self) -> Vec<bool> {
+        let n = self.ops.len();
+        if matches!(self.ops.first(), Some(Op::Guard { .. })) {
+            self.needed[0] = true;
+        }
+        self.states[0] = Some(Known::default());
+        self.queue.push_back(0);
+        self.queued[0] = true;
+        while let Some(i) = self.queue.pop_front() {
+            self.queued[i] = false;
+            let k = self.states[i].clone().unwrap();
+            let step = match &self.ops[i] {
+                Op::Branch {
+                    op,
+                    ty,
+                    a,
+                    b,
+                    when,
+                    to,
+                } => Step::Branch {
+                    op: *op,
+                    ty: *ty,
+                    a: *a,
+                    b: *b,
+                    when: *when,
+                    to: *to,
+                },
+                Op::Guard { op, ty, a, b, .. } => Step::Guard {
+                    op: *op,
+                    ty: *ty,
+                    a: *a,
+                    b: *b,
+                },
+                Op::Jump { to } => Step::Jump(*to),
+                Op::Ret { .. } | Op::Trap { .. } | Op::Exit { .. } => Step::End,
+                _ => Step::Next,
+            };
+            match step {
+                Step::Branch {
+                    op,
+                    ty,
+                    a,
+                    b,
+                    when,
+                    to,
+                } => {
+                    let p = Pred {
+                        op,
+                        ty,
+                        a: Operand::of(a),
+                        b: Operand::of(b),
+                        truth: when,
+                    };
+                    let mut taken = k.clone();
+                    taken.add(p);
+                    self.arrive(to as usize, taken);
+                    let mut fall = k;
+                    fall.add(Pred { truth: !when, ..p });
+                    if i + 1 < n {
+                        self.arrive(i + 1, fall);
+                    }
+                }
+                Step::Guard { op, ty, a, b } => {
+                    let mut ok = k;
+                    ok.add(Pred {
+                        op,
+                        ty,
+                        a: Operand::of(a),
+                        b: Operand::of(b),
+                        truth: true,
+                    });
+                    if i + 1 < n {
+                        self.arrive(i + 1, ok);
+                    }
+                }
+                Step::Jump(to) => self.arrive(to as usize, k),
+                Step::End => {}
+                Step::Next => {
+                    if i + 1 < n {
+                        let next = transfer(&k, &self.ops[i]);
+                        self.arrive(i + 1, next);
+                    }
+                }
+            }
+        }
+        self.needed
+    }
+}
+
+/// Drop guards that no path can fail. Branch targets keep their meaning by
+/// moving to the next instruction that stays.
+fn prune(ops: Vec<Op>) -> Vec<Op> {
+    if !ops.iter().any(|op| matches!(op, Op::Guard { .. })) {
+        return ops;
+    }
+    let needed = GuardWalk::new(&ops).run();
+    let mut map = vec![0u32; ops.len()];
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        map[i] = out.len() as u32;
+        if matches!(op, Op::Guard { .. }) && !needed[i] {
+            continue;
+        }
         out.push(op.clone());
     }
     for op in &mut out {
