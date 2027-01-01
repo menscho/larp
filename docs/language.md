@@ -31,7 +31,7 @@ Functions can call themselves and each other. Every activation has its own varia
 (fn fact ((n u64)) u64 (if (< n 2) 1 (* n (fact (- n 1)))))
 ```
 
-At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. Native executables reserve addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
+At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. A group counts as one call for the static depth limit of 128, so it may hold many names; only a chain of distinct calls is limited. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. Native executables reserve addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
 
 One uppercase letter that is no declared type stands for any type in a signature.
 

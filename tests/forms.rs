@@ -989,6 +989,40 @@ fn small_forms_and_edge_cases() {
 }
 
 #[test]
+fn a_long_cycle_of_calls_is_allowed() {
+    let n = 200;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "(fn g{i} ((x u64)) u64 (if (== x 0) {i} (g{} (- x 1))))\n",
+            (i + 1) % n
+        ));
+    }
+    src.push_str(&format!("(print (g0 {n}))"));
+    prints(&src, "", "0\n");
+}
+
+#[test]
+fn a_long_chain_of_calls_is_still_limited() {
+    let n = 200;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!("(fn h{i} ((x u64)) u64 (h{} x))\n", i + 1));
+    }
+    src.push_str(&format!("(fn h{n} ((x u64)) u64 x)\n(print (h0 1))"));
+    let out = larp(&["check", "-", "--json"], src.as_bytes());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["diagnostics"][0]["code"], "E_LIMIT", "{v}");
+    assert!(
+        v["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("128"),
+        "{v}"
+    );
+}
+
+#[test]
 fn the_text_module() {
     let src = r#"(import "std/text")
 (list out u8)

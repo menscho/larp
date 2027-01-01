@@ -28,6 +28,7 @@
 - `(assert_eq a b)` and `(assert_ne a b)` compare two values with one form and trap with `R_ASSERT_EQ` or `R_ASSERT_NE`, like `(assert (== a b))` and `(assert (!= a b))`.
 - `(zero b)` fills a writable buffer with zero in one call. `(clamp x lo hi)` is `(min (max x lo) hi)` and keeps the type of `x`. `(is_err r)` is the opposite of `(is_ok r)`.
 - Small fold edges are now total: `(min a)` and `(max a)` return `a`, `(and)` is true, `(or)` is false, and `(and x)` and `(or x)` return the operand.
+- A group of mutually recursive functions may now hold more than 128 names, as the runtime always allowed. The static limit of 128 still applies to a chain of distinct calls; the recursive analyzer's own stack bound is 2,048.
 
 **Agents**
 

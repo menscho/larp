@@ -65,8 +65,13 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn visit(&mut self, i: usize, level: usize) -> Result<()> {
-        if level > 128 {
-            return Err(self.fs[i].span.err("E_LIMIT", "maximum call depth 128"));
+        // This bound only keeps the recursive walk off the stack. The real
+        // limit of 128 static calls is settled below, and a group of mutually
+        // recursive functions has static depth one however many it holds.
+        if level > 2048 {
+            return Err(self.fs[i]
+                .span
+                .err("E_LIMIT", "program is too deeply nested to analyze"));
         }
         self.order += 1;
         (self.state[i].order, self.state[i].low) = (self.order, self.order);
