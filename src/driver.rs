@@ -116,7 +116,9 @@ pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::
         max_output: opt.max_output,
         popcnt: here && std::arch::is_x86_feature_detected!("popcnt"),
     };
-    crate::ir::x64::compile(m, &config).ok_or_else(|| no("this much stack".into()))
+    let mut m = m.clone();
+    crate::ir::opt::optimize(&mut m);
+    crate::ir::x64::compile(&m, &config).ok_or_else(|| no("this much stack".into()))
 }
 
 /// Replace the output in one step, so that it is never partly written.

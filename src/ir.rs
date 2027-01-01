@@ -12,6 +12,8 @@ pub mod eval;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jit;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub mod opt;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod x64;
 
 pub type Reg = u32;
@@ -238,7 +240,7 @@ pub fn room(op: &str, cap: u64) -> u64 {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Func {
     pub ops: Vec<Op>,
     pub params: Vec<Reg>,
@@ -247,7 +249,7 @@ pub struct Func {
 
 /// Registers are numbered across the whole module. Calls cannot recurse, so
 /// one value per register is enough.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Module {
     pub funcs: Vec<Func>,
     pub entry: u32,
