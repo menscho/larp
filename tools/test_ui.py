@@ -73,6 +73,8 @@ def exercise(path, name):
     offset, = struct.unpack_from("<I", pe, 60)
     assert struct.unpack_from("<H", pe, offset + 24 + 68) == (2,)  # GUI subsystem
     assert b"USER32.DLL" in pe.upper()
+    if path.stem.endswith("-fast"):
+        assert (ROOT / "assets/ui.manifest").read_bytes() in pe
     assert (b"BCRYPT.DLL" in pe.upper()) == (name == "fingerprint")
     startup = sp.STARTUPINFO()
     startup.dwFlags |= sp.STARTF_USESHOWWINDOW

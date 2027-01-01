@@ -103,6 +103,14 @@ def test(compiler, tmp, vault, fast):
     hide.wShowWindow=sp.SW_HIDE
     p=sp.run([multi],startupinfo=hide,capture_output=True,timeout=8)
     assert not p.returncode and not p.stderr
+    # Closing the last window must join any outstanding background job.
+    closing=build("""(fn work ((n u64)) u64 (!) (sum i 0 n (* i i)))
+        (app "Worker" (output status "Ready")
+          (on start (assert (start_job work 10000000)) (close))
+          (on_result value (show status value)))
+        (print 42)""")
+    p=sp.run([closing],startupinfo=hide,capture_output=True,timeout=8)
+    assert not p.returncode and not p.stderr and p.stdout==b"42\n", (p.returncode,p.stdout,p.stderr)
     # Exercise the picker cancellation path and use a local 1x1 BMP fixture.
     import struct
     (tmp/"local.bmp").write_bytes(struct.pack("<2sIHHIIiiHHIIiiII",b"BM",58,0,0,54,40,1,1,1,24,0,4,0,0,0,0)+bytes((128,64,32,0)))

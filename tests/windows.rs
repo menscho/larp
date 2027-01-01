@@ -128,3 +128,18 @@ fn parallel_callbacks() {
         b"5000150000\n",
     );
 }
+
+#[test]
+fn explicit_fast_run_ignores_zig() {
+    let output = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .args(["run", "examples/sealed.larp", "--backend", "fast"])
+        .env("LARP_ZIG", "target/missing.exe")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"abc");
+}
