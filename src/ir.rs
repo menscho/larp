@@ -10,6 +10,7 @@ pub mod build;
 pub mod eval;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jit;
+pub mod opt;
 pub mod wasm;
 pub mod x64;
 
@@ -289,7 +290,7 @@ pub const ROOM: u64 = 1 << 30;
 /// The mask of its first index.
 pub const FIRST: u64 = 15;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Func {
     pub ops: Vec<Op>,
     pub params: Vec<Reg>,
@@ -315,7 +316,7 @@ impl Area {
 
 /// Registers are numbered across the whole module and hold one value each. A
 /// call inside a group of mutual callers keeps the registers of its caller.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Module {
     pub funcs: Vec<Func>,
     pub entry: u32,
