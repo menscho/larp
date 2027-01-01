@@ -221,6 +221,15 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+fn indexed_after(add: &Op, ops: &[Op]) -> bool {
+    let Op::Bin { d, .. } = add else { return false };
+    let op = match ops {
+        [Op::Guard { .. }, op, ..] | [op, ..] => op,
+        _ => return false,
+    };
+    matches!(op,Op::Load{i:Src::R(r),..} if r==d)
+}
+
 fn displacement(add: &Op, access: &mut Op, single: impl Fn(Reg) -> bool) -> Option<i32> {
     let Op::Bin {
         op: Bin::Add,
@@ -2073,6 +2082,9 @@ impl Gen<'_> {
                     && incoming[k + 1..end].iter().all(|i| *i == 0)
                     && (end == k + 2 || matches!(ops[k+2],Op::Set{d,s:Src::R(r)} if d==r))
                     && !dead[k + 1]
+                    // A predicted branch can start a dependent load before
+                    // the comparison finishes. Carry would serialize it.
+                    && !indexed_after(&ops[k+1],&ops[end..])
                     && self.increment(&ops[k], &ops[k + 1])
                 {
                     skip = end;
@@ -2440,6 +2452,31 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conditional_index_can_feed_a_checked_load() {
+        let inc = Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d: 1,
+            a: Src::R(1),
+            b: Src::K(1),
+        };
+        let check = Op::Guard {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: Src::R(1),
+            b: Src::K(4),
+            trap: 0,
+        };
+        let load = |i| Op::Load {
+            ty: Ty::U(64),
+            d: 2,
+            base: Src::R(0),
+            i: Src::R(i),
+        };
+        assert!(indexed_after(&inc, &[check, load(1)]));
+        assert!(!indexed_after(&inc, &[load(3)]));
+    }
     #[test]
     fn index_displacement_is_in_bytes() {
         let add = Op::Bin {
