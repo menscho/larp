@@ -331,7 +331,7 @@ OPS = {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<="
 COMPARE = {"==", "!=", "<", "<=", ">", ">="}
 
 
-STREAMS = ("ints", "chunks", "lines", "words")
+STREAMS = {"ints", "chunks", "lines", "words"}
 
 
 class Machine:
@@ -370,6 +370,7 @@ class Machine:
                 script.append(n)
         if script:
             self.fns["main"] = [[], "void", script, None]
+        self.streams = STREAMS - self.fns.keys()
         self.active, self.current, self.calls, self.group = {}, None, {}, {}
 
     def letter(self, t):
@@ -703,7 +704,7 @@ class Machine:
         if want == "void" and op in ("copy", "slot", "push", "pop"):
             _, f = self.expr(n, None, s)
             return "void", lambda e: f(e) and None
-        if op in STREAMS:
+        if op in self.streams:
             raise Unsupported(op)
         method = getattr(self, "do_" + op, None) if op.isidentifier() else None
         if method:
@@ -850,20 +851,21 @@ class Machine:
         """Return (bound type, kind, iterator factory) for the forms before a body."""
         if len(a) == 1:
             n = a[0]
-            if n.head == "ints":
+            head = n.head if n.head in self.streams else None
+            if head == "ints":
                 kind = n.args[0].value if n.args and n.args[0].value in INTS else None
                 rest = n.args[kind is not None:]
                 cap = number(rest[0].value) if rest else 65536
                 return (kind or "u64"), "let", lambda e: self.decimals(kind, item, cap)
-            if n.head == "chunks":
+            if head == "chunks":
                 cap = number(n.args[0].value) if n.args else 65536
                 def chunks(e):
                     while part := self.stdin.read(cap):
                         yield View(part, 0, len(part), "u8")
                 return "u8", "buf", chunks
-            if n.head in ("lines", "words"):
+            if head in ("lines", "words"):
                 cap = number(n.args[0].value) if n.args else 1 << 20
-                return "u8", "buf", lambda e: self.pieces(cap, item, n.head == "lines")
+                return "u8", "buf", lambda e: self.pieces(cap, item, head == "lines")
             t, b = self.buffer(n, s)
             def each(e):
                 view = b(e)
@@ -954,7 +956,7 @@ class Machine:
         return t, go
 
     def do_for(self, a, want, s, at):
-        cut = 2 if a[1].head in STREAMS or self.is_view(a[1], s) else 3
+        cut = 2 if a[1].head in self.streams or self.is_view(a[1], s) else 3
         _, go = self.loop(a[0].value, a[1:cut], a[cut:], None, s, lambda acc, v, x: None)
         return "void", lambda e: go(e, None)
 
@@ -1014,7 +1016,7 @@ class Machine:
         return out, run
 
     def do_sum(self, a, want, s, at):
-        if len(a) == 1 and a[0].head not in STREAMS:
+        if len(a) == 1 and a[0].head not in self.streams:
             t, b = self.buffer(a[0], s)
             if t in FLOATS:
                 def go(e):
