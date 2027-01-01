@@ -39,6 +39,7 @@ pub mod cc {
 pub enum Alu {
     Add = 0,
     Or = 1,
+    Adc = 2,
     And = 4,
     Sub = 5,
     Xor = 6,
@@ -47,6 +48,7 @@ pub enum Alu {
 
 #[derive(Clone, Copy)]
 pub enum Shift {
+    Rol = 0,
     Shl = 4,
     Shr = 5,
     Sar = 7,
@@ -197,6 +199,13 @@ impl Asm {
     pub fn alu(&mut self, wide: bool, op: Alu, d: u8, s: Rm) {
         self.op(wide, &[(op as u8) << 3 | 3], d, s);
     }
+    pub fn cmp_byte(&mut self, src: Rm, value: u8) {
+        self.raw(0, false, &[0x80], 7, src, false, 1);
+        self.code.push(value);
+    }
+    pub fn add_byte(&mut self, d: u8, src: Rm) {
+        self.raw(0, false, &[2], d, src, true, 0);
+    }
     pub fn alu_imm(&mut self, wide: bool, op: Alu, d: Rm, v: i32) {
         if let Ok(small) = i8::try_from(v) {
             self.raw(0, wide, &[0x83], op as u8, d, false, 1);
@@ -237,6 +246,7 @@ impl Asm {
     pub fn shift(&mut self, wide: bool, op: Shift, d: u8, by: Option<u8>) {
         match by {
             Some(0) => {}
+            Some(1) => self.op(wide, &[0xd1], op as u8, Rm::Reg(d)),
             Some(n) => {
                 self.op(wide, &[0xc1], op as u8, Rm::Reg(d));
                 self.code.push(n);

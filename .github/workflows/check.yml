@@ -8,6 +8,24 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compiler
+        run: |
+          rustc --version
+          cargo clippy --release --all-targets --locked -- -D warnings
+          cargo build --release --locked
+      - name: Tests
+        run: cargo test --release --locked
+      - name: Random programs against the model
+        run: python tools/fuzz.py --backend eval fast --count 3000 --seed ${{ github.run_number }}600000 --jobs 4
+      - name: Closed expressions
+        run: python tools/test_direct.py
   windows:
     runs-on: windows-latest
     timeout-minutes: 45

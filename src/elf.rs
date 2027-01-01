@@ -1,5 +1,7 @@
-//! Static ELF64. Keep the linker's page layout and preferred base.
-use crate::link::{BASE, Image, RDATA, TEXT};
+//! Static ELF64. Headers share the first load segment with the code.
+use crate::link::{BASE, Image, PAGE, RDATA, TEXT};
+
+pub const HEADERS: u64 = 64 + 4 * 56;
 
 pub fn file(image: &Image) -> Vec<u8> {
     assert!(image.imports.is_empty());
@@ -23,7 +25,7 @@ pub fn file(image: &Image) -> Vec<u8> {
         0,
     ]);
 
-    for (at, data, size, flags) in image.parts() {
+    for (i, (at, data, size, flags)) in image.parts().iter().enumerate() {
         let mode = match *flags {
             TEXT => 5,
             RDATA => 4,
@@ -33,12 +35,12 @@ pub fn file(image: &Image) -> Vec<u8> {
         out.extend(1u32.to_le_bytes()); // PT_LOAD
         out.extend(u32::to_le_bytes(mode));
         for n in [
-            u64::from(*at),
+            u64::from(*at - i as u32 * PAGE),
             addr,
             addr,
             data.len() as u64,
             u64::from(*size),
-            4096,
+            u64::from(PAGE),
         ] {
             out.extend(n.to_le_bytes());
         }
@@ -46,11 +48,10 @@ pub fn file(image: &Image) -> Vec<u8> {
     out.extend(0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK, RW
     out.extend(6u32.to_le_bytes());
     out.extend([0; 48]);
-    for (at, data, _, _) in image.parts() {
-        if !data.is_empty() {
-            out.resize(*at as usize, 0);
-            out.extend(data);
-        }
+    out.resize(HEADERS as usize, 0);
+    for (_, data, _, flags) in image.parts() {
+        let skip = if *flags == TEXT { HEADERS as usize } else { 0 };
+        out.extend(&data[skip..]);
     }
     out
 }

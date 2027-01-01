@@ -340,7 +340,7 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
 
 /// Run the program in this process, which then ends with its status. Returns
 /// only if that is not possible.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 fn launch(image: &link::Image, opt: &Options) {
     if let Some(ms) = opt.timeout {
         let file = opt.file.clone();
@@ -350,23 +350,7 @@ fn launch(image: &link::Image, opt: &Options) {
             std::process::exit(1);
         });
     }
-    let mut line = String::from("larp");
-    for arg in &opt.args {
-        // Backslashes double only in front of a quote.
-        line.push_str(" \"");
-        let mut slashes = 0;
-        for c in arg.chars() {
-            if c == '"' {
-                line.extend(std::iter::repeat_n('\\', slashes + 1));
-            }
-            slashes = if c == '\\' { slashes + 1 } else { 0 };
-            line.push(c);
-        }
-        line.extend(std::iter::repeat_n('\\', slashes));
-        line.push('"');
-    }
-    let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
-    let _ = ir::jit::run(image, &line);
+    let _ = ir::jit::run(image, &opt.args);
 }
 
 /// Run tests in the evaluator and report every failure. None when a test
@@ -570,14 +554,16 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         return Ok(0);
     }
     let quick = opt.backend == "fast"
-        || (opt.backend == "auto" && !opt.tuned && env::var_os("LARP_ZIG").is_none());
+        || (opt.backend == "auto"
+            && !opt.tuned
+            && (!cfg!(windows) || env::var_os("LARP_ZIG").is_none()));
     if goal == program::Goal::Test
         && quick
         && let Some(status) = check_tests(&p, opt)
     {
         return Ok(status);
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     // A window needs the generated image's common-controls manifest.
     if goal != program::Goal::Test && quick && !p.ui {
         match driver::generate(&p, opt, std::arch::is_x86_feature_detected!("popcnt")) {
