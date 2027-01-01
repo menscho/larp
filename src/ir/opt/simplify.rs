@@ -125,7 +125,7 @@ fn fold(op: &mut Op) -> bool {
     s != R(d)
 }
 
-fn compact(ops: &mut Vec<Op>, keep: &[bool]) {
+pub(super) fn compact(ops: &mut Vec<Op>, keep: &[bool]) {
     let mut offsets = Vec::with_capacity(ops.len());
     let mut n = 0;
     ops.retain(|_| {
