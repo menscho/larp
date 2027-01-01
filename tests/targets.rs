@@ -1,17 +1,14 @@
 use std::{fs, process::Command};
 
 fn build(target: &str) -> Vec<u8> {
+    example(target, "examples/lf.larp")
+}
+
+fn example(target: &str, path: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("app");
     let out = Command::new(env!("CARGO_BIN_EXE_larp"))
-        .args([
-            "build",
-            "examples/lf.larp",
-            "--target",
-            target,
-            "--fresh",
-            "-o",
-        ])
+        .args(["build", path, "--target", target, "--fresh", "-o"])
         .arg(&dest)
         .output()
         .unwrap();
@@ -24,6 +21,16 @@ fn build(target: &str) -> Vec<u8> {
         assert_eq!(mode & 0o111, (mode & 0o444) >> 2);
     }
     fs::read(dest).unwrap()
+}
+
+#[test]
+fn recursive_tree_on_every_cross_target() {
+    for target in ["linux-arm64", "macos-arm64", "macos-x64", "wasm32-wasi"] {
+        let bytes = example(target, "examples/calc.larp");
+        if target.starts_with("macos") {
+            assert!(bytes.windows(5).any(|s| s == b"_mmap"));
+        }
+    }
 }
 
 #[test]

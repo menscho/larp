@@ -462,9 +462,11 @@ uint64_t host_less(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) {
         if (a[i] != b[i]) return a[i] < b[i];
     return n < m;
 }
+#ifndef L_WASI
 uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
     return (uint64_t)l_cut(p, n, (unsigned)sep, i, host_more);
 }
+#endif
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 #ifndef L_HOST_AVX2
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p,n); }
@@ -510,9 +512,7 @@ uint64_t host_utf8(const uint8_t *p, uint64_t n) {
 }
 
 #endif
-#ifndef L_WASI
 #include "grow.c"
-#endif
 /* Pure workers can parse and split literals concurrently. Keep their second
    result on the caller's stack instead of sharing host_more. */
 uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned kind, uint64_t *more) {
