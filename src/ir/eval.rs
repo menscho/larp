@@ -482,16 +482,67 @@ impl<'a> Machine<'a> {
         match h {
             Host::Write | Host::PutS => {
                 let n = a[2].min(self.limits.output as u64 + 1);
-                let bytes = self.memory.bytes(a[1], n as usize).to_vec();
-                work = bytes.len() as u64 / 16;
-                self.put(a[0], &bytes);
+                work = n / 16;
+                let bytes = self.memory.bytes(a[1], n as usize);
+                let out = if a[0] == 1 {
+                    &mut self.o.out
+                } else {
+                    &mut self.o.err
+                };
+                out.extend_from_slice(bytes);
                 if h == Host::PutS && a[3] != 0 {
                     self.put(a[0], b"\n");
                 }
             }
-            Host::PutU => self.item(a[0], a[1].to_string(), a[2]),
-            Host::PutI => self.item(a[0], (a[1] as i64).to_string(), a[2]),
-            Host::PutB => self.item(a[0], (a[1] != 0).to_string(), a[2]),
+            Host::PutU => {
+                let (fd, mut v, last) = (a[0], a[1], a[2]);
+                let mut b = [0u8; 21];
+                let mut i = 20;
+                loop {
+                    i -= 1;
+                    b[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if last != 0 {
+                    b[20] = b'\n';
+                }
+                self.put(fd, &b[i..20 + usize::from(last != 0)]);
+            }
+            Host::PutI => {
+                let (fd, mut v, last) = (a[0], (a[1] as i64).unsigned_abs(), a[2]);
+                let mut b = [0u8; 21];
+                let mut i = 20;
+                loop {
+                    i -= 1;
+                    b[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if (a[1] as i64) < 0 {
+                    i -= 1;
+                    b[i] = b'-';
+                }
+                if last != 0 {
+                    b[20] = b'\n';
+                }
+                self.put(fd, &b[i..20 + usize::from(last != 0)]);
+            }
+            Host::PutB => {
+                let (fd, last) = (a[0], a[2]);
+                let word: &[u8] = if a[1] != 0 { b"true" } else { b"false" };
+                let mut b = [0u8; 6];
+                let end = word.len() + usize::from(last != 0);
+                b[..word.len()].copy_from_slice(word);
+                if last != 0 {
+                    b[word.len()] = b'\n';
+                }
+                self.put(fd, &b[..end]);
+            }
             Host::PutF(ty) => self.item(a[0], show_float(ty, a[1]), a[2]),
             Host::PutFixed => {
                 self.item(a[0], show_fixed(f64::from_bits(a[1]), a[2] as usize), a[3]);
