@@ -872,6 +872,29 @@ fn sorting_uses_a_total_order() {
 }
 
 #[test]
+fn sorts_every_integer_width() {
+    let src = "
+        (buf a u8 5) (put a 0 200) (put a 1 3) (put a 2 255) (put a 3 3) (put a 4 0) (sort a) (for x a (print x))
+        (buf b i8 6) (put b 0 5) (put b 1 -5) (put b 2 -128) (put b 3 5) (put b 4 127) (put b 5 0) (sort b) (for x b (print x))
+        (buf c u16 5) (put c 0 65535) (put c 1 7) (put c 2 0) (put c 3 400) (put c 4 7) (sort c) (for x c (print x))
+        (buf d i16 6) (put d 0 -32768) (put d 1 300) (put d 2 -1) (put d 3 32767) (put d 4 -1) (put d 5 0) (sort d) (for x d (print x))
+        (buf e u32 5) (put e 0 4000000000) (put e 1 7) (put e 2 0) (put e 3 400) (put e 4 7) (sort e) (for x e (print x))
+        (buf f i32 6) (put f 0 -2000000000) (put f 1 5) (put f 2 -1) (put f 3 2000000000) (put f 4 -1) (put f 5 0) (sort f) (for x f (print x))
+        (buf g u64 5) (put g 0 10000000000000000000) (put g 1 7) (put g 2 0) (put g 3 400) (put g 4 7) (sort g) (for x g (print x))
+        (buf h i64 6) (put h 0 -9000000000000000000) (put h 1 5) (put h 2 -1) (put h 3 9000000000000000000) (put h 4 -1) (put h 5 0) (sort h) (for x h (print x))
+        (buf k bool 3) (put k 0 true) (put k 1 false) (put k 2 true) (sort k) (for x k (if x (print 1) (print 0)))
+    ";
+    prints(
+        src,
+        "",
+        "0\n3\n3\n200\n255\n-128\n-5\n0\n5\n5\n127\n0\n7\n7\n400\n65535\n\
+         -32768\n-1\n-1\n0\n300\n32767\n0\n7\n7\n400\n4000000000\n\
+         -2000000000\n-1\n-1\n0\n5\n2000000000\n0\n7\n7\n400\n10000000000000000000\n\
+         -9000000000000000000\n-1\n-1\n0\n5\n9000000000000000000\n0\n1\n1\n",
+    );
+}
+
+#[test]
 fn arguments_arrive_unchanged() {
     let p = Program::new("(for i 0 (arg_count) (print (len (arg i)) \" \" (arg i)))");
     let args = [

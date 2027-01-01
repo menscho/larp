@@ -722,13 +722,7 @@ impl<'a> Machine<'a> {
         if len == 0 {
             return true;
         }
-        let sign = if n < 4 {
-            1u32 << (n * 8 - 1)
-        } else if n == 4 {
-            1u32 << 31
-        } else {
-            0
-        };
+        let sign = if n <= 4 { 1u32 << (n * 8 - 1) } else { 0 };
         if at >= HIGH {
             if n <= 4 {
                 let mask = if n == 4 {
@@ -1024,9 +1018,6 @@ fn radix_u32(v: &mut Vec<u32>, passes: u8) {
         }
         std::mem::swap(v, &mut tmp);
     }
-    if passes % 2 == 1 {
-        std::mem::swap(v, &mut tmp);
-    }
 }
 
 fn radix_u64(v: &mut Vec<u64>, passes: u8) {
@@ -1052,9 +1043,6 @@ fn radix_u64(v: &mut Vec<u64>, passes: u8) {
             tmp[count[k]] = x;
             count[k] += 1;
         }
-        std::mem::swap(v, &mut tmp);
-    }
-    if passes % 2 == 1 {
         std::mem::swap(v, &mut tmp);
     }
 }
