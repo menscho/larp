@@ -25,6 +25,8 @@ enum T {
     Int,
     /// An integer from u64, or a literal above the signed range.
     Nat,
+    /// An integer of 128 bits, the low half first.
+    Wide,
     Float,
     Str,
     Bytes,
@@ -71,7 +73,9 @@ mod at {
     pub const TRAP: u64 = 40;
     // The prelude keeps the input buffer, its end and the position in it at 56
     // to 72, and from 80 the texts that can still grow in place.
-    pub const FREE: u32 = 80 + 8 + 8 * 24;
+    /// The status of a sys.exit that a handler can still see.
+    pub const STATUS: u64 = 80 + 8 + 8 * 24;
+    pub const FREE: u32 = STATUS as u32 + 8;
 }
 const CHUNK: u64 = 1 << 16;
 
@@ -92,6 +96,7 @@ const KINDS: &[(&str, &str)] = &[
     ("NotImplementedError", "RuntimeError"),
     ("EOFError", "Exception"),
     ("StopIteration", "Exception"),
+    ("SystemExit", "BaseException"),
     ("SyntaxError", "Exception"),
     ("OverflowError", "ArithmeticError"),
     ("OSError", "Exception"),
@@ -223,6 +228,13 @@ struct Plain<'a> {
     singles: HashMap<Reg, u8>,
     level: Option<Reg>,
     reads: bool,
+    /// Arithmetic keeps results above 64 bits, as the program compares with
+    /// numbers that only fit there.
+    wide: bool,
+    /// Whether a sys.exit can meet a handler.
+    leaves: bool,
+    /// Names with one assignment, of a known integer.
+    fixed: HashMap<&'a str, i128>,
 }
 
 /// Check and build a program. The entry function comes first.
@@ -277,6 +289,9 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         singles: HashMap::default(),
         level: None,
         reads: false,
+        wide: false,
+        leaves: false,
+        fixed: HashMap::default(),
     };
     for f in &library {
         if let Ok(("def", [name, ..])) = f.call() {
@@ -286,6 +301,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
     p.int_cell = p.cell(T::Int);
     p.declare("main", &[], nodes, None, None);
     p.share();
+    p.fix(nodes);
     for _ in 0..200 {
         p.pass()?;
         if !p.changed {
@@ -384,7 +400,55 @@ fn assigned<'a>(nodes: &'a [Node<'a>], own: &mut BTreeSet<&'a str>, free: &mut B
     }
 }
 
+/// Every name that the program binds, once for each place.
+fn bindings<'a>(n: &'a Node<'a>, out: &mut Vec<&'a str>, known: &mut Vec<(&'a str, &'a Node<'a>)>) {
+    let Form::List(items) = &n.form else { return };
+    if let Ok((op, args)) = n.call() {
+        let mut own = BTreeSet::new();
+        match (op, args) {
+            ("=", [all @ .., v]) => {
+                all.iter().for_each(|n| target_names(n, &mut own));
+                if let ([name], Form::Atom(_) | Form::List(_)) = (all, &v.form)
+                    && let Ok(name) = name.atom()
+                {
+                    known.push((name, v));
+                }
+            }
+            ("typed" | "for" | "walrus", [x, ..]) | ("update" | "except", [_, x, ..]) => {
+                target_names(x, &mut own);
+            }
+            ("def", [name, params, ..]) => {
+                target_names(name, &mut own);
+                for p in params.list().unwrap_or_default() {
+                    target_names(p.list().map_or(p, |p| &p[0]), &mut own);
+                }
+            }
+            ("lambda", [params, ..]) => {
+                for p in params.list().unwrap_or_default() {
+                    target_names(p.list().map_or(p, |p| &p[0]), &mut own);
+                }
+            }
+            _ => {}
+        }
+        out.extend(own);
+    }
+    items.iter().for_each(|n| bindings(n, out, known));
+}
+
 impl<'a> Plain<'a> {
+    /// Find the names that stand for one known integer.
+    fn fix(&mut self, nodes: &'a [Node<'a>]) {
+        let (mut all, mut known) = (Vec::new(), Vec::new());
+        nodes.iter().for_each(|n| bindings(n, &mut all, &mut known));
+        known.retain(|(name, _)| all.iter().filter(|s| *s == name).count() == 1);
+        for _ in 0..2 {
+            for (name, v) in &known {
+                if let Some(v) = self.constant(v) {
+                    self.fixed.insert(name, v);
+                }
+            }
+        }
+    }
     // Functions and their variables, before any types.
     fn declare(
         &mut self,
@@ -660,7 +724,7 @@ impl<'a> Plain<'a> {
     fn agree(&self, a: T, b: T, depth: u32) -> bool {
         use T::*;
         let inner = |x: Cell, y: Cell| self.agree(self.of(x), self.of(y), depth + 1);
-        let number = |t| matches!(t, Int | Nat | Float);
+        let number = |t| matches!(t, Int | Nat | Wide | Float);
         match (a, b) {
             _ if a == b || depth > 20 => true,
             (Any | None, _) | (_, Any | None) => true,
@@ -707,8 +771,13 @@ impl<'a> Plain<'a> {
                 self.put_cell(c, t);
                 true
             }
-            (_, Any) | (Opt(_), None) | (Float, Int | Nat) | (Nat, Int) => true,
-            (None, Opt(_)) | (Int | Nat, Float) | (Int, Nat) => {
+            (_, Any) | (Opt(_), None) | (Float, Int | Nat | Wide) | (Wide, Int | Nat) => true,
+            (Int, Nat) | (Nat, Int) if self.wide => {
+                self.put_cell(c, Wide);
+                true
+            }
+            (Nat, Int) => true,
+            (None, Opt(_)) | (Int | Nat | Wide, Float) | (Int, Nat) | (Int | Nat, Wide) => {
                 self.put_cell(c, t);
                 true
             }
@@ -759,7 +828,7 @@ impl<'a> Plain<'a> {
         }
         let (a, b) = (self.show(now), self.show(t));
         let fix = match (now, t) {
-            (T::Str, T::Int | T::Nat | T::Float) => ", convert with str(...)",
+            (T::Str, T::Int | T::Nat | T::Wide | T::Float) => ", convert with str(...)",
             (T::Int, T::Bool | T::Str) => ", convert with int(...)",
             (T::Bool, T::Int) => ", use True and False",
             _ => "",
@@ -783,6 +852,7 @@ impl<'a> Plain<'a> {
             T::Bool => "bool".into(),
             T::Int => "int".into(),
             T::Nat => "u64".into(),
+            T::Wide => "int".into(),
             T::Float => "float".into(),
             T::Str => "str".into(),
             T::Bytes => "bytes".into(),
@@ -829,6 +899,7 @@ impl<'a> Plain<'a> {
             T::Any | T::Int => vec![I64],
             T::Float => vec![Ty::F(64)],
             T::Nat | T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => vec![U64],
+            T::Wide => vec![U64, I64],
             T::Str | T::Bytes => vec![U64; 2],
             T::Opt(c) => {
                 let mut v = vec![Ty::Bool];
@@ -956,6 +1027,16 @@ impl<'a> Plain<'a> {
         self.b.branch(Bin::Eq, U64, n, Src::K(0), true, quiet);
         self.b.host(Host::PutS, &[fd, p, n, Src::K(1)], []);
         self.b.mark(quiet);
+        if self.leaves {
+            let kind = self.get_static(at::ERROR);
+            let error = self.b.label();
+            let exit = self.kind("SystemExit").unwrap() as u64;
+            self.b.branch(Bin::Ne, U64, kind, Src::K(exit), true, error);
+            let status = self.get_static(at::STATUS);
+            let v = self.b.convert(I64, Ty::I(32), status);
+            self.b.ops.push(Op::Exit { v });
+            self.b.mark(error);
+        }
         let (p, n) = (self.get_static(at::TRAP), self.get_static(at::TRAP + 8));
         self.b.host(Host::Write, &[fd, p, n], []);
         self.b.ops.push(Op::Exit { v: Src::K(101) });
@@ -1090,7 +1171,19 @@ impl<'a> Plain<'a> {
             return Ok(());
         }
         let site = (self.me, at.start);
-        let mut k = self.split.get(&site).copied().unwrap_or(0);
+        let mut k = self.split.get(&site).copied().unwrap_or_else(|| {
+            // A type that is not known yet most likely stays what it was.
+            let now = self.known.version(first);
+            let fits = now != MIXED && now != 0;
+            let cell = fits.then(|| self.versions.get(&(v, now))).flatten();
+            let t = cell.map(|v| self.of(self.vars[*v].cell));
+            if t.is_some_and(|t| self.agree(t, value.t, 0)) {
+                self.split.insert(site, now);
+                now
+            } else {
+                0
+            }
+        });
         let mut slot = self.version(v, k);
         while !self.join(self.vars[slot].cell, value.t) {
             k += 1;
@@ -1729,6 +1822,10 @@ impl<'a> Plain<'a> {
                         return Err(k.span.err("E_NAME", text));
                     };
                     if general <= 2 {
+                        if general == 2 && self.leaves {
+                            let exit = self.kind("SystemExit").unwrap() as u64;
+                            self.b.branch(Bin::Eq, U64, e[0], Src::K(exit), true, next);
+                        }
                         self.b.jump(take);
                         continue;
                     }

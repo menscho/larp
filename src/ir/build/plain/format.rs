@@ -51,6 +51,10 @@ impl<'a> Plain<'a> {
                 let t = self.lib("_int_text", std::slice::from_ref(v), at)?;
                 Ok(Value::new(T::Str, &t.p))
             }
+            T::Wide => {
+                let half = self.halves(v);
+                self.lib("_wide_text", &half, at)
+            }
             T::Float => self.lib("_float_text", std::slice::from_ref(v), at),
             T::Bool => Ok(self.constant_text(&[("False", false), ("True", true)], v.p[0])),
             T::Opt(_) => {
@@ -276,13 +280,15 @@ impl<'a> Plain<'a> {
         let v = match v.t {
             T::Bool => Value::new(T::Int, &v.p),
             T::Any => return Ok(self.zero(T::Str)),
-            T::Int | T::Nat if matches!(s.kind, b'f' | b'F' | b'%') => {
+            T::Int | T::Nat | T::Wide if matches!(s.kind, b'f' | b'F' | b'%') => {
                 self.coerce(&v, T::Float, at)
             }
+            T::Wide if !matches!(s.kind, 0 | b'd' | b'n') => self.coerce(&v, T::Int, at),
             _ => v,
         };
         let signed = Src::K(0);
         let (text, minus) = match v.t {
+            T::Wide => (self.text(&v, at)?, Some((I64, v.p[1]))),
             T::Int | T::Nat => {
                 let ty = if v.t == T::Nat { U64 } else { I64 };
                 let t = match s.kind {

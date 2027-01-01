@@ -105,8 +105,8 @@ class Python:
         return p.returncode == 0, p.stderr, [sys.executable, "-X", "utf8", file]
 
 
-def languages(names, old):
-    make = {"larp": lambda: Larp(ROOT / "larp.exe", (ROOT / "docs/card.md").read_text(encoding="utf-8")),
+def languages(names, old, card):
+    make = {"larp": lambda: Larp(ROOT / "larp.exe", card.read_text(encoding="utf-8")),
             "larp05": lambda: Larp(old, sp.check_output([old, "spec"], text=True, encoding="utf-8")),
             "rust": Rust, "zig": Zig, "blood": Blood, "python": Python}
     return {n: make[n]() for n in names}
@@ -229,9 +229,10 @@ def main():
     cli.add_argument("--repairs", type=int, default=4)
     cli.add_argument("--jobs", type=int, default=6)
     cli.add_argument("--old", type=Path, help="compiler for larp05")
+    cli.add_argument("--card", type=Path, default=ROOT / "docs/card.md", help="what the model reads about Larp")
     cli.add_argument("--output", type=Path, required=True)
     opt = cli.parse_args()
-    langs = languages(opt.langs, opt.old)
+    langs = languages(opt.langs, opt.old, opt.card)
     tasks = [t for t in (HELDOUT if opt.heldout else TASKS) if not opt.tasks or t.name in opt.tasks]
     if opt.tasks and len(tasks) != len(opt.tasks):
         cli.error("unknown task")

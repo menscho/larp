@@ -60,6 +60,10 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/control.txt"),
         ),
         (
+            include_str!("plain/wide.larp"),
+            include_str!("plain/wide.txt"),
+        ),
+        (
             include_str!("plain/keys.larp"),
             include_str!("plain/keys.txt"),
         ),
@@ -91,6 +95,13 @@ fn errors_keep_earlier_output() {
     );
     let exit = "import sys\nprint('bad', file=sys.stderr)\nsys.exit(3)\n";
     assert_eq!(run(exit, ""), (Some(3), String::new(), "bad\n".into()));
+}
+
+#[test]
+fn handlers_see_an_exit() {
+    let out = include_str!("plain/exits.txt").replace('\r', "");
+    let want = (Some(7), out, String::new());
+    assert_eq!(run(include_str!("plain/exits.larp"), ""), want);
 }
 
 #[test]

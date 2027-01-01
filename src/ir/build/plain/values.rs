@@ -48,6 +48,21 @@ impl<'a> Plain<'a> {
             (_, Any) => return self.any(),
             (Int | Bool, Float) => vec![self.b.convert(I64, F64, v.p[0])],
             (Nat, Float) => vec![self.b.convert(U64, F64, v.p[0])],
+            (Wide, Float) => {
+                let half = self.halves(v);
+                self.lib("_wide_float", &half, at)
+                    .map_or(vec![Src::K(0)], |v| v.p)
+            }
+            (Int | Nat | Bool, Wide) => self.broad(v).to_vec(),
+            (Wide, Int) => {
+                let sign = self.b.bin(Bin::Shr, I64, v.p[0], Src::K(63));
+                self.limit(Bin::Eq, I64, v.p[1], sign, "R_OVERFLOW", at);
+                vec![v.p[0]]
+            }
+            (Wide, Nat) => {
+                self.limit(Bin::Eq, I64, v.p[1], Src::K(0), "R_OVERFLOW", at);
+                vec![v.p[0]]
+            }
             (Int, Nat) | (Nat, Int) => {
                 self.limit(Bin::Ge, I64, v.p[0], Src::K(0), "R_OVERFLOW", at);
                 v.p.clone()
@@ -143,7 +158,7 @@ impl<'a> Plain<'a> {
         match v.t {
             T::Int => Ok(v.clone()),
             T::Bool | T::Any => Ok(Value::new(T::Int, &v.p)),
-            T::Nat | T::Opt(_) => Ok(self.coerce(v, T::Int, at)),
+            T::Nat | T::Wide | T::Opt(_) => Ok(self.coerce(v, T::Int, at)),
             t => self.wrong(at, "int", t),
         }
     }
@@ -151,7 +166,13 @@ impl<'a> Plain<'a> {
     /// An integer that is known while compiling. It can exceed 64 bits.
     pub fn constant(&self, n: &Node) -> Option<i128> {
         if let Ok(s) = n.atom() {
-            return s.as_bytes()[0].is_ascii_digit().then(|| integer(s))?;
+            return if s.as_bytes()[0].is_ascii_digit() {
+                integer(s)
+            } else if self.library_code() {
+                None
+            } else {
+                self.fixed.get(s).copied()
+            };
         }
         let (op, args) = n.call().ok()?;
         let v = |i: usize| self.constant(args.get(i)?);
@@ -160,16 +181,15 @@ impl<'a> Plain<'a> {
             ("**", 2) => v(0)?.checked_pow(u32::try_from(v(1)?).ok()?)?,
             ("<<", 2) => {
                 let (a, b) = (v(0)?, v(1)?);
-                (a.unsigned_abs() < 1 << 64 && (0..63).contains(&b)
-                    || a == 1 && (0..100).contains(&b))
-                .then(|| a << b)?
+                let by = (0..126).contains(&b).then(|| 1i128 << b)?;
+                a.checked_mul(by)?
             }
             ("+", 2) => v(0)?.checked_add(v(1)?)?,
             ("-", 2) => v(0)?.checked_sub(v(1)?)?,
             ("*", 2) => v(0)?.checked_mul(v(1)?)?,
             _ => return None,
         };
-        (r.unsigned_abs() < 1 << 100).then_some(r)
+        (r.unsigned_abs() < 1 << 126).then_some(r)
     }
     fn number(&self, v: i128, at: Span) -> Result<Value> {
         if let Ok(v) = i64::try_from(v) {
@@ -178,7 +198,11 @@ impl<'a> Plain<'a> {
         if let Ok(v) = u64::try_from(v) {
             return Ok(Value::new(T::Nat, &[Src::K(v)]));
         }
-        Err(at.err("E_NUMBER", "an int has 64 bits, this number has more"))
+        if self.library_code() {
+            return Err(at.err("E_NUMBER", "this number is too large"));
+        }
+        let half = [v as u64, (v >> 64) as u64].map(Src::K);
+        Ok(Value::new(T::Wide, &half))
     }
 
     pub fn expr(&mut self, n: &'a Node<'a>) -> Result<Value> {
@@ -317,7 +341,7 @@ impl<'a> Plain<'a> {
             ("neg" | "pos" | "~", [x]) => {
                 let v = self.load_at(x)?;
                 match (op, v.t) {
-                    (_, T::Any) | ("pos", T::Int | T::Float | T::Nat) => Ok(v),
+                    (_, T::Any) | ("pos", T::Int | T::Float | T::Nat | T::Wide) => Ok(v),
                     ("neg", T::Float) => {
                         let d = self.b.reg(F64);
                         let a = v.p[0];
@@ -330,11 +354,18 @@ impl<'a> Plain<'a> {
                         });
                         Ok(Value::new(T::Float, &[Src::R(d)]))
                     }
+                    ("~", T::Wide) => {
+                        let p = [(U64, 0), (I64, 1)];
+                        let p = p.map(|(ty, i)| self.b.bin(Bin::Xor, ty, v.p[i], Src::K(u64::MAX)));
+                        Ok(Value::new(T::Wide, &p))
+                    }
+                    ("neg", T::Wide) => self.arith("-", &Self::int(0), &v, span, n),
                     ("~", _) => {
                         let v = self.as_int(&v, x.span)?;
                         let r = self.b.bin(Bin::Xor, I64, v.p[0], Src::K(u64::MAX));
                         Ok(Value::new(T::Int, &[r]))
                     }
+                    ("neg", T::Nat) if self.wide => self.arith("-", &Self::int(0), &v, span, n),
                     _ => {
                         let v = self.as_int(&v, x.span)?;
                         self.arith("-", &Self::int(0), &v, span, n)
@@ -435,6 +466,10 @@ impl<'a> Plain<'a> {
             T::None | T::Any => (Bin::Ne, I64, zero, zero),
             T::Bool => (Bin::Ne, Ty::Bool, v.p[0], zero),
             T::Int | T::Nat => (Bin::Ne, I64, v.p[0], zero),
+            T::Wide => {
+                let any = self.b.bin(Bin::Or, U64, v.p[0], v.p[1]);
+                (Bin::Ne, U64, any, zero)
+            }
             T::Float => (Bin::Ne, F64, v.p[0], zero),
             T::Str | T::Bytes => (Bin::Ne, U64, v.p[1], zero),
             T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => {
@@ -480,6 +515,9 @@ impl<'a> Plain<'a> {
                 let first = self.expr(&items[0])?;
                 let mut left = self.keep(&first);
                 let n = items.len() / 2;
+                if items.iter().step_by(2).any(|n| self.edge(n)) {
+                    self.widen();
+                }
                 for i in 0..n {
                     let (op, right) = (items[2 * i + 1].atom()?, &items[2 * i + 2]);
                     let t = if matches!(op, "in" | "not_in" | "is" | "is_not") {
@@ -528,8 +566,9 @@ impl<'a> Plain<'a> {
         }
     }
     fn test(&mut self, op: &str, a: &'a Node<'a>, b: &'a Node<'a>) -> Result<Test> {
-        if let Some(t) = self.beyond(op, a, b)? {
-            return Ok(t);
+        let order = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
+        if order && (self.edge(a) || self.edge(b)) {
+            self.widen();
         }
         match op {
             "in" | "not_in" => {
@@ -564,24 +603,10 @@ impl<'a> Plain<'a> {
             }
         }
     }
-    /// A comparison with a number above 64 bits is decided already.
-    fn beyond(&mut self, op: &str, a: &'a Node<'a>, b: &'a Node<'a>) -> Result<Option<Test>> {
-        let out = |v: i128| v > u64::MAX.into() || v < i64::MIN.into();
-        let (x, v, swapped) = match (self.constant(a), self.constant(b)) {
-            (None, Some(v)) if out(v) => (a, v, false),
-            (Some(v), None) if out(v) => (b, v, true),
-            _ => return Ok(None),
-        };
-        let less = (v > 0) != swapped;
-        let r = match op {
-            "<" | "<=" => less,
-            ">" | ">=" => !less,
-            "!=" => true,
-            "==" => false,
-            _ => return Ok(None),
-        };
-        self.whole(x)?;
-        Ok(Some((Bin::Ne, I64, Src::K(r.into()), Src::K(0))))
+    /// A limit that 64 bits cannot pass, so what it is compared with needs more.
+    fn edge(&self, n: &Node) -> bool {
+        self.constant(n)
+            .is_some_and(|v| v >= i64::MAX.into() || v <= i64::MIN.into())
     }
     fn is_none(&mut self, v: &Value) -> Test {
         match v.t {
@@ -615,10 +640,25 @@ impl<'a> Plain<'a> {
         let zero = Src::K(0);
         Ok(match (a.t, b.t) {
             (T::Any, _) | (_, T::Any) => Self::never(),
+            (T::Wide, T::Int | T::Nat | T::Bool | T::Wide)
+            | (T::Int | T::Nat | T::Bool, T::Wide) => {
+                let ([al, ah], [bl, bh]) = (self.broad(&a), self.broad(&b));
+                let strict = match op {
+                    Bin::Le => Bin::Lt,
+                    Bin::Ge => Bin::Gt,
+                    _ => op,
+                };
+                let high = self.b.bin(strict, I64, ah, bh);
+                let same = self.b.bin(Bin::Eq, I64, ah, bh);
+                let low = self.b.bin(op, U64, al, bl);
+                let low = self.b.bin(Bin::And, Ty::Bool, same, low);
+                let r = self.b.bin(Bin::Or, Ty::Bool, high, low);
+                (Bin::Ne, Ty::Bool, r, zero)
+            }
             (T::Int | T::Bool, T::Int | T::Bool) => (op, I64, a.p[0], b.p[0]),
             (T::Nat, T::Nat) => (op, U64, a.p[0], b.p[0]),
-            (T::Int | T::Nat | T::Bool | T::Float, T::Float)
-            | (T::Float, T::Int | T::Nat | T::Bool) => {
+            (T::Int | T::Nat | T::Wide | T::Bool | T::Float, T::Float)
+            | (T::Float, T::Int | T::Nat | T::Wide | T::Bool) => {
                 let x = self.coerce(&a, T::Float, at);
                 let y = self.coerce(&b, T::Float, at);
                 (op, F64, x.p[0], y.p[0])
@@ -687,7 +727,10 @@ impl<'a> Plain<'a> {
                 self.b.mark(end);
                 Src::R(d)
             }
-            (T::Int | T::Nat | T::Bool | T::Float, T::Int | T::Nat | T::Bool | T::Float) => {
+            (
+                T::Int | T::Nat | T::Wide | T::Bool | T::Float,
+                T::Int | T::Nat | T::Wide | T::Bool | T::Float,
+            ) => {
                 let less = self.compare("<", &a, &b, at)?;
                 let less = self.bool(less).p[0];
                 let more = self.compare(">", &a, &b, at)?;
@@ -722,6 +765,13 @@ impl<'a> Plain<'a> {
                 self.b.mark(end);
                 (Bin::Ne, Ty::Bool, Src::R(d), zero)
             }
+            (Wide, Int | Nat | Bool | Wide) | (Int | Nat | Bool, Wide) => {
+                let ([al, ah], [bl, bh]) = (self.broad(a), self.broad(b));
+                let low = self.b.bin(Bin::Xor, U64, al, bl);
+                let high = self.b.bin(Bin::Xor, U64, ah, bh);
+                let any = self.b.bin(Bin::Or, U64, low, high);
+                (Bin::Eq, U64, any, zero)
+            }
             (Int | Bool, Int | Bool) | (Nat, Nat) => (Bin::Eq, I64, a.p[0], b.p[0]),
             (Int, Nat) | (Nat, Int) => {
                 let signed = if a.t == Int { a.p[0] } else { b.p[0] };
@@ -730,7 +780,7 @@ impl<'a> Plain<'a> {
                 let both = self.b.bin(Bin::And, Ty::Bool, fits, same);
                 (Bin::Ne, Ty::Bool, both, zero)
             }
-            (Float, Int | Nat | Bool | Float) | (Int | Nat | Bool, Float) => {
+            (Float, Int | Nat | Wide | Bool | Float) | (Int | Nat | Wide | Bool, Float) => {
                 let x = self.coerce(a, Float, at);
                 let y = self.coerce(b, Float, at);
                 (Bin::Eq, F64, x.p[0], y.p[0])
@@ -837,6 +887,12 @@ impl<'a> Plain<'a> {
             (None, Opt(_)) | (Bool, Int | Nat | Float) | (Int | Nat, Float) => {
                 (self.coerce(v, to, at), yes)
             }
+            (Int | Nat | Bool, Wide) => (self.coerce(v, to, at), yes),
+            (Wide, Int) => {
+                let sign = self.b.bin(Bin::Shr, I64, v.p[0], Src::K(63));
+                let ok = self.b.bin(Bin::Eq, I64, v.p[1], sign);
+                (Value::new(Int, &v.p[..1]), ok)
+            }
             (Int, Nat) | (Nat, Int) => {
                 let ok = self.b.bin(Bin::Ge, I64, v.p[0], Src::K(0));
                 (Value::new(to, &v.p), ok)
@@ -939,7 +995,7 @@ impl<'a> Plain<'a> {
     /// Whether a value can be in a container of `t`.
     fn kin(&self, a: T, b: T) -> bool {
         use T::*;
-        let plain = |t| matches!(t, Int | Nat | Float | Bool);
+        let plain = |t| matches!(t, Int | Nat | Wide | Float | Bool);
         match (a, b) {
             (Any, _) | (_, Any) => true,
             (None, Opt(_)) => true,
@@ -969,14 +1025,17 @@ impl<'a> Plain<'a> {
         }
         if let Ok(("call", [f, args @ ..])) = n.call() {
             if f.is("range") && self.builtin("range") && args.len() < 3 {
-                let v = self.as_int(v, at)?;
-                let first = self.whole(&args[0])?;
+                if args.iter().any(|n| self.edge(n)) {
+                    self.widen();
+                }
+                let first = self.load_at(&args[0])?;
                 let (lo, hi) = match args {
-                    [_, hi] => (first, self.whole(hi)?),
+                    [_, hi] => (first, self.load_at(hi)?),
                     _ => (Self::int(0), first),
                 };
-                let a = self.b.bin(Bin::Ge, I64, v.p[0], lo.p[0]);
-                let b = self.b.bin(Bin::Lt, I64, v.p[0], hi.p[0]);
+                let a = self.compare(">=", v, &lo, at)?;
+                let b = self.compare("<", v, &hi, at)?;
+                let (a, b) = (self.bool(a).p[0], self.bool(b).p[0]);
                 let both = self.b.bin(Bin::And, Ty::Bool, a, b);
                 return Ok((Bin::Ne, Ty::Bool, both, Src::K(0)));
             }
@@ -1085,7 +1144,7 @@ impl<'a> Plain<'a> {
         }
         let v = self.load_at(n)?;
         match v.t {
-            T::Int | T::Nat | T::Bool | T::Any => Ok(v.p[0]),
+            T::Int | T::Nat | T::Wide | T::Bool | T::Any => Ok(v.p[0]),
             t => self.wrong(n.span, "int", t),
         }
     }
@@ -1098,8 +1157,8 @@ impl<'a> Plain<'a> {
         n: &Node<'a>,
     ) -> Result<Value> {
         use T::*;
-        let number = |t| matches!(t, Int | Nat | Bool | Float);
-        let whole = |t| matches!(t, Int | Nat | Bool);
+        let number = |t| matches!(t, Int | Nat | Wide | Bool | Float);
+        let whole = |t| matches!(t, Int | Nat | Wide | Bool);
         match (op, a.t, b.t) {
             (_, Any, _) | (_, _, Any) => {
                 // A known text or list settles the type already.
@@ -1235,6 +1294,9 @@ impl<'a> Plain<'a> {
             };
             return Ok(Value::new(Float, &[r]));
         }
+        if a.t == Wide || b.t == Wide || self.wide && !self.library_code() && self.grows(op, a, b) {
+            return self.wide_arith(op, a, b, at);
+        }
         let t = if a.t == Nat || b.t == Nat { Nat } else { Int };
         let ty = if t == Nat { U64 } else { I64 };
         let conv = |p: &mut Self, v: &Value| match v.t {
@@ -1256,6 +1318,8 @@ impl<'a> Plain<'a> {
                         self.limit(Bin::Le, U64, y, most, "R_SHIFT", at);
                     }
                     self.b.bin(Bin::Shr, ty, x, k)
+                } else if self.library_code() {
+                    self.b.bin(Bin::Shl, ty, x, y)
                 } else {
                     let fine = self.b.label();
                     let d = self.b.reg(ty);
@@ -1272,6 +1336,125 @@ impl<'a> Plain<'a> {
             }
         };
         Ok(Value::new(t, &[r]))
+    }
+    /// Both halves of an integer.
+    fn broad(&mut self, v: &Value) -> [Src; 2] {
+        match (v.t, v.p[0]) {
+            (T::Wide, _) => [v.p[0], v.p[1]],
+            (T::Int, Src::K(k)) => [v.p[0], Src::K((k as i64 >> 63) as u64)],
+            (T::Int, x) => [x, self.b.bin(Bin::Shr, I64, x, Src::K(63))],
+            (_, x) => [x, Src::K(0)],
+        }
+    }
+    /// The halves as arguments for the library.
+    pub fn halves(&mut self, v: &Value) -> Vec<Value> {
+        let [low, high] = self.broad(v);
+        vec![Value::new(T::Nat, &[low]), Value::new(T::Int, &[high])]
+    }
+    /// Keep results above 64 bits from now on.
+    fn widen(&mut self) {
+        if !self.wide && !self.library_code() {
+            self.wide = true;
+            self.changed = true;
+        }
+    }
+    /// Whether the result of two smaller integers can need 128 bits. Counting
+    /// in small steps never gets there.
+    fn grows(&self, op: &str, a: &Value, b: &Value) -> bool {
+        let small = |v: &Value| {
+            v.t == T::Int && matches!(v.p[0], Src::K(k) if (k as i64).unsigned_abs() < 1 << 31)
+        };
+        match op {
+            "+" | "-" if a.t != T::Nat && b.t != T::Nat => !small(a) && !small(b),
+            "+" | "-" | "*" | "<<" => true,
+            _ => (a.t == T::Nat) != (b.t == T::Nat),
+        }
+    }
+    fn wide_arith(&mut self, op: &str, a: &Value, b: &Value, at: Span) -> Result<Value> {
+        let zero = Src::K(0);
+        let ([al, ah], [bl, bh]) = (self.broad(a), self.broad(b));
+        let mut all = self.halves(a);
+        let checked = |p: &mut Self, r: Value| {
+            let [ok, low, high] = r.p[..] else {
+                return p.zero(T::Wide);
+            };
+            p.limit(Bin::Ne, Ty::Bool, ok, zero, "R_OVERFLOW", at);
+            Value::new(T::Wide, &[low, high])
+        };
+        Ok(match op {
+            "+" | "-" => {
+                let code = Bin::parse(op).unwrap();
+                let low = self.b.bin(code, U64, al, bl);
+                let (x, y) = if op == "+" { (low, al) } else { (al, bl) };
+                let carry = self.b.bin(Bin::Lt, U64, x, y);
+                let carry = self.b.convert(Ty::Bool, I64, carry);
+                let high = self.b.bin(code, I64, ah, bh);
+                let high = self.b.bin(code, I64, high, carry);
+                let (p, q) = if op == "+" { (high, bh) } else { (bh, ah) };
+                let first = self.b.bin(Bin::Xor, I64, ah, p);
+                let second = self.b.bin(Bin::Xor, I64, high, q);
+                let both = self.b.bin(Bin::And, I64, first, second);
+                self.limit(Bin::Ge, I64, both, zero, "R_OVERFLOW", at);
+                Value::new(T::Wide, &[low, high])
+            }
+            "*" => {
+                all.extend(self.halves(b));
+                let r = self.lib("_wide_times", &all, at)?;
+                checked(self, r)
+            }
+            "//" | "%" => {
+                let any = self.b.bin(Bin::Or, U64, bl, bh);
+                self.check(Bin::Ne, U64, any, zero, "R_ZERO", at);
+                all.extend(self.halves(b));
+                let r = self.lib("_wide_divide", &all, at)?;
+                match (op, b.t, &r.p[..]) {
+                    ("%", T::Int | T::Nat, [_, _, low, _]) => Value::new(b.t, &[*low]),
+                    ("%", _, [_, _, low, high]) | (_, _, [low, high, _, _]) => {
+                        Value::new(T::Wide, &[*low, *high])
+                    }
+                    _ => self.zero(T::Wide),
+                }
+            }
+            "&" | "|" | "^" => {
+                let code = Bin::parse(op).unwrap();
+                let low = self.b.bin(code, U64, al, bl);
+                let high = self.b.bin(code, I64, ah, bh);
+                Value::new(T::Wide, &[low, high])
+            }
+            _ => {
+                self.check(Bin::Ge, I64, bh, zero, "R_SHIFT", at);
+                let most = self.b.bin(Bin::Min, U64, bl, Src::K(128));
+                let k = self.b.bin(Bin::Eq, I64, bh, zero);
+                let k = self.pick(k, most, Src::K(128));
+                all.push(Value::new(T::Int, &[k]));
+                let left = op == "<<";
+                let name = if left { "_wide_left" } else { "_wide_right" };
+                let r = self.lib(name, &all, at)?;
+                if left {
+                    checked(self, r)
+                } else {
+                    Value {
+                        t: T::Wide,
+                        p: cut(&r, 0, 2),
+                    }
+                }
+            }
+        })
+    }
+    fn wide_power(&mut self, all: &[Value], at: Span) -> Result<Value> {
+        let r = self.lib("_wide_power", all, at)?;
+        let p = cut(&r, 0, 3);
+        self.limit(Bin::Ne, Ty::Bool, p[0], Src::K(0), "R_OVERFLOW", at);
+        Ok(Value::new(T::Wide, &p[1..]))
+    }
+    fn pick(&mut self, test: Src, yes: Src, no: Src) -> Src {
+        let d = self.b.reg(I64);
+        let end = self.b.label();
+        self.b.set(d, yes);
+        self.b.branch(Bin::Ne, Ty::Bool, test, Src::K(0), true, end);
+        self.b.set(d, no);
+        self.b.mark(end);
+        Src::R(d)
     }
     /// Add, subtract or multiply, and stop if 64 bits are too few.
     pub fn exactly(&mut self, op: Bin, ty: Ty, x: Src, y: Src, at: Span) -> Src {
@@ -1370,6 +1553,13 @@ impl<'a> Plain<'a> {
             }
             let x = self.coerce(a, T::Float, at);
             return Ok(self.square_root(&x, at));
+        }
+        if a.t == T::Wide || self.wide && matches!(a.t, T::Int | T::Nat) {
+            let y = self.as_int(b, at)?;
+            self.limit(Bin::Ge, I64, y.p[0], Src::K(0), "R_POWER", at);
+            let mut all = self.halves(a);
+            all.push(y);
+            return self.wide_power(&all, at);
         }
         let t = if a.t == T::Bool { T::Int } else { a.t };
         let (x, y) = (Value::new(t, &a.p), self.as_int(b, at)?.p[0]);

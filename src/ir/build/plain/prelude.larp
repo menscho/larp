@@ -1161,3 +1161,215 @@ def _repr_set(xs):
     if len(xs) == 0: return "set()"
     return _repr_list(xs, "{", "}")
 
+# Integers of 128 bits, as an unsigned low and a signed high half.
+def _wide_minus(low, high):
+    high = -1 - high
+    if low == 0: high += 1
+    return _bits(0) - low, high
+
+def _high(a, b):
+    mask = 4294967295
+    low = a & mask
+    a = a >> 32
+    c = b & mask
+    b = b >> 32
+    t = a * c + ((low * c) >> 32)
+    u = low * b + (t & mask)
+    return a * b + (t >> 32) + (u >> 32)
+
+def _wide_times(a, x, b, y):
+    minus = (x < 0) != (y < 0)
+    if x < 0: a, x = _wide_minus(a, x)
+    if y < 0: b, y = _wide_minus(b, y)
+    none = _bits(0)
+    if x < 0 or y < 0 or x != 0 and y != 0: return False, none, 0
+    if _high(_bits(x), b) != 0 or _high(_bits(y), a) != 0: return False, none, 0
+    more = _signed(_bits(x) * b + _bits(y) * a)
+    high = _signed(_high(a, b))
+    if more < 0 or high < 0 or high + more < 0: return False, none, 0
+    low = a * b
+    high = high + more
+    if minus: low, high = _wide_minus(low, high)
+    return True, low, high
+
+def _wide_divide(a, x, b, y):
+    minus = x < 0
+    other = y < 0
+    if minus: a, x = _wide_minus(a, x)
+    if other: b, y = _wide_minus(b, y)
+    u = _bits(x)
+    v = _bits(y)
+    q = _bits(0)
+    p = _bits(0)
+    r = _bits(0)
+    s = _bits(0)
+    if u == 0 and v == 0:
+        q = a // b
+        r = a % b
+    elif v == 0 and b >> 32 == 0:
+        p = u // b
+        t = ((u % b) << 32) | (a >> 32)
+        q = (t // b) << 32
+        t = ((t % b) << 32) | (a & 4294967295)
+        q = q | (t // b)
+        r = t % b
+    else:
+        for i in range(128):
+            s = (s << 1) | (r >> 63)
+            r = (r << 1) | (u >> 63)
+            u = (u << 1) | (a >> 63)
+            a = a << 1
+            p = (p << 1) | (q >> 63)
+            q = q << 1
+            if s > v or s == v and r >= b:
+                if r < b: s = s - 1
+                r = r - b
+                s = s - v
+                q = q | 1
+    low = q
+    high = _signed(p)
+    rest = r
+    top = _signed(s)
+    if minus != other:
+        if r != 0 or s != 0:
+            low = low + 1
+            if low == 0: high += 1
+            rest = b - r
+            top = _signed(v - s)
+            if b < r: top -= 1
+        low, high = _wide_minus(low, high)
+    if other: rest, top = _wide_minus(rest, top)
+    return low, high, rest, top
+
+def _wide_left(a, x, k):
+    none = _bits(0)
+    sign = x >> 63
+    if k == 0 or a == 0 and x == 0: return True, a, x
+    if k < 64:
+        high = _signed((_bits(x) << k) | (a >> (64 - k)))
+        return high >> k == x, a << k, high
+    if k > 127 or x != _signed(a) >> 63: return False, none, 0
+    high = _signed(a << (k - 64))
+    return high >> (k - 64) == _signed(a), none, high
+
+def _wide_right(a, x, k):
+    sign = x >> 63
+    if k == 0: return a, x
+    if k < 64: return (a >> k) | (_bits(x) << (64 - k)), x >> k
+    if k > 127: return _bits(sign), sign
+    return _bits(x >> (k - 64)), sign
+
+def _wide_power(a, x, n):
+    low = _bits(1)
+    high = 0
+    while True:
+        if n & 1:
+            ok, low, high = _wide_times(low, high, a, x)
+            if not ok: return False, low, high
+        n = n >> 1
+        if n == 0: return True, low, high
+        ok, a, x = _wide_times(a, x, a, x)
+        if not ok: return False, a, x
+
+def _wide_length(a, x):
+    if x < 0: a, x = _wide_minus(a, x)
+    n = 0
+    if x != 0:
+        n = 64
+        a = _bits(x)
+    while a != 0:
+        a = a >> 1
+        n += 1
+    return n
+
+def _wide_float(a, x):
+    minus = x < 0
+    if minus: a, x = _wide_minus(a, x)
+    u = _bits(x)
+    scale = 1.0
+    while u != 0:
+        # The last bit says that more follows, so the result is rounded once.
+        a = (a >> 1) | (a & 1) | (u << 63)
+        u = u >> 1
+        scale = scale * 2.0
+    v = float(a) * scale
+    if minus: return -v
+    return v
+
+def _wide_text(a, x):
+    minus = x < 0
+    if minus: a, x = _wide_minus(a, x)
+    if x < 0: return "-170141183460469231731687303715884105728"
+    p = _alloc(48)
+    i = 48
+    while x != 0:
+        a, x, r, top = _wide_divide(a, x, _bits(1000000000), 0)
+        d = _signed(r)
+        for k in range(9):
+            i -= 1
+            _setbyte(p + i, 48 + d % 10)
+            d = d // 10
+    while True:
+        i -= 1
+        _setbyte(p + i, 48 + _signed(a % 10))
+        a = a // 10
+        if a == 0: break
+    if minus:
+        i -= 1
+        _setbyte(p + i, 45)
+    return _text(p + i, 48 - i)
+
+def _parse_wide(s):
+    code, v = _parse_int(s, 10)
+    a = _bits(v)
+    x = v >> 63
+    if code != 2: return code, a, x
+    a = _bits(0)
+    x = 0
+    for i in range(len(s)):
+        c = _at(s, i)
+        if _digit(c):
+            if x > 922337203685477580: return 2, a, x
+            x = x * 10 + _signed(_high(a, _bits(10)))
+            a = a * 10
+            d = a + (c - 48)
+            if d < a: x += 1
+            a = d
+    if _at(_strip(s, True, True), 0) == 45: a, x = _wide_minus(a, x)
+    return 0, a, x
+
+# Shewchuk: the parts never lose a bit, so only the result is rounded.
+def _exact_sum(xs):
+    ps = [0.0]
+    total = 0.0
+    for x in xs:
+        total = total + x
+        n = 0
+        i = 0
+        while i < len(ps):
+            y = ps[i]
+            if (x if x > 0.0 else -x) < (y if y > 0.0 else -y): x, y = y, x
+            high = x + y
+            low = y - (high - x)
+            if low != 0.0:
+                ps[n] = low
+                n += 1
+            x = high
+            i += 1
+        _setlen(ps, n)
+        ps.append(x)
+    if not (total - total == 0.0): return total
+    n = len(ps) - 1
+    high = ps[n]
+    low = 0.0
+    while n > 0 and low == 0.0:
+        n -= 1
+        x = high
+        y = ps[n]
+        high = x + y
+        low = y - (high - x)
+    if n > 0 and (low < 0.0 and ps[n - 1] < 0.0 or low > 0.0 and ps[n - 1] > 0.0):
+        y = low * 2.0
+        x = high + y
+        if x - high == y: return x
+    return high

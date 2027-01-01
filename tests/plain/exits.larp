@@ -1,0 +1,33 @@
+import sys
+def f(n):
+    if n == 3: sys.exit(7)
+    return n
+try:
+    sys.exit(4)
+except SystemExit:
+    print('caught')
+try:
+    f(3)
+except Exception:
+    print('no')
+except:
+    print('bare')
+try:
+    try:
+        f(3)
+    except ValueError:
+        print('no')
+    finally:
+        print('fin')
+except BaseException:
+    print('base')
+def g():
+    return f(1)
+print(g())
+try:
+    f(3)
+except SystemExit:
+    print('again')
+    raise
+except Exception:
+    sys.exit(1)

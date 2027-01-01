@@ -513,13 +513,13 @@ impl<'a> Plain<'a> {
         } else {
             self.unwrap(v, at)
         };
-        let number = matches!(v.t, T::Int | T::Nat | T::Bool | T::Any);
+        let number = matches!(v.t, T::Int | T::Nat | T::Wide | T::Bool | T::Any);
         let text = matches!(v.t, T::Str | T::Bytes);
         match name {
             "str" if v.t == T::Bytes => Ok(Value::new(T::Str, &v.p)),
             "str" => self.text(v, at),
             "repr" | "ascii" => self.repr(v, at),
-            "int" if v.t == T::Nat => Ok(v.clone()),
+            "int" if matches!(v.t, T::Nat | T::Wide) => Ok(v.clone()),
             "int" if number => self.as_int(v, at),
             "int" if v.t == T::Float => {
                 let (lo, hi) = (-9223372036854775808f64, 9223372036854775808f64);
@@ -527,6 +527,17 @@ impl<'a> Plain<'a> {
                 self.limit(Bin::Lt, F64, v.p[0], Src::K(hi.to_bits()), "R_OVERFLOW", at);
                 let r = self.b.convert(F64, I64, v.p[0]);
                 Ok(Value::new(T::Int, &[r]))
+            }
+            "int" if text && self.wide => {
+                let [p, n] = v.p[..] else {
+                    return Ok(self.zero(T::Wide));
+                };
+                let text = Value::new(T::Str, &[p, n]);
+                let r = self.lib("_parse_wide", &[text], at)?;
+                let p = cut(&r, 0, 3);
+                self.check(Bin::Ne, U64, p[0], Src::K(1), "R_VALUE", at);
+                self.limit(Bin::Eq, U64, p[0], Src::K(0), "R_OVERFLOW", at);
+                Ok(Value::new(T::Wide, &p[1..]))
             }
             "int" if text => self.parse_int(v, Src::K(10), at),
             "u64" if number => Ok(self.coerce(
@@ -561,7 +572,7 @@ impl<'a> Plain<'a> {
                 Ok(self.bool(t))
             }
             "len" => match v.t {
-                T::Int | T::Nat | T::Float | T::Bool | T::None => {
+                T::Int | T::Nat | T::Wide | T::Float | T::Bool | T::None => {
                     self.wrong(at, "a list or str", v.t)
                 }
                 _ => {
@@ -581,6 +592,10 @@ impl<'a> Plain<'a> {
                 Ok(Value::new(T::Float, &[Src::R(d)]))
             }
             "abs" if v.t == T::Nat => Ok(v.clone()),
+            "abs" if v.t == T::Wide => {
+                let minus = self.arith("-", &Self::int(0), v, at, n)?;
+                self.better("max", v, &minus, n)
+            }
             "abs" if number => {
                 let v = self.as_int(v, at)?.p[0];
                 self.limit(Bin::Ne, I64, v, Src::K(1 << 63), "R_OVERFLOW", at);
@@ -1094,7 +1109,7 @@ impl<'a> Plain<'a> {
                         return self.plain(n, "use x is None to tell the two kinds apart");
                     }
                     let same = std::mem::discriminant(&want) == std::mem::discriminant(&v.t);
-                    r |= same || want == T::Int && matches!(v.t, T::Bool | T::Nat);
+                    r |= same || want == T::Int && matches!(v.t, T::Bool | T::Nat | T::Wide);
                 }
                 Ok(flag(r))
             }
@@ -1209,6 +1224,13 @@ impl<'a> Plain<'a> {
                 f.take(self, &Self::int(1), n)?;
                 self.each(x, &mut |p, v| f.take(p, v, n))?;
                 f.finish(self, None, n)
+            }
+            ("math.fsum", [x]) => {
+                let c = self.cell_at(n, "exact");
+                self.merge(c, T::Float, "a value", span)?;
+                let all = self.empty(T::List(c), 0);
+                self.each(x, &mut |p, v| p.append(&all, v, span))?;
+                self.lib("_exact_sum", &[all], span)
             }
             ("math.hypot", [a, b]) => {
                 let x = self.load_at(a)?;
@@ -1505,16 +1527,26 @@ impl<'a> Plain<'a> {
         }
     }
     pub fn exit(&mut self, args: &'a [Node<'a>], at: Span) -> Result<()> {
-        if !self.fences.is_empty() {
-            return Err(at.err("E_PLAIN", "leaving a try with finally is not supported"));
-        }
         let v = match args {
             [] => Self::int(0),
             [x, ..] => self.expr(x)?,
         };
+        if self.handler().is_some() {
+            // Handlers see an exit like any other exception.
+            self.changed |= !self.leaves;
+            self.leaves = true;
+            let (code, text) = match v.t {
+                T::None | T::Any => (Src::K(0), self.literal("")),
+                T::Int | T::Bool | T::Nat | T::Wide => (v.p[0], self.literal("")),
+                _ => (Src::K(1), self.text(&v, at)?),
+            };
+            self.set_static(at::STATUS, code);
+            self.throw("SystemExit", &text, "R_RAISE", at);
+            return Ok(());
+        }
         let code = match v.t {
             T::None | T::Any => Src::K(0),
-            T::Int | T::Bool | T::Nat => self.b.convert(I64, I32, v.p[0]),
+            T::Int | T::Bool | T::Nat | T::Wide => self.b.convert(I64, I32, v.p[0]),
             _ => {
                 let s = self.text(&v, at)?;
                 self.b
@@ -1646,6 +1678,10 @@ impl<'a> Plain<'a> {
             }
             T::Dict(..) => self.dict_method(&v, name, &all, &named, n)?,
             T::Set(_) => self.set_method(&v, name, &all, n)?,
+            T::Wide if name == "bit_length" => {
+                let half = self.halves(&v);
+                Some(self.lib("_wide_length", &half, n.span)?)
+            }
             T::Int | T::Nat | T::Bool => match name {
                 "bit_length" | "bit_count" => {
                     let x = if v.t == T::Nat {
@@ -2397,6 +2433,8 @@ impl<'a> Plain<'a> {
             "_seek" => int(self.seek(&v[0], &v[1], at)?),
             "_hash" => int(self.hash(&v[0], at)?),
             "_cmp" => int(self.order(&v[0], &v[1], at)?),
+            "_bits" => Ok(Value::new(T::Nat, &v[0].p[..1])),
+            "_signed" => int(a(0)),
             "_trunc" => int(self.b.convert(F64, I64, a(0))),
             "_inf" => Ok(Value::new(T::Float, &[Src::K(f64::INFINITY.to_bits())])),
             "_number" => {
@@ -2450,6 +2488,16 @@ impl<'a> Plain<'a> {
             T::Any | T::None => Src::K(0),
             T::Int | T::Nat | T::Bool => {
                 self.lib("_hash_int", &[Value::new(T::Int, &v.p)], at)?.p[0]
+            }
+            T::Wide => {
+                // Small numbers hash like an int.
+                let sign = self.b.bin(Bin::Shr, I64, v.p[0], Src::K(63));
+                let high = self.b.bin(Bin::Xor, I64, sign, v.p[1]);
+                let high = self
+                    .b
+                    .bin(Bin::Mul, I64, high, Src::K(0x9e37_79b9_7f4a_7c15));
+                let mix = self.b.bin(Bin::Xor, I64, v.p[0], high);
+                self.hash(&Value::new(T::Int, &[mix]), at)?
             }
             T::Float => {
                 // Both zeros are the same key.
@@ -2505,6 +2553,8 @@ struct Fold<'a> {
     found: Reg,
     key: Option<&'a Node<'a>>,
     best: Vec<Reg>,
+    /// What rounding took from a sum, added at the end like CPython does.
+    lost: Reg,
     end: u32,
 }
 impl<'a> Fold<'a> {
@@ -2524,6 +2574,8 @@ impl<'a> Fold<'a> {
         }
         let found = p.b.reg(Ty::Bool);
         p.b.set(found, Src::K(0));
+        let lost = p.b.reg(F64);
+        p.b.set(lost, Src::K(0));
         let end = p.b.label();
         Self {
             name,
@@ -2533,6 +2585,7 @@ impl<'a> Fold<'a> {
             found,
             key: None,
             best: Vec::new(),
+            lost,
             end,
         }
     }
@@ -2560,7 +2613,7 @@ impl<'a> Fold<'a> {
                 // The first value replaces the start, so a list or float stays one.
                 if !matches!(
                     v.t,
-                    T::Int | T::Nat | T::Bool | T::Float | T::Any | T::List(_)
+                    T::Int | T::Nat | T::Wide | T::Bool | T::Float | T::Any | T::List(_)
                 ) {
                     return p.wrong(at, "a number", v.t);
                 }
@@ -2590,6 +2643,19 @@ impl<'a> Fold<'a> {
                     return Ok(());
                 }
                 let r = p.arith(op, &self.value(), &v, at, n)?;
+                p.merge(self.cell, r.t, "the sum", at)?;
+                if (op, self.t, r.t) == ("+", T::Float, T::Float) {
+                    let old = Src::R(self.out[0]);
+                    let x = p.coerce(&v, T::Float, at).p[0];
+                    let (new, sub) = (r.p[0], Bin::Sub);
+                    let part = p.b.bin(sub, F64, new, old);
+                    let rest = p.b.bin(sub, F64, new, part);
+                    let a = p.b.bin(sub, F64, old, rest);
+                    let b = p.b.bin(sub, F64, x, part);
+                    let both = p.b.bin(Bin::Add, F64, a, b);
+                    let all = p.b.bin(Bin::Add, F64, Src::R(self.lost), both);
+                    p.b.set(self.lost, all);
+                }
                 let r = p.coerce(&r, self.t, at);
                 p.hold(&self.out, &r);
             }
@@ -2658,6 +2724,15 @@ impl<'a> Fold<'a> {
             }
         }
         p.b.mark(self.end);
+        if let ("sum", T::Float) = (self.name, self.t) {
+            let (lost, end) = (Src::R(self.lost), p.b.label());
+            // Infinite sums have lost nothing that counts.
+            let finite = p.b.bin(Bin::Sub, F64, lost, lost);
+            p.b.branch(Bin::Eq, F64, finite, Src::K(0), false, end);
+            let all = p.b.bin(Bin::Add, F64, Src::R(self.out[0]), lost);
+            p.b.set(self.out[0], all);
+            p.b.mark(end);
+        }
         if let ("sum", T::List(_)) = (self.name, self.t) {
             let end = p.b.label();
             p.b.branch(Bin::Ne, Ty::Bool, Src::R(self.found), Src::K(0), true, end);
