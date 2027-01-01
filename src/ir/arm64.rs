@@ -584,6 +584,10 @@ mod tests {
             ops: vec![Op::Jump { to: 0 }, Op::Trap { trap: 0 }],
             ..Func::default()
         });
+        for linux in [false, true] {
+            let image = crate::link::arm(compile(&m, Some(12)).unwrap(), linux).unwrap();
+            assert_eq!(image.imports.is_empty(), linux);
+        }
         let o = compile(&m, Some(12)).unwrap();
         assert!(
             o.sections[0]
