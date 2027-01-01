@@ -5,15 +5,19 @@
 //! unsigned types and bool, sign-extended for signed types. Floats are bits.
 use crate::types::*;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+// Clippy checks the binary as a test target even with bin.test = false.
+#[cfg(all(any(not(test), clippy), windows, target_arch = "x86_64"))]
 mod asm;
+#[cfg(any(not(test), clippy))]
 pub mod build;
+#[cfg(any(not(test), clippy))]
 pub mod eval;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(not(test), clippy), windows, target_arch = "x86_64"))]
 pub mod jit;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg_attr(test, path = "ir/opt.rs")]
 pub mod opt;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(not(test), clippy), windows, target_arch = "x86_64"))]
 pub mod x64;
 
 pub type Reg = u32;

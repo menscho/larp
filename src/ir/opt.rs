@@ -1,11 +1,17 @@
 //! Native-only rewrites of the checked register program.
 use super::*;
 use Src::{K, R};
+#[path = "opt/bounds.rs"]
 mod bounds;
+#[path = "opt/count.rs"]
 mod count;
+#[path = "opt/loops.rs"]
 mod loops;
+#[path = "opt/reuse.rs"]
 mod reuse;
+#[path = "opt/select.rs"]
 mod select;
+#[path = "opt/simplify.rs"]
 mod simplify;
 
 pub fn optimize(m: &mut Module) {
