@@ -1589,7 +1589,7 @@ impl Gen<'_> {
         let mut until = vec![0u32; names.len()];
         let mut heat = vec![0f32; names.len()];
         let mut dead = vec![false; n];
-        let weight = |k: usize| 8f32.powi(nest[k].min(8));
+        let weight = |k: usize| (1u32 << (3 * nest[k].min(8))) as f32;
         let each = |now: &[u64], f: &mut dyn FnMut(usize)| {
             for (w, &word) in now.iter().enumerate() {
                 let mut word = word;

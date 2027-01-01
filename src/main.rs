@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, target_env = "msvc"), no_main)]
+
 mod advisor;
 mod agent;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -7,6 +9,7 @@ mod diagnose;
 mod direct;
 mod driver;
 mod ir;
+mod json;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod link;
 mod lower;
@@ -19,9 +22,10 @@ mod program;
 mod records;
 mod storage;
 mod syntax;
+mod temp;
 mod types;
 
-use serde_json::{Value, json};
+use crate::json::{Map, Value, json};
 use std::{
     env, fs,
     io::{self, Read},
@@ -305,7 +309,7 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
         let text = format!("{} does not compile: {} {}", opt.other, e.code, e.message);
         failure("E_DIFF", text)
     })?;
-    let list = found.as_object().into_iter().flatten();
+    let list = found.as_object().into_iter().flat_map(Map::iter);
     let changed = list.clone().any(|(_, r)| r.get("old").is_some());
     if opt.json {
         report(opt, json!({"functions":found}), "");
@@ -469,7 +473,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         if opt.json {
             report(opt, r, "");
         } else {
-            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            println!("{}", r.pretty());
         }
         return Ok(0);
     }
@@ -551,7 +555,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         data["target"] = json!(opt.target);
         data["backend"] = json!(backend);
         data["up_to_date"] = json!(reused);
-        data["output"] = json!(dest);
+        data["output"] = json!(dest.to_string_lossy());
         data["binary_bytes"] = json!(bytes);
         let status = if reused { "up to date  " } else { "" };
         report(
@@ -580,7 +584,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
             Err(_) => {}
         }
     }
-    let tmp = tempfile::tempdir().map_err(driver::io_error)?;
+    let tmp = temp::Temp::folder(&env::temp_dir()).map_err(driver::io_error)?;
     let dest = tmp
         .path()
         .join(format!("program{}", env::consts::EXE_SUFFIX));
@@ -708,12 +712,35 @@ fn run() -> i32 {
     }
 }
 
+/// The process starts here, without the start code of the C library: std needs
+/// none of it. The linker reserves an 8 MiB stack for deep syntax.
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+extern "system" fn start() -> ! {
+    std::process::exit(run())
+}
+
+/// What the prebuilt std asks of the C++ library. The real parts would bring
+/// 40 KB of C start code along, and a process that never unwinds needs none.
+#[cfg(all(windows, target_env = "msvc"))]
+mod crt {
+    /// Panics abort, so this only tells the system to look for the next handler.
+    #[unsafe(no_mangle)]
+    extern "C" fn __CxxFrameHandler3() -> i32 {
+        1
+    }
+    /// `process::exit` flushes the output. Nothing else waits for the end.
+    #[unsafe(no_mangle)]
+    extern "C" fn atexit(_: extern "C" fn()) -> i32 {
+        0
+    }
+    #[unsafe(export_name = "\x01??_7type_info@@6B@")]
+    static TYPE_INFO: usize = 0;
+}
+
+// Elsewhere create an equivalent thread instead of relying on host defaults.
+#[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
-    // On MSVC the linker reserves an 8 MiB main stack. Elsewhere create
-    // an equivalent thread for deep syntax without depending on host defaults.
-    #[cfg(all(windows, target_env = "msvc"))]
-    let status = run();
-    #[cfg(not(all(windows, target_env = "msvc")))]
     let status = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(run)

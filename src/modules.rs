@@ -3,9 +3,9 @@ use crate::memory::HashSet;
 use crate::{
     driver::io_error,
     failure,
+    json::{Value, json},
     syntax::{self, Error, Form, Result},
 };
-use serde_json::{Value, json};
 use std::{
     io::Read,
     path::{Path, PathBuf},
