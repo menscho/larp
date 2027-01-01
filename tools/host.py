@@ -8,12 +8,45 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import tempfile
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/ir/host.c"
+
+
+def strip_coff(obj):
+    """Keep external symbols and relocation targets. Larp links each section
+    independently and never reads file records or auxiliary symbol records."""
+    sections, table, count = struct.unpack_from("<H4xII", obj, 2)
+    out = bytearray(obj[:table])
+    out[4:8] = bytes(4)  # Timestamp
+    refs = {}
+    for i in range(sections):
+        start, n = struct.unpack_from("<I4xH", obj, 20 + 40 * i + 24)
+        for j in range(n):
+            at = start + 10 * j + 4
+            index, = struct.unpack_from("<I", obj, at)
+            refs.setdefault(index, []).append(at)
+
+    i = kept = 0
+    while i < count:
+        at = table + 18 * i
+        kind, extra = obj[at + 16:at + 18]
+        if kind == 2 or i in refs:
+            for at_ref in refs.pop(i, ()):
+                struct.pack_into("<I", out, at_ref, kept)
+            out.extend(obj[at:at + 17])
+            out.append(0)
+            kept += 1
+        i += 1 + extra
+    if refs or i != count:
+        sys.exit("invalid COFF symbol reference")
+    struct.pack_into("<I", out, 12, kept)
+    out.extend(obj[table + 18 * count:])  # String table
+    return bytes(out)
 
 
 def compile_host(source, *flags):
@@ -35,8 +68,7 @@ def compile_host(source, *flags):
         cwd=source.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))
-    # The header holds the only time stamp.
-    return done.stdout[:4] + bytes(4) + done.stdout[8:]
+    return strip_coff(done.stdout)
 
 
 def compile_wasi():
