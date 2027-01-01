@@ -421,6 +421,14 @@ impl<'a> Machine<'a> {
             Host::PutFixed => {
                 self.item(a[0], show_fixed(f64::from_bits(a[1]), a[2] as usize), a[3]);
             }
+            Host::Show => {
+                let text = match a[2] {
+                    0..=18 => show_fixed(f64::from_bits(a[1]), a[2] as usize),
+                    _ => show_float(Ty::F(64), a[1]),
+                };
+                self.memory.put(a[0], text.as_bytes());
+                r[0] = text.len() as u64;
+            }
             Host::Read => {
                 self.o.read = true;
                 let n = (self.input.len() - self.fed).min(a[1] as usize);

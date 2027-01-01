@@ -98,6 +98,8 @@ pub enum Host {
     PutS,
     /// fd f64 digits last
     PutFixed,
+    /// address f64 digits -> length. Above 18 digits means the shortest text.
+    Show,
     /// address capacity -> bytes read, zero at the end
     Read,
     /// state buffer capacity -> status value. Status 0 ends the stream, 1

@@ -1,0 +1,1516 @@
+//! Types and code for the plain surface. Every name, element and parameter
+//! has a cell that only moves up a small lattice. The whole program is built
+//! again until no cell moves, and that last build is the result.
+//!
+//! An int is 64 bits wide and traps instead of wrapping, so a program prints
+//! what Python prints or stops. Objects live in one growing area that is
+//! released at the end.
+use super::*;
+use crate::syntax::{Error, Result, Span};
+use std::collections::BTreeSet;
+
+mod calls;
+mod format;
+mod loops;
+mod values;
+
+type Cell = u32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum T {
+    /// Not known yet, or never.
+    Any,
+    None,
+    Bool,
+    Int,
+    /// An integer from u64, or a literal above the signed range.
+    Nat,
+    Float,
+    Str,
+    Bytes,
+    List(Cell),
+    Set(Cell),
+    /// Keys, values, and whether a missing key gets an empty value.
+    Dict(Cell, Cell, bool),
+    Tuple(u32),
+    Opt(Cell),
+}
+
+#[derive(Clone, Debug)]
+struct Value {
+    t: T,
+    p: Vec<Src>,
+}
+impl Value {
+    fn new(t: T, p: &[Src]) -> Self {
+        Self { t, p: p.to_vec() }
+    }
+    fn none() -> Self {
+        Self::new(T::None, &[])
+    }
+}
+
+/// Words at the start of storage. The first one belongs to growing memory.
+mod at {
+    pub const HEAP: u64 = 0;
+    pub const TOP: u64 = 8;
+    /// Kind, text address and length of an exception on its way.
+    pub const ERROR: u64 = 16;
+    pub const MESSAGE: u64 = 24;
+    /// The trap text for an exception that nobody handles.
+    pub const TRAP: u64 = 40;
+    pub const INPUT: u64 = 56;
+    pub const INPUT_END: u64 = 64;
+    pub const INPUT_AT: u64 = 72;
+    /// Texts that can still grow in place, used by the prelude.
+    pub const GROWING: u64 = 80;
+    pub const FREE: u32 = 80 + 8 + 8 * 24;
+}
+const CHUNK: u64 = 1 << 16;
+
+/// Exceptions and the more general kind of each.
+const KINDS: &[(&str, &str)] = &[
+    ("", ""),
+    ("BaseException", ""),
+    ("Exception", "BaseException"),
+    ("ValueError", "Exception"),
+    ("ArithmeticError", "Exception"),
+    ("ZeroDivisionError", "ArithmeticError"),
+    ("LookupError", "Exception"),
+    ("IndexError", "LookupError"),
+    ("KeyError", "LookupError"),
+    ("TypeError", "Exception"),
+    ("AssertionError", "Exception"),
+    ("RuntimeError", "Exception"),
+    ("NotImplementedError", "RuntimeError"),
+    ("EOFError", "Exception"),
+    ("StopIteration", "Exception"),
+    ("SyntaxError", "Exception"),
+    ("OverflowError", "ArithmeticError"),
+    ("OSError", "Exception"),
+    ("UnicodeDecodeError", "ValueError"),
+];
+
+static PRELUDE: &str = include_str!("plain/prelude.larp");
+
+/// A function, with the script itself as the first one.
+struct Inst<'a> {
+    name: &'a str,
+    at: u32,
+    params: &'a [Node<'a>],
+    body: &'a [Node<'a>],
+    ret_type: Option<&'a Node<'a>>,
+    parent: Option<usize>,
+    /// Names that it assigns, and those among them that others read.
+    own: BTreeSet<&'a str>,
+    shared: BTreeSet<&'a str>,
+    /// Exact types, for an instance of a library function.
+    exact: Vec<T>,
+    library: bool,
+    cached: bool,
+    ret: Cell,
+    /// Its place in the module during the current pass.
+    place: Option<u32>,
+}
+
+struct Var {
+    cell: Cell,
+    regs: Vec<Reg>,
+    /// Offset in storage of a shared variable, behind its flag.
+    home: Option<u32>,
+    flag: Option<Reg>,
+}
+
+struct Cold {
+    label: u32,
+    kind: usize,
+    message: &'static str,
+    trap: u32,
+    to: u32,
+}
+
+struct Plain<'a> {
+    b: Builder<'a>,
+    cells: Vec<(Cell, T)>,
+    tuples: Vec<Vec<Cell>>,
+    named: HashMap<(usize, usize, &'a str), Cell>,
+    groups: HashMap<(usize, usize), u32>,
+    insts: Vec<Inst<'a>>,
+    functions: HashMap<(usize, &'a str), usize>,
+    library: HashMap<&'a str, &'a Node<'a>>,
+    instances: HashMap<String, usize>,
+    kinds: Vec<(&'a str, &'a str)>,
+    /// What earlier passes found, which also must come to rest.
+    flagged: BTreeSet<(usize, &'a str)>,
+    caught: BTreeSet<usize>,
+    calls: BTreeSet<(usize, usize)>,
+    group: Vec<u32>,
+    changed: bool,
+    raw_input: bool,
+    errors: Vec<Error>,
+
+    // The current pass and function.
+    queue: Vec<usize>,
+    made: Vec<(u32, Func)>,
+    places: u32,
+    homes: HashMap<(usize, &'a str), u32>,
+    storage: u32,
+    new_calls: BTreeSet<(usize, usize)>,
+    me: usize,
+    vars: Vec<Var>,
+    scopes: Vec<HashMap<&'a str, usize>>,
+    known: BTreeSet<usize>,
+    loops: Vec<(u32, u32)>,
+    handlers: Vec<u32>,
+    /// Loops and handlers that a finally clause encloses.
+    fences: Vec<usize>,
+    active: Vec<[Src; 3]>,
+    cold: Vec<Cold>,
+    out: u32,
+    level: Option<Reg>,
+    reads: bool,
+    depth: usize,
+}
+
+/// Check and build a program. The entry function comes first.
+pub fn compile(nodes: &[Node]) -> Result<Module> {
+    let library = crate::plain::parse(PRELUDE).expect("the library reads");
+    let (symbols, records) = (HashMap::default(), Records::default());
+    let mut p = Plain {
+        b: Builder::bare(&symbols, &records),
+        cells: Vec::new(),
+        tuples: Vec::new(),
+        named: HashMap::default(),
+        groups: HashMap::default(),
+        insts: Vec::new(),
+        functions: HashMap::default(),
+        library: HashMap::default(),
+        instances: HashMap::default(),
+        kinds: KINDS.to_vec(),
+        flagged: BTreeSet::new(),
+        caught: BTreeSet::new(),
+        calls: BTreeSet::new(),
+        group: Vec::new(),
+        changed: false,
+        raw_input: false,
+        errors: Vec::new(),
+        queue: Vec::new(),
+        made: Vec::new(),
+        places: 0,
+        homes: HashMap::default(),
+        storage: 0,
+        new_calls: BTreeSet::new(),
+        me: 0,
+        vars: Vec::new(),
+        scopes: Vec::new(),
+        known: BTreeSet::new(),
+        loops: Vec::new(),
+        handlers: Vec::new(),
+        fences: Vec::new(),
+        active: Vec::new(),
+        cold: Vec::new(),
+        out: 0,
+        level: None,
+        reads: false,
+        depth: 0,
+    };
+    for f in &library {
+        if let Ok(("def", [name, ..])) = f.call() {
+            p.library.insert(name.atom()?, f);
+        }
+    }
+    p.declare("main", 0, &[], nodes, None, None);
+    p.share();
+    for _ in 0..200 {
+        p.pass()?;
+        if !p.changed {
+            let mut errors = std::mem::take(&mut p.errors).into_iter();
+            if let Some(mut first) = errors.next() {
+                first.more = errors.take(9).collect();
+                return Err(first);
+            }
+            return Ok(p.b.m);
+        }
+    }
+    Err(Span::default().err("E_TYPE", "the types of this program do not settle"))
+}
+
+impl<'a> Builder<'a> {
+    fn bare(symbols: &'a HashMap<&'a str, usize>, records: &'a Records) -> Self {
+        Self {
+            functions: &[],
+            symbols,
+            records,
+            m: Module::default(),
+            params: Vec::new(),
+            depth: Vec::new(),
+            pools: Vec::new(),
+            ops: Vec::new(),
+            labels: Vec::new(),
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            active: 0,
+            peak: 0,
+            once: false,
+            index: 0,
+        }
+    }
+}
+
+fn target_names<'a>(n: &'a Node<'a>, own: &mut BTreeSet<&'a str>) {
+    match &n.form {
+        Form::Atom(s) => {
+            own.insert(s);
+        }
+        Form::List(v) if v.first().is_some_and(|h| h.is("tuple") || h.is("list") || h.is("*")) => {
+            v[1..].iter().for_each(|n| target_names(n, own));
+        }
+        _ => {}
+    }
+}
+
+/// The names that a body assigns outside of nested functions.
+fn assigned<'a>(nodes: &'a [Node<'a>], own: &mut BTreeSet<&'a str>, free: &mut BTreeSet<&'a str>) {
+    fn walrus<'a>(n: &'a Node<'a>, own: &mut BTreeSet<&'a str>) {
+        let Form::List(v) = &n.form else { return };
+        if v.first().is_some_and(|h| h.is("walrus")) {
+            target_names(&v[1], own);
+        }
+        v.iter().for_each(|n| walrus(n, own));
+    }
+    for n in nodes {
+        let Ok((op, args)) = n.call() else { continue };
+        match op {
+            "=" => args[..args.len() - 1].iter().for_each(|n| target_names(n, own)),
+            "typed" => target_names(&args[0], own),
+            "update" => target_names(&args[1], own),
+            "for" => target_names(&args[0], own),
+            "except" => {
+                if !args[1].is("_") {
+                    target_names(&args[1], own);
+                }
+            }
+            "global" | "nonlocal" => free.extend(args.iter().filter_map(|n| n.atom().ok())),
+            _ => {}
+        }
+        match op {
+            "def" | "decorate" | "class" | "lambda" => {}
+            "do" | "if" | "while" | "for" | "try" | "except" | "else" | "finally" => {
+                args.iter().for_each(|n| walrus(n, own));
+                assigned(args, own, free);
+            }
+            _ => walrus(n, own),
+        }
+    }
+}
+
+impl<'a> Plain<'a> {
+    // Functions and their variables, before any types.
+    fn declare(
+        &mut self,
+        name: &'a str,
+        at: u32,
+        params: &'a [Node<'a>],
+        body: &'a [Node<'a>],
+        ret_type: Option<&'a Node<'a>>,
+        parent: Option<usize>,
+    ) -> usize {
+        let (mut own, mut free) = (BTreeSet::new(), BTreeSet::new());
+        assigned(body, &mut own, &mut free);
+        own.retain(|s| !free.contains(s));
+        for p in params {
+            if let Ok([name, ..]) = p.list() {
+                own.extend(name.atom().ok());
+            }
+        }
+        let ret = self.cell(T::Any);
+        self.insts.push(Inst {
+            name,
+            at,
+            params,
+            body,
+            ret_type,
+            parent,
+            own,
+            shared: BTreeSet::new(),
+            exact: Vec::new(),
+            library: false,
+            cached: false,
+            ret,
+            place: None,
+        });
+        let me = self.insts.len() - 1;
+        self.nested(body, me);
+        me
+    }
+    fn nested(&mut self, nodes: &'a [Node<'a>], me: usize) {
+        for n in nodes {
+            let Ok((op, args)) = n.call() else { continue };
+            match (op, args) {
+                ("def", [name, params, ret, body]) => {
+                    let Ok(id) = name.atom() else { continue };
+                    let body = &body.list().unwrap()[1..];
+                    let params = params.list().unwrap();
+                    let ret = (!ret.is("_")).then_some(ret);
+                    let f = self.declare(id, name.span.start, params, body, ret, Some(me));
+                    self.functions.insert((me, id), f);
+                }
+                ("decorate", [what, def]) => {
+                    self.nested(std::slice::from_ref(def), me);
+                    let mut what = what;
+                    if let Ok(("call", [f, ..])) = what.call() {
+                        what = f;
+                    }
+                    if let Ok((".", [_, name])) = what.call() {
+                        what = name;
+                    }
+                    let cached = what.is("cache") || what.is("lru_cache");
+                    let name = def.call().ok().and_then(|(_, args)| args[0].atom().ok());
+                    if let Some(f) = name.and_then(|name| self.functions.get(&(me, name)))
+                        && cached
+                    {
+                        self.insts[*f].cached = true;
+                    }
+                }
+                ("class", [name, rest @ ..]) => {
+                    let base = match rest {
+                        [base, _] => base.list().ok().and_then(|b| b.get(1)?.atom().ok()),
+                        _ => None,
+                    };
+                    if let (Ok(name), Some(base)) = (name.atom(), base) {
+                        self.kinds.push((name, base));
+                    }
+                }
+                ("do" | "if" | "while" | "for" | "try" | "except" | "else" | "finally", args) => {
+                    self.nested(args, me);
+                }
+                _ => {}
+            }
+        }
+    }
+    /// Find the variables that nested functions read or assign.
+    fn share(&mut self) {
+        fn atoms<'a>(n: &'a Node<'a>, out: &mut BTreeSet<&'a str>) {
+            match &n.form {
+                Form::Atom(s) => {
+                    out.insert(s);
+                }
+                Form::List(v) => {
+                    let skip = match v.first() {
+                        Some(h) if h.is("def") => return,
+                        Some(h) if h.is(".") => 2,
+                        Some(h) if h.is("named") => 1,
+                        _ => 0,
+                    };
+                    for (i, n) in v.iter().enumerate() {
+                        if i == 0 || i != skip {
+                            atoms(n, out);
+                        }
+                    }
+                }
+                Form::Text(_) => {}
+            }
+        }
+        for i in 1..self.insts.len() {
+            let mut used = BTreeSet::new();
+            self.insts[i].body.iter().for_each(|n| atoms(n, &mut used));
+            for name in used {
+                let mut f = Some(i);
+                while let Some(k) = f
+                    && !self.insts[k].own.contains(name)
+                {
+                    f = self.insts[k].parent;
+                }
+                if let Some(k) = f.filter(|k| *k != i) {
+                    self.insts[k].shared.insert(name);
+                }
+            }
+        }
+    }
+
+    fn pass(&mut self) -> Result<()> {
+        self.b.m = Module::default();
+        self.b.m.areas.push(Area {
+            start: 0,
+            shift: 40,
+            count: 1,
+        });
+        (self.changed, self.reads) = (false, false);
+        (self.places, self.storage) = (0, at::FREE);
+        self.homes.clear();
+        self.errors.clear();
+        self.new_calls.clear();
+        self.made.clear();
+        self.group.resize(self.insts.len(), 0);
+        for f in &mut self.insts {
+            f.place = None;
+        }
+        self.reach(0);
+        while let Some(i) = self.queue.pop() {
+            self.function(i)?;
+        }
+        let calls = std::mem::take(&mut self.new_calls);
+        if calls != self.calls {
+            self.calls = calls;
+            self.changed = true;
+        }
+        self.group = self.cycles();
+        self.made.sort_by_key(|f| f.0);
+        let made = std::mem::take(&mut self.made);
+        self.b.m.funcs = made.into_iter().map(|f| f.1).collect();
+        if self.reads {
+            self.storage = self.storage.next_multiple_of(4096) + CHUNK as u32;
+        }
+        self.b.m.storage = self.storage.next_multiple_of(16);
+        self.b.m.entry = 0;
+        Ok(())
+    }
+    /// Number the groups of functions that can call each other.
+    fn cycles(&self) -> Vec<u32> {
+        let n = self.insts.len();
+        let mut reach = vec![BTreeSet::new(); n];
+        for i in 0..n {
+            let mut todo = vec![i];
+            while let Some(k) = todo.pop() {
+                for (_, to) in self.calls.range((k, 0)..(k + 1, 0)) {
+                    if reach[i].insert(*to) {
+                        todo.push(*to);
+                    }
+                }
+            }
+        }
+        (0..n)
+            .map(|i| {
+                let mut same = reach[i].iter().filter(|k| reach[**k].contains(&i));
+                same.next().map_or(0, |k| *k as u32 + 1)
+            })
+            .collect()
+    }
+    fn reach(&mut self, i: usize) -> u32 {
+        *self.insts[i].place.get_or_insert_with(|| {
+            self.queue.push(i);
+            self.places += 1;
+            self.places - 1
+        })
+    }
+
+    // Cells.
+    fn cell(&mut self, t: T) -> Cell {
+        let c = self.cells.len() as Cell;
+        self.cells.push((c, t));
+        c
+    }
+    fn root(&self, mut c: Cell) -> Cell {
+        while self.cells[c as usize].0 != c {
+            c = self.cells[c as usize].0;
+        }
+        c
+    }
+    fn of(&self, c: Cell) -> T {
+        self.cells[self.root(c) as usize].1
+    }
+    /// The cell that belongs to a place in the source, inside one function.
+    fn cell_at(&mut self, n: &Node<'a>, name: &'a str) -> Cell {
+        let key = (self.me, std::ptr::from_ref(n) as usize, name);
+        if let Some(c) = self.named.get(&key) {
+            return *c;
+        }
+        let c = self.cell(T::Any);
+        self.named.insert(key, c);
+        c
+    }
+    fn tuple_at(&mut self, n: &Node<'a>, types: &[T]) -> T {
+        let key = (self.me, std::ptr::from_ref(n) as usize);
+        let id = match self.groups.get(&key) {
+            Some(id) if self.tuples[*id as usize].len() == types.len() => *id,
+            _ => {
+                let cells = types.iter().map(|_| self.cell(T::Any)).collect();
+                self.tuples.push(cells);
+                let id = self.tuples.len() as u32 - 1;
+                self.groups.insert(key, id);
+                id
+            }
+        };
+        for (i, t) in types.iter().enumerate() {
+            let c = self.tuples[id as usize][i];
+            self.join(c, *t);
+        }
+        T::Tuple(id)
+    }
+    fn put_cell(&mut self, c: Cell, t: T) {
+        let c = self.root(c) as usize;
+        if self.cells[c].1 != t {
+            self.cells[c].1 = t;
+            self.changed = true;
+        }
+    }
+    fn unify(&mut self, a: Cell, b: Cell) -> bool {
+        let (a, b) = (self.root(a), self.root(b));
+        if a == b {
+            return true;
+        }
+        let t = self.cells[b as usize].1;
+        self.cells[b as usize].0 = a;
+        self.changed = true;
+        self.join(a, t)
+    }
+    /// Move a cell up so that it also holds `t`. False when nothing does.
+    fn join(&mut self, c: Cell, t: T) -> bool {
+        use T::*;
+        let now = self.of(c);
+        match (now, t) {
+            (a, b) if a == b => true,
+            (Any, _) => {
+                self.put_cell(c, t);
+                true
+            }
+            (_, Any) | (Opt(_), None) | (Float, Int | Nat) | (Nat, Int) => true,
+            (None, Opt(_)) | (Int | Nat, Float) | (Int, Nat) => {
+                self.put_cell(c, t);
+                true
+            }
+            (a, None) | (None, a) => {
+                let inner = self.cell(a);
+                self.put_cell(c, Opt(inner));
+                true
+            }
+            (Opt(a), Opt(b)) | (List(a), List(b)) | (Set(a), Set(b)) => self.unify(a, b),
+            (Opt(a), _) => self.join(a, t),
+            (a, Opt(inner)) => {
+                self.put_cell(c, t);
+                self.join(inner, a)
+            }
+            (Dict(k, v, f), Dict(k2, v2, g)) => {
+                if g && !f {
+                    self.put_cell(c, Dict(k, v, true));
+                }
+                self.unify(k, k2) && self.unify(v, v2)
+            }
+            (Tuple(a), Tuple(b)) => {
+                let (a, b) = (&self.tuples[a as usize], &self.tuples[b as usize]);
+                let pairs: Vec<_> = a.iter().copied().zip(b.iter().copied()).collect();
+                a.len() == b.len() && pairs.into_iter().all(|(x, y)| self.unify(x, y))
+            }
+            _ => false,
+        }
+    }
+    fn merge(&mut self, c: Cell, t: T, what: &str, at: Span) -> Result<()> {
+        let now = self.of(c);
+        if self.join(c, t) {
+            return Ok(());
+        }
+        let (a, b) = (self.show(now), self.show(t));
+        let fix = match (now, t) {
+            (T::Str, T::Int | T::Nat | T::Float) => ", convert with str(...)",
+            (T::Int, T::Bool | T::Str) => ", convert with int(...)",
+            (T::Bool, T::Int) => ", use True and False",
+            _ => "",
+        };
+        Err(at.err("E_TYPE", format!("{what} is {a} elsewhere and {b} here{fix}")))
+    }
+    fn show(&self, t: T) -> String {
+        self.describe(t, 0)
+    }
+    fn describe(&self, t: T, depth: usize) -> String {
+        let c = |c: Cell| self.describe(self.of(c), depth + 1);
+        if depth > 8 {
+            return "...".into();
+        }
+        match t {
+            T::Any => "unknown".into(),
+            T::None => "None".into(),
+            T::Bool => "bool".into(),
+            T::Int => "int".into(),
+            T::Nat => "u64".into(),
+            T::Float => "float".into(),
+            T::Str => "str".into(),
+            T::Bytes => "bytes".into(),
+            T::List(a) => format!("list[{}]", c(a)),
+            T::Set(a) => format!("set[{}]", c(a)),
+            T::Dict(k, v, _) => format!("dict[{}, {}]", c(k), c(v)),
+            T::Opt(a) => format!("{} | None", c(a)),
+            T::Tuple(id) => {
+                let v: Vec<_> = self.tuples[id as usize].iter().map(|x| c(*x)).collect();
+                format!("tuple[{}]", v.join(", "))
+            }
+        }
+    }
+    /// A name for the type that tells containers with different cells apart.
+    fn key(&self, t: T) -> String {
+        match t {
+            T::List(a) => format!("L{}", self.root(a)),
+            T::Set(a) => format!("S{}", self.root(a)),
+            T::Opt(a) => format!("O{}", self.root(a)),
+            T::Dict(k, v, f) => format!("D{}.{}.{f}", self.root(k), self.root(v)),
+            T::Tuple(id) => self.tuples[id as usize]
+                .iter()
+                .map(|c| format!("T{}", self.root(*c)))
+                .collect(),
+            _ => format!("{t:?}"),
+        }
+    }
+    fn elements(&self, t: T) -> Vec<T> {
+        match t {
+            T::Tuple(id) => self.tuples[id as usize].iter().map(|c| self.of(*c)).collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The registers that hold a value.
+    fn parts(&mut self, t: T) -> Vec<Ty> {
+        self.depth += 1;
+        let v = if self.depth > 30 {
+            let e = Span::default().err("E_TYPE", "a type contains itself");
+            self.errors.push(e);
+            vec![]
+        } else {
+            match t {
+                T::None => vec![],
+                T::Bool => vec![Ty::Bool],
+                T::Any | T::Int => vec![I64],
+                T::Float => vec![Ty::F(64)],
+                T::Nat | T::List(_) | T::Set(_) | T::Dict(..) => vec![U64],
+                T::Str | T::Bytes => vec![U64; 2],
+                T::Opt(c) => {
+                    let mut v = vec![Ty::Bool];
+                    v.extend(self.parts(self.of(c)));
+                    v
+                }
+                T::Tuple(_) => {
+                    let all = self.elements(t);
+                    all.into_iter().flat_map(|t| self.parts(t)).collect()
+                }
+            }
+        };
+        self.depth -= 1;
+        v
+    }
+    fn zero(&mut self, t: T) -> Value {
+        let n = self.parts(t).len();
+        Value {
+            t,
+            p: vec![Src::K(0); n],
+        }
+    }
+    fn fresh(&mut self, t: T) -> Vec<Reg> {
+        self.parts(t).into_iter().map(|t| self.b.reg(t)).collect()
+    }
+    fn hold(&mut self, regs: &[Reg], v: &Value) {
+        for (d, s) in regs.iter().zip(&v.p) {
+            self.b.set(*d, *s);
+        }
+    }
+    /// A copy that later assignments to variables do not change.
+    fn keep(&mut self, v: &Value) -> Value {
+        if v.p.iter().all(|s| matches!(s, Src::K(_))) {
+            return v.clone();
+        }
+        let regs = self.fresh(v.t);
+        self.hold(&regs, v);
+        let p: Vec<_> = regs.into_iter().map(Src::R).collect();
+        Value { t: v.t, p }
+    }
+
+    // Errors at run time.
+    fn kind(&self, name: &str) -> Option<usize> {
+        self.kinds.iter().position(|k| k.0 == name)
+    }
+    fn covers(&self, general: usize, mut kind: usize) -> bool {
+        while kind != general && kind != 0 {
+            kind = self.kind(self.kinds[kind].1).unwrap_or(0);
+        }
+        kind == general && kind != 0
+    }
+    fn library_code(&self) -> bool {
+        self.insts[self.me].library
+    }
+    /// Where an exception goes that is raised here, if anything waits for it.
+    fn handler(&self) -> Option<u32> {
+        let out = self.caught.contains(&self.me).then_some(self.out);
+        self.handlers.last().copied().or(out)
+    }
+    /// Raise an exception unless `a op b` holds.
+    #[allow(clippy::too_many_arguments)]
+    fn check(&mut self, op: Bin, ty: Ty, a: Src, b: Src, code: &str, at: Span) {
+        let (kind, message) = match code {
+            "R_BOUNDS" => ("IndexError", "index out of range"),
+            "R_ZERO" => ("ZeroDivisionError", "division by zero"),
+            "R_KEY" => ("KeyError", "missing key"),
+            "R_NONE" => ("TypeError", "the value is None"),
+            "R_ASSERT" => ("AssertionError", ""),
+            "R_EMPTY" => ("IndexError", "pop from empty list"),
+            "R_END" => ("EOFError", "end of input"),
+            _ => ("ValueError", "invalid value"),
+        };
+        match self.handler() {
+            Some(to) => {
+                let label = self.b.label();
+                self.b.branch(op, ty, a, b, false, label);
+                let kind = self.kind(kind).unwrap();
+                let trap = self.b.trap(code, at.start);
+                self.cold.push(Cold {
+                    label,
+                    kind,
+                    message,
+                    trap,
+                    to,
+                });
+            }
+            None => self.b.guard(op, ty, a, b, code, at.start),
+        }
+    }
+    /// Stop unless `a op b` holds. No handler sees this, because the program
+    /// would go on where Python has no error.
+    fn limit(&mut self, op: Bin, ty: Ty, a: Src, b: Src, code: &str, at: Span) {
+        self.b.guard(op, ty, a, b, code, at.start);
+    }
+    fn word(&mut self, at: u64) -> Src {
+        let d = self.b.reg(U64);
+        let at = at as u32;
+        self.b.ops.push(Op::Addr { d, at, data: false });
+        Src::R(d)
+    }
+    fn get_static(&mut self, at: u64) -> Src {
+        let base = self.word(at);
+        self.b.load(U64, base, Src::K(0))
+    }
+    fn set_static(&mut self, at: u64, v: Src) {
+        let base = self.word(at);
+        self.b.store(U64, base, Src::K(0), v);
+    }
+    fn set_error(&mut self, e: [Src; 3]) {
+        for (i, v) in e.into_iter().enumerate() {
+            self.set_static(at::ERROR + 8 * i as u64, v);
+        }
+    }
+    fn set_trap(&mut self, trap: u32) {
+        let text = format!("{}\n", self.b.m.traps[trap as usize]);
+        let t = self.b.text(text.as_bytes());
+        self.set_static(at::TRAP, t.base);
+        self.set_static(at::TRAP + 8, t.len);
+    }
+    /// Report an exception that nobody handles.
+    fn uncaught(&mut self) {
+        let fd = Src::K(2);
+        let (p, n) = (self.get_static(at::MESSAGE), self.get_static(at::MESSAGE + 8));
+        let quiet = self.b.label();
+        self.b.branch(Bin::Eq, U64, n, Src::K(0), true, quiet);
+        self.b.host(Host::PutS, &[fd, p, n, Src::K(1)], []);
+        self.b.mark(quiet);
+        let (p, n) = (self.get_static(at::TRAP), self.get_static(at::TRAP + 8));
+        self.b.host(Host::Write, &[fd, p, n], []);
+        self.b.ops.push(Op::Exit { v: Src::K(101) });
+    }
+    /// Pass on an exception that is stored already.
+    fn forward(&mut self) {
+        match self.handler() {
+            Some(to) => self.b.jump(to),
+            None => self.uncaught(),
+        }
+    }
+
+    // Variables.
+    fn var(&mut self, cell: Cell, home: Option<u32>, flag: bool) -> usize {
+        let flag = (flag && home.is_none()).then(|| self.b.reg(Ty::Bool));
+        self.vars.push(Var {
+            cell,
+            regs: Vec::new(),
+            home,
+            flag,
+        });
+        self.vars.len() - 1
+    }
+    fn regs(&mut self, v: usize) -> Vec<Reg> {
+        if self.vars[v].regs.is_empty() {
+            let t = self.of(self.vars[v].cell);
+            self.vars[v].regs = self.fresh(t);
+        }
+        self.vars[v].regs.clone()
+    }
+    /// The variable of a name in this function or around it.
+    fn find(&mut self, name: &'a str) -> Option<usize> {
+        if let Some(v) = self.scopes.iter().rev().find_map(|s| s.get(name)) {
+            return Some(*v);
+        }
+        let mut f = self.me;
+        while !self.insts[f].own.contains(name) {
+            f = self.insts[f].parent?;
+        }
+        let key = (f, 0, name);
+        let cell = match self.named.get(&key) {
+            Some(c) => *c,
+            None => {
+                let c = self.cell(T::Any);
+                self.named.insert(key, c);
+                c
+            }
+        };
+        let home = self.insts[f].shared.contains(name).then(|| {
+            if let Some(at) = self.homes.get(&(f, name)) {
+                return *at;
+            }
+            let n = self.parts(self.of(cell)).len() as u32;
+            let at = self.storage;
+            self.storage += 8 + 8 * n;
+            self.homes.insert((f, name), at);
+            at
+        });
+        let flag = self.flagged.contains(&(self.me, name));
+        let v = self.var(cell, home, flag);
+        self.scopes[0].insert(name, v);
+        Some(v)
+    }
+    fn read_var(&mut self, v: usize, name: &'a str, at: Span) -> Value {
+        let t = self.of(self.vars[v].cell);
+        let sure = self.known.contains(&v) || self.library_code();
+        if let Some(home) = self.vars[v].home {
+            let base = self.word(home.into());
+            if !sure {
+                let set = self.b.load(U64, base, Src::K(0));
+                self.limit(Bin::Ne, U64, set, Src::K(0), "R_UNSET", at);
+            }
+            let types = self.parts(t);
+            let mut p = Vec::new();
+            for (i, ty) in types.into_iter().enumerate() {
+                p.push(self.load_word(ty, base, Src::K(1 + i as u64)));
+            }
+            return Value { t, p };
+        }
+        if !sure {
+            if let Some(flag) = self.vars[v].flag {
+                self.limit(Bin::Ne, Ty::Bool, Src::R(flag), Src::K(0), "R_UNSET", at);
+            } else if self.flagged.insert((self.me, name)) {
+                self.changed = true;
+            }
+        }
+        let p = self.regs(v).into_iter().map(Src::R).collect();
+        Value { t, p }
+    }
+    fn write_var(&mut self, v: usize, name: &str, value: &Value, at: Span) -> Result<()> {
+        let cell = self.vars[v].cell;
+        self.merge(cell, value.t, &format!("'{name}'"), at)?;
+        let value = self.coerce(value, self.of(cell), at);
+        if let Some(home) = self.vars[v].home {
+            let base = self.word(home.into());
+            for (i, s) in value.p.iter().enumerate() {
+                self.b.store(U64, base, Src::K(1 + i as u64), *s);
+            }
+            self.b.store(U64, base, Src::K(0), Src::K(1));
+        } else {
+            let regs = self.regs(v);
+            self.hold(&regs, &value);
+            if let Some(flag) = self.vars[v].flag {
+                self.b.set(flag, Src::K(1));
+            }
+        }
+        self.known.insert(v);
+        Ok(())
+    }
+
+    fn function(&mut self, i: usize) -> Result<()> {
+        let f = &self.insts[i];
+        let (params, body, ret_type) = (f.params, f.body, f.ret_type);
+        let (library, cached, ret, place) = (f.library, f.cached, f.ret, f.place.unwrap());
+        self.me = i;
+        self.vars.clear();
+        self.scopes = vec![HashMap::default()];
+        self.known.clear();
+        self.loops.clear();
+        self.handlers.clear();
+        self.active.clear();
+        self.out = self.b.label();
+        let mut regs = Vec::new();
+        if i == 0 {
+            self.prologue();
+        }
+        let start = self.b.ops.len();
+        for (k, p) in params.iter().enumerate() {
+            let [name, ty, _] = p.list()? else { continue };
+            let id = name.atom()?;
+            let v = self.find(id).unwrap();
+            let cell = self.vars[v].cell;
+            if library {
+                let t = self.insts[i].exact[k];
+                self.join(cell, t);
+            } else if !ty.is("_") {
+                let t = self.annotation(ty);
+                self.merge(cell, t, &format!("'{id}'"), name.span)?;
+            }
+            let t = self.of(cell);
+            if self.vars[v].home.is_some() {
+                let own = self.fresh(t);
+                let p = own.iter().map(|r| Src::R(*r)).collect();
+                regs.extend(own);
+                self.write_var(v, id, &Value { t, p }, name.span)?;
+            } else {
+                // A variable without parts still needs to be there.
+                regs.extend(self.regs(v));
+                if let Some(flag) = self.vars[v].flag {
+                    self.b.set(flag, Src::K(1));
+                }
+            }
+            self.known.insert(v);
+        }
+        if let Some(ty) = ret_type {
+            let t = self.annotation(ty);
+            if t != T::None {
+                self.merge(ret, t, "the result", ty.span)?;
+            }
+        }
+        let grouped = self.group.get(i).copied().unwrap_or(0);
+        self.level = (grouped != 0).then(|| self.b.reg(U64));
+        regs.extend(self.level);
+        let memo = if cached { Some(self.recall(params)?) } else { None };
+        let falls = self.block(body)?;
+        if falls {
+            if i != 0 && self.of(ret) != T::Any {
+                self.join(ret, T::None);
+            }
+            let none = Value::none();
+            self.leave(&none, Span::default())?;
+        }
+        let _ = memo;
+        self.chill();
+        let out = self.out;
+        self.b.mark(out);
+        let t = self.of(ret);
+        let zero = if i == 0 {
+            vec![Src::K(0)]
+        } else {
+            self.zero(t).p
+        };
+        self.b.ops.push(Op::Ret { v: zero.into() });
+        // A variable starts without a value, and its registers must too.
+        let taken: BTreeSet<Reg> = regs.iter().copied().collect();
+        let mut first = Vec::new();
+        for v in &self.vars {
+            let own = v.regs.iter().chain(&v.flag);
+            first.extend(own.filter(|r| !taken.contains(r)).map(|d| Op::Set {
+                d: *d,
+                s: Src::K(0),
+            }));
+        }
+        let n = first.len() as u32;
+        self.b.ops.splice(start..start, first);
+        for l in &mut self.b.labels {
+            if *l >= start as u32 && *l != u32::MAX {
+                *l += n;
+            }
+        }
+        let returns = if i == 0 { vec![I32] } else { self.parts(t) };
+        let func = Func {
+            ops: self.b.finish(),
+            params: regs,
+            returns,
+            group: grouped,
+        };
+        self.made.push((place, func));
+        Ok(())
+    }
+    fn prologue(&mut self) {
+        let base = self.get_static(at::HEAP);
+        self.set_static(at::TOP, base);
+    }
+    /// Blocks for failed checks, away from the main path.
+    fn chill(&mut self) {
+        for c in std::mem::take(&mut self.cold) {
+            self.b.mark(c.label);
+            let t = self.b.text(c.message.as_bytes());
+            self.set_error([Src::K(c.kind as u64), t.base, t.len]);
+            self.set_trap(c.trap);
+            self.b.jump(c.to);
+        }
+    }
+    fn leave(&mut self, v: &Value, at: Span) -> Result<()> {
+        if self.me == 0 {
+            self.b.ops.push(Op::Ret {
+                v: [Src::K(0)].into(),
+            });
+            return Ok(());
+        }
+        let ret = self.insts[self.me].ret;
+        let t = self.of(ret);
+        let t = if t == T::Any { T::None } else { t };
+        let v = self.coerce(v, t, at);
+        self.b.ops.push(Op::Ret { v: v.p.into() });
+        Ok(())
+    }
+
+    // Statements. Each tells whether the next one can be reached.
+    fn block(&mut self, nodes: &'a [Node<'a>]) -> Result<bool> {
+        for n in nodes {
+            match self.statement(n) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) if self.library_code() => {
+                    let f = self.insts[self.me].name;
+                    return Err(Span::default().err(e.code, format!("library {f}: {}", e.message)));
+                }
+                Err(e) => self.errors.push(e),
+            }
+        }
+        Ok(true)
+    }
+    fn body(&mut self, n: &'a Node<'a>) -> Result<bool> {
+        self.block(&n.list()?[1..])
+    }
+    fn plain<X>(&self, n: &Node, text: &str) -> Result<X> {
+        Err(n.span.err("E_PLAIN", text))
+    }
+    fn statement(&mut self, n: &'a Node<'a>) -> Result<bool> {
+        let Ok((op, args)) = n.call() else {
+            self.expr(n)?;
+            return Ok(true);
+        };
+        let span = n.span;
+        match (op, args) {
+            ("=", [targets @ .., value]) => {
+                let v = self.expr(value)?;
+                let many = targets.len() > 1 || targets[0].list().is_ok();
+                let v = if many { self.keep(&v) } else { v };
+                for t in targets {
+                    self.assign(t, &v)?;
+                }
+            }
+            ("typed", [target, ty, rest @ ..]) => {
+                let t = self.annotation(ty);
+                if let Ok(name) = target.atom() {
+                    let v = self.find(name).unwrap();
+                    let cell = self.vars[v].cell;
+                    self.merge(cell, t, &format!("'{name}'"), target.span)?;
+                }
+                if let [value] = rest {
+                    let v = self.expr(value)?;
+                    self.assign(target, &v)?;
+                }
+            }
+            ("update", [op, target, value]) => self.update(op.atom()?, target, value, span)?,
+            ("do", body) => return self.block(body),
+            ("if", [test, yes, rest @ ..]) => {
+                if let Some(v) = self.fixed(test) {
+                    return match (v, rest) {
+                        (true, _) => self.body(yes),
+                        (false, [no]) => self.body(no),
+                        _ => Ok(true),
+                    };
+                }
+                let (other, end) = (self.b.label(), self.b.label());
+                self.cond(test, false, other)?;
+                let before = self.known.clone();
+                let a = self.body(yes)?;
+                let after = std::mem::replace(&mut self.known, before);
+                if a && !rest.is_empty() {
+                    self.b.jump(end);
+                }
+                self.b.mark(other);
+                let b = match rest {
+                    [no] => self.body(no)?,
+                    _ => true,
+                };
+                self.b.mark(end);
+                match (a, b) {
+                    (true, true) => self.known = &self.known & &after,
+                    (true, false) => self.known = after,
+                    _ => {}
+                }
+                return Ok(a || b);
+            }
+            ("while", [test, body, rest @ ..]) => {
+                let (head, stop, end) = (self.b.label(), self.b.label(), self.b.label());
+                let fixed = self.fixed(test);
+                self.b.mark(head);
+                let from = self.b.ops.len();
+                if fixed != Some(true) {
+                    self.cond(test, false, stop)?;
+                }
+                let before = self.known.clone();
+                self.loops.push((end, head));
+                self.body(body)?;
+                self.loops.pop();
+                self.b.jump(head);
+                self.b.mark(stop);
+                self.known = before;
+                let mut falls = fixed != Some(true);
+                if let [other] = rest {
+                    falls &= self.body(other)?;
+                }
+                self.b.mark(end);
+                return Ok(falls || self.jumps(from, end));
+            }
+            ("for", [target, source, body, rest @ ..]) => {
+                let mut it = self.open(source)?;
+                let (head, stop, end) = (self.b.label(), self.b.label(), self.b.label());
+                self.b.mark(head);
+                let from = self.b.ops.len();
+                let v = self.step(&mut it, stop, source.span)?;
+                let before = self.known.clone();
+                self.assign(target, &v)?;
+                self.loops.push((end, head));
+                self.body(body)?;
+                self.loops.pop();
+                self.b.jump(head);
+                self.b.mark(stop);
+                self.known = before;
+                let mut falls = true;
+                if let [other] = rest {
+                    falls = self.body(other)?;
+                }
+                self.b.mark(end);
+                return Ok(falls || self.jumps(from, end));
+            }
+            ("break" | "continue", []) => {
+                let Some((end, head)) = self.loops.last().copied() else {
+                    return Err(span.err("E_SYNTAX", format!("{op} outside a loop")));
+                };
+                if self.fences.last().is_some_and(|n| *n >= self.loops.len()) {
+                    return self.plain(n, "leaving a try with finally is not supported");
+                }
+                self.b.jump(if op == "break" { end } else { head });
+                return Ok(false);
+            }
+            ("pass" | "import" | "from" | "global" | "nonlocal", _) => {
+                if matches!(op, "import" | "from") {
+                    self.import(args[0].atom()?, n)?;
+                }
+            }
+            ("def", [name, params, ..]) => self.defaults(name.atom()?, params)?,
+            ("decorate", [what, def]) => {
+                let Ok(("def", [name, ..])) = def.call() else {
+                    return self.plain(n, "only functions can have a decorator");
+                };
+                let f = self.functions.get(&(self.me, name.atom()?));
+                if f.is_none_or(|f| !self.insts[*f].cached) {
+                    return self.plain(what, "the only decorators are cache and lru_cache");
+                }
+                return self.statement(def);
+            }
+            ("class", [name, ..]) => {
+                if self.kind(name.atom()?).is_none() || args.len() == 2 {
+                    return self.plain(n, "classes are not supported, use tuples, lists or dicts");
+                }
+            }
+            ("return", rest) => {
+                if self.me == 0 {
+                    return Err(span.err("E_SYNTAX", "return outside a function"));
+                }
+                if !self.fences.is_empty() {
+                    return self.plain(n, "leaving a try with finally is not supported");
+                }
+                let v = match rest {
+                    [v] => self.expr(v)?,
+                    _ => Value::none(),
+                };
+                let ret = self.insts[self.me].ret;
+                self.merge(ret, v.t, "the result", span)?;
+                self.remember(&v, span)?;
+                self.leave(&v, span)?;
+                return Ok(false);
+            }
+            ("raise", rest) => {
+                self.raise(rest, span)?;
+                return Ok(false);
+            }
+            ("assert", [test, rest @ ..]) => {
+                let fine = self.b.label();
+                self.cond(test, true, fine)?;
+                let text = match rest {
+                    [v] => {
+                        let v = self.expr(v)?;
+                        self.text(&v, span)?
+                    }
+                    _ => self.literal(""),
+                };
+                self.throw("AssertionError", &text, "R_ASSERT", span);
+                self.b.mark(fine);
+            }
+            ("del", args) => {
+                for t in args {
+                    let Ok(("index", [c, i])) = t.call() else {
+                        return self.plain(t, "del takes an element such as d[key]");
+                    };
+                    self.remove(c, i, t.span)?;
+                }
+            }
+            ("try", args) => return self.attempt(args),
+            _ => {
+                self.expr(n)?;
+                return Ok(!self.ends(n));
+            }
+        }
+        Ok(true)
+    }
+    /// Whether any jump since `from` goes to a label.
+    fn jumps(&self, from: usize, label: u32) -> bool {
+        self.b.ops[from..]
+            .iter()
+            .any(|op| matches!(op, Op::Jump { to } | Op::Branch { to, .. } if *to == label))
+    }
+    /// Whether an expression statement is a call that never returns.
+    fn ends(&self, n: &Node) -> bool {
+        let Ok(("call", [f, ..])) = n.call() else {
+            return false;
+        };
+        match f.call() {
+            Ok((".", [m, name])) => m.is("sys") && name.is("exit"),
+            _ => (f.is("exit") || f.is("quit")) && self.builtin(f.atom().unwrap_or("")),
+        }
+    }
+    /// The value of a test that is known now.
+    fn fixed(&mut self, n: &Node) -> Option<bool> {
+        if n.is("True") || n.is("1") {
+            return Some(true);
+        }
+        if n.is("False") || n.is("0") {
+            return Some(false);
+        }
+        // The usual guard around the main function.
+        match n.call() {
+            Ok(("==", [a, _])) if a.is("__name__") => Some(true),
+            _ => None,
+        }
+    }
+    fn import(&mut self, text: &str, n: &Node) -> Result<()> {
+        let known = [
+            "sys",
+            "math",
+            "collections",
+            "heapq",
+            "functools",
+            "typing",
+            "__future__",
+            "string",
+        ];
+        let modules = match n.call()?.0 {
+            "from" => text.split(" import").next().unwrap_or_default(),
+            _ => text,
+        };
+        for m in modules.split(',') {
+            let name = m.trim();
+            if !known.contains(&name) {
+                let text = format!("no module '{name}', there are {}", known[..5].join(", "));
+                return Err(n.span.err("E_IMPORT", text));
+            }
+        }
+        Ok(())
+    }
+    fn assign(&mut self, target: &'a Node<'a>, v: &Value) -> Result<()> {
+        let span = target.span;
+        if let Ok(name) = target.atom() {
+            target.name()?;
+            let Some(var) = self.find(name) else {
+                return Err(span.err("E_NAME", format!("unknown name '{name}'")));
+            };
+            return self.write_var(var, name, v, span);
+        }
+        match target.call()? {
+            ("tuple" | "list", items) => self.unpack(items, v, span),
+            ("index", [c, i]) => {
+                let c = self.expr(c)?;
+                let i = self.expr(i)?;
+                self.set_item(&c, &i, v, span)
+            }
+            ("slice", [c, from, to, step @ ..]) => {
+                let step = step.first();
+                self.set_slice(c, from, to, step, v, span)
+            }
+            _ => self.plain(target, "cannot assign to this"),
+        }
+    }
+    fn unpack(&mut self, items: &'a [Node<'a>], v: &Value, span: Span) -> Result<()> {
+        let star = items.iter().position(|n| matches!(n.call(), Ok(("*", _))));
+        if let (T::Tuple(_), None) = (v.t, star) {
+            let types = self.elements(v.t);
+            if types.len() != items.len() {
+                let text = format!("{} names for {} values", items.len(), types.len());
+                return Err(span.err("E_TYPE", text));
+            }
+            let mut at = 0;
+            for (n, t) in items.iter().zip(types) {
+                let size = self.parts(t).len();
+                let p = v.p.get(at..at + size).unwrap_or_default().to_vec();
+                at += size;
+                self.assign(n, &Value { t, p })?;
+            }
+            return Ok(());
+        }
+        if v.t == T::Any {
+            for n in items {
+                let n = n.call().ok().filter(|c| c.0 == "*").map_or(n, |c| &c.1[0]);
+                self.assign(n, v)?;
+            }
+            return Ok(());
+        }
+        let list = self.list_of(v, span)?;
+        let n = self.length(&list);
+        let count = Src::K((items.len() - usize::from(star.is_some())) as u64);
+        let op = if star.is_some() { Bin::Ge } else { Bin::Eq };
+        self.check(op, U64, n, count, "R_VALUE", span);
+        for (i, target) in items.iter().enumerate() {
+            let i = i as u64;
+            let behind = Src::K(items.len() as u64 - i);
+            let v = match star {
+                Some(s) if s as u64 == i => {
+                    let rest = Src::K(items.len() as u64 - i - 1);
+                    let end = self.b.bin(Bin::Sub, U64, n, rest);
+                    let part = self.part_of(&list, Src::K(i), end, span)?;
+                    self.assign(&target.call()?.1[0], &part)?;
+                    continue;
+                }
+                Some(s) if (s as u64) < i => {
+                    let at = self.b.bin(Bin::Sub, U64, n, behind);
+                    self.element(&list, at)
+                }
+                _ => self.element(&list, Src::K(i)),
+            };
+            self.assign(target, &v)?;
+        }
+        Ok(())
+    }
+
+    // Exceptions.
+    /// Raise with a kind and a text that are known here.
+    fn throw(&mut self, kind: &str, text: &Value, code: &str, at: Span) {
+        let kind = self.kind(kind).unwrap_or(2);
+        let trap = self.b.trap(code, at.start);
+        self.set_error([Src::K(kind as u64), text.p[0], text.p[1]]);
+        self.set_trap(trap);
+        self.forward();
+    }
+    fn raise(&mut self, args: &'a [Node<'a>], span: Span) -> Result<()> {
+        let Some(e) = args.first() else {
+            let Some(e) = self.active.last().copied() else {
+                return Err(span.err("E_SYNTAX", "there is no exception to raise again"));
+            };
+            self.set_error(e);
+            self.forward();
+            return Ok(());
+        };
+        let (name, args) = match e.call() {
+            Ok(("call", [name, args @ ..])) => (name, args),
+            _ => (e, &[][..]),
+        };
+        if name.is("SystemExit") {
+            return self.exit(args, span);
+        }
+        if let (Ok(id), Some(_), []) = (name.atom(), self.active.last(), args)
+            && self.kind(id).is_none()
+        {
+            return self.raise(&[], span);
+        }
+        let id = name.atom().unwrap_or("");
+        if self.kind(id).is_none() {
+            return Err(name.span.err("E_NAME", format!("unknown exception '{id}'")));
+        }
+        let text = match args {
+            [] => self.literal(""),
+            [v, ..] => {
+                let v = self.expr(v)?;
+                self.text(&v, span)?
+            }
+        };
+        self.throw(id, &text, "R_RAISE", span);
+        Ok(())
+    }
+    fn attempt(&mut self, args: &'a [Node<'a>]) -> Result<bool> {
+        let find = |what| args[1..].iter().find(|n| matches!(n.call(), Ok((op, _)) if op == what));
+        let (other, last) = (find("else"), find("finally"));
+        let clauses: Vec<_> = args[1..]
+            .iter()
+            .filter_map(|n| n.call().ok().filter(|c| c.0 == "except").map(|c| c.1))
+            .collect();
+        let (caught, guarded, end) = (self.b.label(), self.b.label(), self.b.label());
+        if last.is_some() {
+            self.handlers.push(guarded);
+            self.fences.push(self.loops.len());
+        }
+        let before = self.known.clone();
+        if !clauses.is_empty() {
+            self.handlers.push(caught);
+        }
+        let mut falls = self.body(&args[0])?;
+        if !clauses.is_empty() {
+            self.handlers.pop();
+        }
+        if let Some(other) = other
+            && falls
+        {
+            falls = self.body(&other.call()?.1[0])?;
+        }
+        let mut states = Vec::new();
+        if falls {
+            self.b.jump(end);
+            states.push(self.known.clone());
+        }
+        if !clauses.is_empty() {
+            self.b.mark(caught);
+            let e = [0, 8, 16].map(|k| self.get_static(at::ERROR + k));
+            self.active.push(e);
+            for [kinds, name, body] in clauses.iter().map(|c| [&c[0], &c[1], &c[2]]) {
+                self.known.clone_from(&before);
+                let (take, next) = (self.b.label(), self.b.label());
+                let names = match kinds.call() {
+                    Ok(("tuple", names)) => names,
+                    _ => std::slice::from_ref(kinds),
+                };
+                for k in names {
+                    let id = k.atom().unwrap_or("");
+                    let id = if id == "_" { "BaseException" } else { id };
+                    let Some(general) = self.kind(id) else {
+                        let text = format!("unknown exception '{id}'");
+                        return Err(k.span.err("E_NAME", text));
+                    };
+                    if general <= 2 {
+                        self.b.jump(take);
+                        continue;
+                    }
+                    for kind in 1..self.kinds.len() {
+                        if self.covers(general, kind) {
+                            let k = Src::K(kind as u64);
+                            self.b.branch(Bin::Eq, U64, e[0], k, true, take);
+                        }
+                    }
+                }
+                self.b.jump(next);
+                self.b.mark(take);
+                self.set_static(at::ERROR, Src::K(0));
+                if !name.is("_") {
+                    self.assign(name, &Value::new(T::Str, &e[1..]))?;
+                }
+                if self.body(body)? {
+                    falls = true;
+                    states.push(self.known.clone());
+                    self.b.jump(end);
+                }
+                self.b.mark(next);
+            }
+            self.active.pop();
+            self.forward();
+        }
+        self.known = before;
+        if let Some(last) = last {
+            self.handlers.pop();
+            self.fences.pop();
+            self.b.mark(guarded);
+            let e = [0, 8, 16].map(|k| self.get_static(at::ERROR + k));
+            let last = &last.call()?.1[0];
+            self.set_static(at::ERROR, Src::K(0));
+            let known = self.known.clone();
+            if self.body(last)? {
+                self.set_error(e);
+                self.forward();
+            }
+            self.known = known;
+            self.b.mark(end);
+            self.meet(states);
+            return Ok(self.body(last)? && falls);
+        }
+        self.b.mark(end);
+        self.meet(states);
+        Ok(falls)
+    }
+    /// What all paths to this place have assigned.
+    fn meet(&mut self, states: Vec<BTreeSet<usize>>) {
+        if let Some(all) = states.into_iter().reduce(|a, b| &a & &b) {
+            self.known = all;
+        }
+    }
+}

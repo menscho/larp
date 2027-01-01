@@ -966,6 +966,7 @@ impl Gen<'_> {
             Host::PutF(_) => "host_put_f64",
             Host::PutS => "host_put_s",
             Host::PutFixed => "host_put_fixed",
+            Host::Show => "host_show",
             Host::Read => "host_read",
             Host::Digits(None) => "host_digits",
             Host::Digits(Some(ty)) => {

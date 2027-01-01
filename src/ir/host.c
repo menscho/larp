@@ -70,6 +70,9 @@ void host_put_f32(uint64_t fd, uint64_t v, uint64_t last) { l_print_bits((int)fd
 void host_put_fixed(uint64_t fd, uint64_t v, uint64_t digits, uint64_t last) {
     l_print_fixed((int)fd, l_from_bits64(v), (unsigned)digits, last != 0);
 }
+uint64_t host_show(uint8_t *p, uint64_t v, uint64_t digits) {
+    return digits > 18 ? l_show(p, v, 0) : l_fixed(p, l_from_bits64(v), (unsigned)digits);
+}
 void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }
 void host_flush(void) { l_flush(); }
 uint64_t host_read(uint8_t *p, uint64_t n) { return l_read(p, n); }
