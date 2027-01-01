@@ -459,7 +459,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         Some(())
     }
 
-    fn bytes(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+    fn starts_at_zero(&self, ops: &[Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
         let mut init = start.checked_sub(1)?;
         match ops[init] {
             Branch {
@@ -478,6 +478,69 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         if !matches!(ops[init],Set {d,s:K(0)} if d==i) {
             return None;
         }
+        Some(())
+    }
+
+    // An early exit sets the user's destination only on a hit.
+    fn find(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        self.starts_at_zero(ops, start, end, i, n)?;
+        let [
+            Guard {
+                op: Lt,
+                ty: U,
+                a,
+                b,
+                ..
+            },
+            Load {
+                ty: Ty::U(8),
+                base,
+                i: index,
+                d,
+            },
+            Branch {
+                op: Eq,
+                ty: Ty::U(8),
+                a: value,
+                b: key,
+                when: false,
+                to,
+            },
+            Set { d: out, s },
+            Jump { to: stop },
+        ] = &ops[start..end - 1]
+        else {
+            return None;
+        };
+        if *a != R(i)
+            || *b != n
+            || *index != R(i)
+            || *value != R(*d)
+            || *to as usize != end - 1
+            || *s != R(i)
+            || *stop as usize != end + 1
+            || [*base, *key, n].contains(&R(i))
+            || !self.closed(&ops[start..=end], &[i, *out])
+        {
+            return None;
+        }
+        let (out, stop) = (*out, *stop);
+        ops[start] = kernel(Host::Find8, &[*base, n, *key], &[i]);
+        ops[start + 1] = Branch {
+            op: Eq,
+            ty: U,
+            a: R(i),
+            b: n,
+            when: true,
+            to: stop,
+        };
+        ops[start + 2] = Set { d: out, s: R(i) };
+        ops[start + 3..=end].fill(Set { d: i, s: R(i) });
+        Some(())
+    }
+
+    fn bytes(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        self.starts_at_zero(ops, start, end, i, n)?;
         let strip = |body: &[Op]| match body.first() {
             Some(Guard {
                 op: Lt,
@@ -682,17 +745,22 @@ pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> us
         let start = to as usize;
         if start + 2 > end
             || facts.edges[start] != 1
-            || facts.edges[start + 1..=end].iter().any(|e| *e != 0)
+            || facts.edges[end] != 0
+            || facts.edges[start + 1..end - 1].iter().any(|e| *e != 0)
         {
             continue;
         }
         if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
-            if let Some(prefix) = facts.axpy(ops, start, end, i, n) {
+            if facts.edges[end - 1] == 1 {
+                facts.find(ops, start, end, i, n);
+            } else if facts.edges[end - 1] == 0
+                && let Some(prefix) = facts.axpy(ops, start, end, i, n)
+            {
                 prefixes.push((start, prefix));
-            } else {
+            } else if facts.edges[end - 1] == 0 {
                 facts.bytes(ops, start, end, i, n);
             }
-        } else {
+        } else if facts.edges[end - 1] == 0 {
             facts.stride(ops, start, end, i, n);
         }
     }
@@ -753,6 +821,20 @@ mod tests {
         assert!(uses(
             include_str!("../../bench/sieve_fast.larp"),
             Host::Vector("host_count_bits")
+        ));
+    }
+
+    #[test]
+    fn search() {
+        assert!(uses(
+            "(buf b u8 130) (put b 63 42)
+            (for v 41 44
+              (var at 999)
+              (let key (u8 v))
+              (for i 0 (len b)
+                (if (== (get b i) key) (do (set at i) (break))))
+              (print at))",
+            Host::Find8
         ));
     }
 
