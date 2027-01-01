@@ -4,15 +4,17 @@
     python tools/host.py --check    fail when the stored object is out of date
 """
 import pathlib
+import re
 import shutil
+import tempfile
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCES = ("host.c", "system.c", "windows.c")
+SOURCE = ROOT / "src/ir/host.c"
 
 
-def compile_host(source):
+def compile_host(source, *flags):
     zig = shutil.which("zig")
     if not zig:
         sys.exit("zig is not on PATH")
@@ -25,7 +27,7 @@ def compile_host(source):
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
          "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
-         *(sdk if source.name == "windows.c" else []), "-x", "c", source.name, "-o", "-"],
+         *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
         cwd=source.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))
@@ -33,15 +35,30 @@ def compile_host(source):
     return done.stdout[:4] + bytes(4) + done.stdout[8:]
 
 
+def compile_wasi():
+    exports = [s for s in re.findall(r"\b(host_\w+)\(", SOURCE.read_text()) if "worker" not in s] + ["host_more"]
+    folder = ROOT / "target"
+    folder.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        dest = pathlib.Path(work) / "host.wasm"
+        subprocess.run(["zig", "cc", "-target", "wasm32-freestanding", "-Oz", "-ffreestanding",
+                        "-std=c11", "-mbulk-memory", "-ffp-contract=off", "-DL_WASI",
+                        "-Wl,--no-entry", "-Wl,--export-memory", "-Wl,--strip-all",
+                        *["-Wl,--export=" + s for s in exports], SOURCE.name, "-o", dest],
+                       cwd=SOURCE.parent, check=True)
+        return dest.read_bytes()
+
+
 if __name__ == "__main__":
-    for name in SOURCES:
-        source = ROOT / "src/ir" / name
-        obj = source.with_suffix(".obj")
-        new = compile_host(source)
+    for path, new in [(SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
+                      (SOURCE.with_name("linux.obj"), compile_host(SOURCE, "-DL_LINUX", "-U_WIN32", "-U_WIN64")),
+                      (SOURCE.with_suffix(".wasm"), compile_wasi()),
+                      *((SOURCE.with_name(f"{name}.obj"), compile_host(SOURCE.with_name(f"{name}.c")))
+                        for name in ("system", "windows"))]:
         if "--check" in sys.argv[1:]:
-            if obj.read_bytes() != new:
-                sys.exit(f"{obj.name} is out of date, run python tools/host.py")
-            print(f"ok  {obj.name}")
+            if path.read_bytes() != new:
+                sys.exit(f"{path.name} is out of date, run python tools/host.py")
+            print("ok ", path.name)
         else:
-            obj.write_bytes(new)
-            print(f"{len(new)} bytes  {obj}")
+            path.write_bytes(new)
+            print(f"{len(new)} bytes  {path}")

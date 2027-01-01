@@ -8,9 +8,9 @@ mod diagnose;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod direct;
 mod driver;
+mod elf;
 mod ir;
 mod json;
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod link;
 mod lower;
 mod memory;
@@ -576,7 +576,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     // A window needs the generated image's common-controls manifest.
     if goal != program::Goal::Test && quick && !p.ui {
-        match driver::generate(&p, opt, true) {
+        match driver::generate(&p, opt, std::arch::is_x86_feature_detected!("popcnt")) {
             Ok(image) => {
                 launch(&image, opt);
             }

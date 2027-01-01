@@ -977,16 +977,19 @@ impl Gen<'_> {
             Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
         }
     }
+}
 
-    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+impl Host {
+    /// The runtime function and the constants that follow its arguments. A
+    /// worker passes a place for the second result as the last argument.
+    pub(super) fn abi(self, worker: bool) -> (&'static str, Vec<u64>) {
         let kind = |ty: Ty| match ty {
             Ty::I(_) => 1,
             Ty::F(_) => 2,
             _ => 0,
         };
-        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
         let mut extra = Vec::new();
-        let name = match h {
+        let name = match self {
             Host::Write => "host_write",
             Host::PutU => "host_put_u",
             Host::PutI => "host_put_i",
@@ -1007,11 +1010,11 @@ impl Gen<'_> {
             }
             Host::Line => "host_line",
             Host::Word => "host_word",
-            Host::Parse(ty) if private => {
+            Host::Parse(ty) if worker => {
                 extra.extend([ty.bits().into(), kind(ty)]);
                 "host_worker_parse"
             }
-            Host::Cut if private => "host_worker_cut",
+            Host::Cut if worker => "host_worker_cut",
             Host::Parse(ty) => {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
@@ -1037,6 +1040,14 @@ impl Gen<'_> {
             Host::Flush => "host_flush",
             Host::Sys(s) => s.symbol(),
         };
+        (name, extra)
+    }
+}
+
+impl Gen<'_> {
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
+        let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
             .iter()
             .map(|s| self.src(*s))
@@ -1694,6 +1705,7 @@ pub struct Config {
     pub max_output: Option<u64>,
     /// Use the population count instruction.
     pub popcnt: bool,
+    pub linux: bool,
 }
 
 /// None when the program needs more stack than a default thread offers, or
@@ -1869,14 +1881,19 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
+    let (host, entry) = if config.linux {
+        (&include_bytes!("linux.obj")[..], "linux_start")
+    } else {
+        (HOST, "start")
+    };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
-    let mut objects = vec![object, Object::parse(HOST)?];
+    let mut objects = vec![object, Object::parse(host)?];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
     }
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
-    link::link(&objects, "start")
+    link::link(&objects, entry)
 }

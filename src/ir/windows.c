@@ -38,22 +38,7 @@ uint64_t win_parallel(l_task_fn fn, uint64_t lo, uint64_t hi, unsigned count) {
 int64_t win_sql(const char *file, const char *sql, int bind, int64_t arg) {
     return l_sql(file,sql,bind,arg);
 }
-#define L_JSON
 #include "../text.c"
-
-uint64_t win_json_valid(const uint8_t *p, uint64_t n) {
-    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
-}
-uint64_t win_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
-                      uint8_t *out, uint64_t cap) {
-    return l_parse_json(p,n,key,size,out,cap);
-}
-uint64_t win_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
-    return l_quote(p,n,out,cap);
-}
-uint64_t win_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
-    return l_unquote(p,n,out,cap);
-}
 
 uint64_t win_get(const WCHAR *host, unsigned port, const WCHAR *path, int tls, uint8_t *out, uint64_t cap) {
     return l_get_url(host,port,path,tls,out,cap);

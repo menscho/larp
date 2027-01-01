@@ -1,9 +1,9 @@
 /* Services for the built-in code generator. tools/host.py compiles this file
-   to host.obj, which is part of the compiler, so running a program needs no C
-   toolchain. Up to four integer arguments, Windows x64 calling convention.
+   into the embedded runtimes. Up to four integer or pointer arguments.
    Further results are left in host_more. */
 #define L_BUFFER
 #define L_FLOAT_PRINT
+#define L_JSON
 #define L_MAX_OUTPUT UINT64_MAX
 #include "../runtime.c"
 #include "../count.c"
@@ -24,7 +24,23 @@ const uint16_t *host_command;
 
 void host_start(uint64_t limit, uint64_t args) {
     l_remaining = limit;
+#ifdef L_LINUX
+    l_argc = (int)*linux_stack;
+    l_argv = (char **)(linux_stack + 1);
+#elif defined(L_WASI)
+    if (args) {
+        size_t count, bytes;
+        if (l_sizes(&count, &bytes)) l_exit(101);
+        uint64_t size = (uint64_t)count * sizeof(char *) + bytes;
+        size_t page = __builtin_wasm_memory_grow(0, (size + 65535) >> 16);
+        if (page == (size_t)-1) l_exit(101);
+        l_argc = (int)count;
+        l_argv = (char **)(page << 16);
+        if (l_args(l_argv, (char *)(l_argv + count))) l_exit(101);
+    }
+#else
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
+#endif
 }
 
 void host_write(uint64_t fd, const uint8_t *p, uint64_t n) { l_write((int)fd, p, n); }
@@ -89,8 +105,22 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
 
-__declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
-__declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
+_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+
+uint64_t host_json_valid(const uint8_t *p, uint64_t n) {
+    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
+}
+uint64_t host_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
+                      uint8_t *out, uint64_t cap) {
+    return l_parse_json(p,n,key,size,out,cap);
+}
+uint64_t host_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_quote(p,n,out,cap);
+}
+uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_unquote(p,n,out,cap);
+}
 
 /* Pure workers can parse and split literals concurrently. Keep their second
    result on the caller's stack instead of sharing host_more. */
