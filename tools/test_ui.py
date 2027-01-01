@@ -130,14 +130,15 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--compiler", type=Path, default=ROOT / "larp.exe")
     cli.add_argument("--output", type=Path)
+    cli.add_argument("--fast", action="store_true")
     opt = cli.parse_args()
     results = {}
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
         for name in ("counter", "fingerprint"):
-            for mode in ("speed", "size"):
+            for mode in (["fast"] if opt.fast else ["speed", "size"]):
                 path = Path(work) / f"{name}-{mode}.exe"
                 sp.check_output([opt.compiler.resolve(), "build", ROOT / "examples" / f"{name}.larp",
-                                 "--opt", mode, "--fresh", "-o", path])
+                                 "--backend" if opt.fast else "--opt", mode, "--fresh", "-o", path])
                 result = exercise(path, name)
                 results[path.stem] = result
                 print(path.stem, result)

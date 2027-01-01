@@ -352,7 +352,7 @@ pub fn build(
             let (payload, status) = p.constant.as_ref().unwrap();
             Some(crate::direct::image(payload, *status))
         } else if let Some(image) = fast {
-            Some(image.file(false))
+            Some(image.file(p.gui))
         } else if plain && env::var_os("LARP_ZIG").is_none() && env::var_os("ZIG_LIB_DIR").is_none()
         {
             compile(p, Path::new(cc.get_program()), small)

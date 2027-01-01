@@ -24,6 +24,36 @@ services! {
     KeyLoad => "win_key_load",
     KeySave => "win_key_save",
     KeyRemove => "win_key_remove",
+    Window => "sys_window",
+    Limit => "sys_limit",
+    Visible => "sys_visible",
+    Next => "sys_next",
+    Destroy => "sys_destroy",
+    Close => "sys_close",
+    Text => "sys_text",
+    Hex => "sys_hex",
+    Show => "sys_show",
+    Int => "sys_int",
+    Bool => "sys_bool",
+    Common => "win_common",
+    App => "win_app",
+    Start => "win_start",
+    Event => "win_event",
+    Tray => "win_tray",
+    Item => "win_item",
+    Bitmap => "win_bitmap",
+    Canvas => "win_canvas",
+    Timer => "win_timer",
+    Accept => "win_accept",
+    Drop => "win_drop",
+    Bytes => "win_bytes",
+    Receive => "win_receive",
+    Launch => "win_launch",
+    Selection => "win_selection",
+    Picker => "win_picker",
+    Cpu => "win_cpu",
+    Ram => "win_ram",
+    Meter => "win_meter",
     Parallel => "win_parallel",
     Pack => "win_pack",
     FileRead => "win_file_read",
@@ -37,7 +67,7 @@ services! {
 }
 
 impl<'a> Builder<'a> {
-    fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
+    pub(super) fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))
     }
@@ -48,7 +78,7 @@ impl<'a> Builder<'a> {
         p
     }
 
-    fn wide(&mut self, s: &str) -> Src {
+    pub(super) fn wide(&mut self, s: &str) -> Src {
         let bytes: Vec<_> = s
             .encode_utf16()
             .chain([0])
@@ -58,7 +88,7 @@ impl<'a> Builder<'a> {
         self.text(&bytes).base
     }
 
-    fn worker(&mut self, n: &Node) -> R<Src> {
+    pub(super) fn worker(&mut self, n: &Node) -> R<Src> {
         let Some(&j) = n.name().ok().and_then(|name| self.symbols.get(name)) else {
             return self.no("worker", n);
         };
@@ -261,7 +291,8 @@ impl<'a> Builder<'a> {
                     ));
                 }
             }
-            _ => return self.no(op, n),
+            ("window" | "app" | "windows", _) => return self.windows(op, args, n),
+            _ => return self.widget(op, args, n),
         }
         Ok(Val::unit())
     }

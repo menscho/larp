@@ -87,7 +87,7 @@ const FIXED: u32 = 6;
 
 fn callback(op: &Op) -> Option<usize> {
     if let Op::Host {
-        h: Host::Sys(Sys::Parallel),
+        h: Host::Sys(Sys::Parallel | Sys::Launch),
         args,
         ..
     } = op
@@ -1053,7 +1053,7 @@ impl Gen<'_> {
                 )
             })
             .collect();
-        if let Host::Sys(Sys::Parallel) = h
+        if let Host::Sys(Sys::Parallel | Sys::Launch) = h
             && let Src::K(f) = args[0]
         {
             // A u64 -> u64 function already uses Windows RCX/RAX and preserves
@@ -1734,6 +1734,18 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
+    if m.funcs.iter().flat_map(|f| &f.ops).any(|op| {
+        matches!(
+            op,
+            Op::Host {
+                h: Host::Sys(Sys::Window | Sys::App),
+                ..
+            }
+        )
+    }) {
+        let f = g.symbol("sys_dpi");
+        g.a.call_symbol(f);
+    }
     if args || config.max_output.is_some() {
         g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
         g.a.imm(RDX, args.into());

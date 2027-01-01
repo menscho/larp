@@ -3,6 +3,7 @@
 //! Unknown operations return Unsupported and never a guess.
 use super::*;
 pub mod system;
+mod ui;
 use crate::memory::HashMap;
 use crate::{
     program::Goal,
@@ -86,6 +87,7 @@ pub struct Builder<'a> {
     loops: Vec<Loop>,
     active: u32,
     peak: u32,
+    panel: Option<ui::Panel<'a>>,
     native: bool,
     once: bool,
     index: usize,
@@ -127,6 +129,7 @@ pub fn build<'a>(
         loops: Vec::new(),
         active: 0,
         peak: 0,
+        panel: None,
         native: matches!(goal, Goal::Build | Goal::Test),
         once: false,
         index: 0,
