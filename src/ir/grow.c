@@ -1,7 +1,9 @@
-#if !defined(L_ARM) && !defined(L_MAC_X64)
 /* Memory that grows. Its address space is reserved at the start, and the first
    access to a page commits it. Growth in order commits a megabyte at a time. */
 static void l_exhausted(void) { l_write(2, "R_MEMORY\n", 9); l_exit(101); }
+#ifdef L_WASI
+#include "wasi.c"
+#elif defined(L_LINUX) || defined(L_MAC_X64) || defined(L_ARM)
 #ifdef L_LINUX
 /* The system maps untouched pages when they are first used. */
 static void *l_map(uint64_t bytes) {
@@ -12,6 +14,14 @@ static void *l_map(uint64_t bytes) {
     if (at < 0) l_exhausted();
     return (void *)at;
 }
+#else
+void *unix_map(uint64_t);
+static void *l_map(uint64_t bytes) {
+    void *p = unix_map(bytes);
+    if ((int64_t)p < 0) l_exhausted();
+    return p;
+}
+#endif
 void host_arena(void **to, uint64_t bytes) { *to = l_map(bytes); }
 /* The stack of a deep recursion, as the address where it starts. */
 uint64_t host_stack(uint64_t pages) { return (uint64_t)l_map(pages << 12) + (pages << 12) - 64; }
@@ -47,22 +57,30 @@ void host_arena(uint8_t **to, uint64_t bytes) {
 }
 #endif
 
-#endif
-
 /* A dict that grows has the same header, but fixed places for its parts. See
    ir.rs for the sizes. The index doubles before it is more than half full. */
 #define G_MARK (1ULL << 63)
 #define G_KEYS (1ULL << 26)
 #define G_ROOM (1ULL << 30)
+#ifdef L_WASI
+/* The small header stays in place. Its three arrays grow independently. */
+#define G_PART(d, i, bytes) reserve((block *)(uintptr_t)(d)[L_ROOM] + (i), (bytes))
+#define G_INDEX(d) ((l_u32 *)G_PART(d, 0, 4 * (1 + (d)[L_MASK])))
+#define G_ENDS(d) ((l_u32 *)G_PART(d, 1, 4 * (1 + (d)[L_LEN])))
+#define G_BYTES(d, ends, n) G_PART(d, 2, n)
+#else
+#define G_INDEX(d) ((l_u32 *)((d) + L_INDEX))
 #define G_ENDS(d) ((l_u32 *)((uint8_t *)(d) + (1 << 30)))
+#define G_BYTES(d, ends, n) ((uint8_t *)((ends) + G_KEYS))
+#endif
 static const uint8_t *g_key(const uint64_t *d, uint64_t i, uint64_t *n) {
     const l_u32 *ends = G_ENDS(d);
     const uint64_t from = i ? ends[i - 1] : 0;
     *n = ends[i] - from;
-    return (const uint8_t *)(ends + G_KEYS) + from;
+    return G_BYTES(d, ends, ends[i]) + from;
 }
 static void g_enter(uint64_t *d, uint64_t h, uint64_t at) {
-    l_u32 *index = (l_u32 *)(d + L_INDEX);
+    l_u32 *index = G_INDEX(d);
     const uint64_t mask = d[L_MASK];
     uint64_t i = h & mask;
     while (index[i]) i = (i + 1) & mask;
@@ -70,7 +88,7 @@ static void g_enter(uint64_t *d, uint64_t h, uint64_t at) {
 }
 static __attribute__((noinline)) void g_grow(uint64_t *d) {
     const uint64_t mask = d[L_MASK] = 2 * d[L_MASK] + 1;
-    l_zero(d + L_INDEX, 4 * (mask + 1));
+    l_zero(G_INDEX(d), 4 * (mask + 1));
     for (uint64_t i = 0; i < d[L_LEN]; ++i) {
         uint64_t n;
         const uint8_t *key = g_key(d, i, &n);
@@ -80,7 +98,7 @@ static __attribute__((noinline)) void g_grow(uint64_t *d) {
 static uint64_t g_slot(uint64_t *d, const uint8_t *key, uint64_t n, _Bool add) {
     const uint64_t h = l_hash(key, n), mask = d[L_MASK], len = d[L_LEN];
     const uint32_t tag = (uint32_t)(h >> 32) & ~(uint32_t)mask;
-    const l_u32 *index = (const l_u32 *)(d + L_INDEX);
+    const l_u32 *index = G_INDEX(d);
     for (uint64_t i = h & mask; index[i]; i = (i + 1) & mask) {
         if ((index[i] ^ tag) & ~(uint32_t)mask) continue;
         const uint64_t at = (index[i] & (uint32_t)mask) - 1;
@@ -92,7 +110,7 @@ static uint64_t g_slot(uint64_t *d, const uint8_t *key, uint64_t n, _Bool add) {
     l_u32 *ends = G_ENDS(d);
     const uint64_t used = len ? ends[len - 1] : 0;
     if (len == G_KEYS || n > G_ROOM - used) return ~0ULL;
-    uint8_t *to = (uint8_t *)(ends + G_KEYS) + used;
+    uint8_t *to = G_BYTES(d, ends, used + n) + used;
     for (uint64_t k = 0; k < n; ++k) to[k] = key[k];
     ends[len] = (uint32_t)(used + n);
     d[L_LEN] = len + 1;
@@ -101,8 +119,14 @@ static uint64_t g_slot(uint64_t *d, const uint8_t *key, uint64_t n, _Bool add) {
     return len;
 }
 void host_table(uint64_t *d) {
+#ifdef L_WASI
+    if (!d[L_ROOM]) d[L_ROOM] = (uintptr_t)alloc(3 * sizeof(block));
+    l_dict(d, G_MARK, d[L_ROOM], 15);
+    l_zero(G_INDEX(d), 64);
+#else
     l_zero(d + L_INDEX, 64);
     l_dict(d, G_MARK, 0, 15);
+#endif
 }
 uint64_t host_slot_any(uint64_t *d, const uint8_t *key, uint64_t n, uint64_t add) {
     return d[L_CAP] == G_MARK ? g_slot(d, key, n, add != 0) : host_slot(d, key, n, add);

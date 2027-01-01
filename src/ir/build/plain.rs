@@ -7,6 +7,7 @@
 //! released at the end.
 use super::*;
 use crate::syntax::{Error, Result, Span};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod calls;
@@ -110,6 +111,31 @@ const KINDS: &[(&str, &str)] = &[
 
 static PRELUDE: &str = include_str!("plain/prelude.larp");
 
+/// A function of the library. Reading all of them takes longer than compiling
+/// a small program, so each is read when something first calls it.
+struct Shelved {
+    text: &'static str,
+    nodes: OnceCell<Vec<Node<'static>>>,
+}
+impl Shelved {
+    fn all(library: &'static str) -> HashMap<&'static str, Self> {
+        let starts: Vec<_> = library.match_indices("\ndef ").map(|m| m.0 + 1).collect();
+        let ends = starts.iter().skip(1).copied().chain([library.len()]);
+        (starts.iter().zip(ends))
+            .map(|(&start, end)| {
+                let text = &library[start..end];
+                let name = &text[4..text.find('(').unwrap()];
+                let nodes = OnceCell::new();
+                (name, Self { text, nodes })
+            })
+            .collect()
+    }
+    fn node(&self) -> &Node<'static> {
+        let read = || crate::plain::parse(self.text).expect("the library reads");
+        &self.nodes.get_or_init(read)[0]
+    }
+}
+
 /// A function, with the script itself as the first one.
 struct Inst<'a> {
     name: &'a str,
@@ -182,7 +208,7 @@ struct Plain<'a> {
     groups: HashMap<(usize, usize), u32>,
     insts: Vec<Inst<'a>>,
     functions: HashMap<(usize, &'a str), usize>,
-    library: HashMap<&'a str, &'a Node<'a>>,
+    library: &'a HashMap<&'static str, Shelved>,
     instances: HashMap<String, usize>,
     kinds: Vec<(&'a str, &'a str)>,
     /// What earlier passes found, which also must come to rest.
@@ -256,7 +282,7 @@ struct Plain<'a> {
 
 /// Check and build a program. The entry function comes first.
 pub fn compile(nodes: &[Node]) -> Result<Module> {
-    let library = crate::plain::parse(PRELUDE).expect("the library reads");
+    let library = Shelved::all(PRELUDE);
     let (symbols, records) = (HashMap::default(), Records::default());
     let picks = Picks::default();
     let mut p = Plain {
@@ -268,7 +294,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         groups: HashMap::default(),
         insts: Vec::new(),
         functions: HashMap::default(),
-        library: HashMap::default(),
+        library: &library,
         instances: HashMap::default(),
         kinds: KINDS.to_vec(),
         flagged: BTreeSet::new(),
@@ -317,11 +343,6 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         leaves: false,
         fixed: HashMap::default(),
     };
-    for f in &library {
-        if let Ok(("def", [name, ..])) = f.call() {
-            p.library.insert(name.atom()?, f);
-        }
-    }
     p.int_cell = p.cell(T::Int);
     p.declare("main", &[], nodes, None, None);
     p.share();
@@ -667,6 +688,7 @@ impl<'a> Plain<'a> {
         self.b.m = Module::default();
         self.b.m.areas.push(Area {
             start: 0,
+            frame: 0,
             shift: 40,
             count: 1,
         });
@@ -2031,6 +2053,22 @@ impl<'a> Plain<'a> {
     fn meet(&mut self, states: Vec<State>) {
         if let Some(all) = states.into_iter().reduce(|a, b| a.meet(&b)) {
             self.known = all;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_function_of_the_library_reads() {
+        let all = Shelved::all(PRELUDE);
+        assert_eq!(all.len(), PRELUDE.matches("\ndef ").count());
+        for (name, f) in &all {
+            let (op, def) = f.node().call().unwrap();
+            assert!(op == "def" && def[0].is(name), "{name}");
+            assert_eq!(f.nodes.get().unwrap().len(), 1, "{name}");
         }
     }
 }

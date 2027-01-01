@@ -118,7 +118,10 @@ fn inline(m: &mut Module) {
     let mut scalar_loop = vec![false; n];
     let mut map = Vec::new();
     let mut budget = 32_768;
-    while let Some(i) = ready.pop() {
+    // After peeling, inline leaves into the remaining callers as well,
+    // without expanding calls along a cycle.
+    let mut blocked = 0..n;
+    while let Some(i) = ready.pop().or_else(|| blocked.find(|&i| left[i] != 0)) {
         if !m.funcs[i].ops.is_empty() && m.funcs[i].ops.len() < 4096 {
             let mut out = Vec::new();
             let mut offsets = Vec::new();
@@ -156,7 +159,11 @@ fn inline(m: &mut Module) {
                     .iter()
                     .any(|op| matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Host { .. }));
             m.funcs[i].ops = out;
-            eligible[i] = m.funcs[i].ops.len() <= if callers[i].len() == 1 { 1024 } else { 192 };
+            eligible[i] = left[i] == 0
+                && m.funcs[i].ops.len() <= if callers[i].len() == 1 { 1024 } else { 192 };
+        }
+        if left[i] != 0 {
+            continue;
         }
         for &j in &callers[i] {
             left[j] -= 1;
@@ -299,7 +306,7 @@ mod tests {
                 },
                 Func {
                     params: vec![2],
-                    ops: vec![call(1), ret(R(1))],
+                    ops: vec![call(1), call(0), ret(R(1))],
                     ..Func::default()
                 },
                 Func {
@@ -312,6 +319,7 @@ mod tests {
         };
         inline(&mut m);
         assert!(matches!(m.funcs[1].ops[0], Op::Call { .. }));
+        assert!(matches!(m.funcs[1].ops[1], Op::Set { .. }));
         assert!(matches!(m.funcs[2].ops[0], Op::Set { d: 3, .. }));
         assert!(matches!(m.funcs[2].ops[1], Op::Branch { to: 4, .. }));
         assert!(matches!(m.funcs[2].ops[3], Op::Jump { to: 5 }));

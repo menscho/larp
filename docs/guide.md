@@ -19,7 +19,7 @@ The compiler keeps the existing prefix syntax. Type declarations come first, fol
 (if (is_ok r) (print (unwrap r)) (print (error r)))
 ```
 
-Structs are values with up to 64 fields, each a scalar or an earlier named type. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type, and `match` selects by them. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
+Structs are values with up to 64 fields, each a scalar or an earlier named type, and with up to 1024 scalars in all. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type, and `match` selects by them. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
 
 A source file can begin with `(import "library.larp")`. Resolution is relative to each importing file. Canonical files stay under the entry directory, load once and share one namespace. There are limits of 32 levels including the entry file, 256 files and 4 MiB combined. Cycles, missing files and imported top-level actions fail. Use trusted source directories. Commands taking stdin and the JSON Lines server accept self-contained programs only. `larp compact examples/imports.larp` emits the combined program. A diagnostic inside an imported file names that file, its line and its column. Runtime positions after import expansion refer to the combined UTF-8 bytes.
 
@@ -132,7 +132,7 @@ A build leaves the output file alone if it already has the right bytes. `--fresh
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. ARM64, macOS and WASI programs cannot use recursion or growing memory yet. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. The portable core includes recursion, lists, growing dicts, numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
 
 On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits.
 

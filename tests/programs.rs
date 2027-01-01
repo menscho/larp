@@ -18,9 +18,12 @@ fn larp(options: &[&str], name: &str, args: &[&str], input: &str) -> Output {
 /// Standard output, or the error text if the program does not end with 0.
 fn shows(name: &str, args: &[&str], input: &str, expected: &str) {
     let o = larp(&["eval"], name, args, input);
-    if cfg!(all(
-        any(windows, target_os = "linux"),
-        target_arch = "x86_64"
+    if cfg!(any(
+        larp_jit,
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
     )) {
         let fast = larp(&["run", "--backend", "fast"], name, args, input);
         assert_eq!(o, fast, "{name}");

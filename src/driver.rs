@@ -120,12 +120,6 @@ fn image(m: &Module, buffered: bool, opt: &Options, popcnt: bool) -> Result<Imag
         mac: mac(&opt.target),
         popcnt,
     };
-    if (arm(&opt.target) || config.mac) && m.grows() {
-        return Err(failure(
-            "E_BACKEND",
-            "this target does not support recursion and growing memory yet",
-        ));
-    }
     if arm(&opt.target) {
         ir::arm64::compile(m, opt.max_output).and_then(|code| crate::link::arm(code, config.linux))
     } else {
@@ -162,10 +156,6 @@ pub fn build(p: &Program, dest: &Path, opt: &Options) -> Result<(u64, bool, &'st
         None => (module(p, opt)?, p.buffered, "fast"),
     };
     let bytes = if opt.target == "wasm32-wasi" {
-        if m.grows() {
-            let text = "WebAssembly does not support recursion and growing memory yet";
-            return Err(failure("E_BACKEND", text));
-        }
         ir::wasm::compile(&m, opt.max_output)
     } else {
         let image = image(&m, buffered, opt, opt.native && popcnt())?;
