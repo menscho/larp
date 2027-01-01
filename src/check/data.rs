@@ -413,13 +413,13 @@ impl<'a> Check<'a> {
                 self.typed(x, if op == "ok" { *inner } else { U64 })?;
                 Ok(ty)
             }
-            ("is_ok" | "unwrap" | "error", [r]) => {
+            ("is_ok" | "is_err" | "unwrap" | "error", [r]) => {
                 let ty = self.scalar(r, None)?;
                 let Some(Shape::Result(inner)) = types.shape(ty) else {
                     return Err(bad());
                 };
                 Ok(match op {
-                    "is_ok" => Ty::Bool,
+                    "is_ok" | "is_err" => Ty::Bool,
                     "unwrap" => *inner,
                     _ => U64,
                 })

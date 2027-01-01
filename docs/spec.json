@@ -162,6 +162,9 @@
     "assert": "(assert BOOL) -> void, trap on false",
     "assert_eq": "(assert_eq A B) -> void, trap R_ASSERT_EQ when A and B differ, as (== A B)",
     "assert_ne": "(assert_ne A B) -> void, trap R_ASSERT_NE when A and B are equal, as (!= A B)",
+    "zero": "(zero BUFFER) -> void, fills it with zero, as (for i 0 (len b) (put b i 0))",
+    "clamp": "(clamp X LOW HIGH) -> the same number, LOW below and HIGH above",
+    "is_err": "(is_err RESULT) -> bool, the opposite of is_ok",
     "buf": "(buf NAME ELEMENT POSITIVE_INT_LITERAL) -> void, zeroed, fixed length",
     "dict": "(dict NAME [KEYS [KEY_BYTES]]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Without sizes it grows. Keep values in buffers or lists indexed by slot. Pass it to a parameter of type dict.",
     "push": "(push LIST ELEMENT) -> u64 position of the new last element, can be ignored. R_LIST at the limit.",
@@ -334,7 +337,7 @@
         "and",
         "or"
       ],
-      "usage": "(OP BOOL BOOL ...) -> bool, lazy"
+      "usage": "(OP BOOL ...) -> bool, lazy; no operands is true for and and false for or"
     },
     "unary": {
       "names": [],

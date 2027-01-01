@@ -963,6 +963,32 @@ fn standard_import_from_stdin_and_serve() {
 }
 
 #[test]
+fn small_forms_and_edge_cases() {
+    prints(
+        r#"(result R i64)
+           (assert (is_err (err R 1)))
+           (assert (not (is_err (ok R 1))))
+           (assert (== (clamp 15 0 10) 10))
+           (assert (== (clamp -5 0 10) 0))
+           (assert (== (clamp 5 0 10) 5))
+           (assert (== (clamp 1.5 0.0 1.0) 1.0))
+           (assert (== (min 5) 5))
+           (assert (== (max 5) 5))
+           (assert (and))
+           (assert (not (or)))
+           (assert (and true))
+           (assert (not (or false)))
+           (buf b u16 4)
+           (put b 0 1) (put b 3 2)
+           (zero b)
+           (assert (== (sum b) 0))
+           (print "ok")"#,
+        "",
+        "ok\n",
+    );
+}
+
+#[test]
 fn the_text_module() {
     let src = r#"(import "std/text")
 (list out u8)

@@ -1623,6 +1623,26 @@ class Machine:
         f = self.expr(a[0], None, s)[1]
         return "bool", lambda e: f(e)[0]
 
+    def do_is_err(self, a, want, s, at):
+        f = self.expr(a[0], None, s)[1]
+        return "bool", lambda e: not f(e)[0]
+
+    def do_clamp(self, a, want, s, at):
+        t, x = self.expr(a[0], want, s)
+        lo, hi = self.typed(a[1], t, s), self.typed(a[2], t, s)
+        def go(e):
+            return min(max(x(e), lo(e)), hi(e))
+        return t, go
+
+    def do_zero(self, a, want, s, at):
+        t, b = self.buffer(a[0], s)
+        def go(e):
+            view = b(e)
+            z = self.zero(t)
+            for k in range(view.len):
+                view.data[view.at + k] = z
+        return "void", go
+
     def result(self, a, s, at, good):
         t, f = self.expr(a[0], None, s)
         def go(e):

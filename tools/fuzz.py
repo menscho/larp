@@ -233,6 +233,12 @@ class Generator:
         if d <= 0 or r.random() < .12:
             names = self.variables(t)
             return r.choice(names) if names and r.random() < .7 else self.literal(t, known)
+        if t in INTS and r.random() < .05:
+            return f"(clamp {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)} {self.expr(t, d - 1, True)})"
+        if t == "bool" and r.random() < .05:
+            v = self.name("r")
+            rt = r.choice(list(NUMBERS))
+            return f"(do (let {v} (parse R_{rt} {json.dumps(r.choice(TEXTS))})) (is_err {v}))"
         kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond", "match"]
         kinds += ["field", "field"] * bool(self.structs) + ["element"] * 2 * bool(self.lists)
         if t != "bool" and r.random() < .15:
@@ -560,7 +566,10 @@ class Generator:
                          "items", "line", "view", "update", "leave", "total", "stop",
                          "dict", "slot", "slot", "slot", "element", "element",
                          "list", "push", "push", "push", "push", "push", "field", "field", "record",
+                         "zero",
                          *["parallel"] * 12 * bool(self.parts)])
+        if kind == "zero" and (b := self.view(self.type())):
+            return f"(zero {b[0]})"
         if kind == "parallel":
             text = None if self.cyclic else self.parallel()
             if text:

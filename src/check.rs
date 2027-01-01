@@ -327,7 +327,11 @@ impl<'a> Check<'a> {
                 | "key_remove" | "compress" | "decompress",
                 _,
             ) => return self.service(op, args, span),
-            ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
+            (
+                "new" | "field" | "variant" | "ok" | "err" | "is_ok" | "is_err" | "unwrap"
+                | "error",
+                _,
+            ) => {
                 return self.record(op, args, span);
             }
             ("flush", []) => self.body.effects |= OUTPUT,
@@ -337,6 +341,9 @@ impl<'a> Check<'a> {
                     Some(base) => self.combine(base, ty, place.span, x)?,
                     None => self.typed(x, ty)?,
                 };
+            }
+            ("zero", [a]) => {
+                self.buffer(a, true)?;
             }
             ("push" | "pop" | "clear" | "resize" | "append", _) => {
                 return self.resizing(op, args, span);
@@ -430,6 +437,12 @@ impl<'a> Check<'a> {
                     return Err(span.err("E_BRANCH", "value-producing if needs an else branch"));
                 }
                 return Ok(ty);
+            }
+            ("and", []) => return Ok(Ty::Bool),
+            ("or", []) => return Ok(Ty::Bool),
+            ("and" | "or", [x]) => {
+                self.typed(x, Ty::Bool)?;
+                return Ok(Ty::Bool);
             }
             ("and" | "or", [_, _, ..]) => {
                 for x in args {
@@ -536,6 +549,16 @@ impl<'a> Check<'a> {
                 return Ok(U64);
             }
             ("not", [x]) => return self.typed(x, Ty::Bool),
+            ("min" | "max", [x]) => return self.expr(x, expected),
+            ("clamp", [x, lo, hi]) => {
+                let ty = self.scalar(x, expected)?;
+                if !ty.numeric() {
+                    return Err(span.err("E_TYPE", "clamp takes numbers"));
+                }
+                self.typed(lo, ty)?;
+                self.typed(hi, ty)?;
+                return Ok(ty);
+            }
             ("neg" | "bitnot" | "-", [x]) => {
                 let ty = self.scalar(x, expected)?;
                 if !ty.integer() && (op == "bitnot" || !ty.float()) {

@@ -2,7 +2,7 @@
 
 Start with the [one-page card](card.md). Read [Using Larp](guide.md) for modules, named types, UTF-8, JSON, application services, workers, advanced UI, agent editing and cross-compilation.
 
-The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `extern`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
+The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `extern`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `assert_eq`, `assert_ne`, `zero`, `clamp`, `is_ok`, `is_err`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
 
 ## Short programs
 
@@ -136,7 +136,9 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
 
 `(abs x)` takes a signed integer or a float. The minimum of a signed type stays itself, as with `neg`. `(sqrt x)` takes a float and is correctly rounded. A negative operand gives NaN.
 
-`min` and `max` return the other operand if one is NaN and order −0 below +0, so their result does not depend on the order of the operands. A printed float is the shortest text that reads back as the same value. NaN prints as `nan`. `(fixed x 2)` as a print item shows 0 to 17 decimals, rounded half to even from the exact value.
+`min` and `max` return the other operand if one is NaN and order -0 below +0, so their result does not depend on the order of the operands. A printed float is the shortest text that reads back as the same value. NaN prints as `nan`. `(fixed x 2)` as a print item shows 0 to 17 decimals, rounded half to even from the exact value.
+
+`(clamp x lo hi)` keeps the type of `x` and returns `(min (max x lo) hi)`: `lo` when `x` is below it and `hi` when `x` is above it. `(min a)` and `(max a)` with one operand return `a`, and `(and)` is true while `(or)` is false, so variadic folds stay total.
 
 ## Fixed memory and slices
 
@@ -155,7 +157,7 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
 
 A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutation. A writable argument must be the sole reference to its underlying buffer for that call. This conservative rule applies even to disjoint slices of one buffer. Borrowed buffers cannot be stored, copied as scalar values or returned. Use a name or an inline slice wherever a buffer operand is required.
 
-`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero.
+`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero. `(zero b)` fills a writable buffer with zero, as `(for i 0 (len b) (put b i 0))`; it is one call and is faster.
 
 `--max-bytes` limits growing memory and the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
 
@@ -274,7 +276,7 @@ To list keys by value, sort a list of positions: `(sort order x y (> (get n x) (
   (if (is_ok r) (print (unwrap r)) (eprint w " failed with " (error r))))
 ```
 
-`(parse T view)` reads the whole view as a number of type `T` and traps with `R_PARSE` if it cannot. `(parse Name view)` with a declared result type returns error 1 for malformed text and 2 for a value outside the type. Integers are decimal digits with an optional minus sign for signed types. Floats also take a fraction and an exponent and round once.
+`(parse T view)` reads the whole view as a number of type `T` and traps with `R_PARSE` if it cannot. `(parse Name view)` with a declared result type returns error 1 for malformed text and 2 for a value outside the type. Integers are decimal digits with an optional minus sign for signed types. Floats also take a fraction and an exponent and round once. `(is_ok r)` and `(is_err r)` read the tag without changing the result, `(unwrap r)` gives the success value and `(error r)` the code.
 
 Two forms take a text apart without copying it. Both count from 0, return a read-only view and give an empty view past the end.
 

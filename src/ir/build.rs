@@ -1323,6 +1323,9 @@ impl<'a> Builder<'a> {
                 let parts: Vec<_> = regs.into_iter().map(Src::R).collect();
                 return Ok(self.value(a.ty, &parts));
             }
+            ("and", []) => return Ok(Val::new(Ty::Bool, Src::K(1))),
+            ("or", []) => return Ok(Val::new(Ty::Bool, Src::K(0))),
+            ("and" | "or", [a]) => return self.typed(a, Ty::Bool),
             ("and" | "or" | "not", _) => {
                 let (d, end) = (self.reg(Ty::Bool), self.label());
                 self.set(d, Src::K(0));
@@ -1330,6 +1333,15 @@ impl<'a> Builder<'a> {
                 self.set(d, Src::K(1));
                 self.mark(end);
                 return Ok(Val::new(Ty::Bool, Src::R(d)));
+            }
+            ("min" | "max", [a]) => return self.expr(a, want),
+            ("clamp", [a, lo, hi]) => {
+                let a = self.expr(a, want)?;
+                let lo = self.typed(lo, a.ty)?;
+                let hi = self.typed(hi, a.ty)?;
+                let at_most = self.bin(Bin::Max, a.ty, a.one, lo.one);
+                let clamped = self.bin(Bin::Min, a.ty, at_most, hi.one);
+                return Ok(Val::new(a.ty, clamped));
             }
             (_, [a, b, rest @ ..]) if Bin::parse(op).is_some() => {
                 let op = Bin::parse(op).unwrap();
@@ -1611,6 +1623,11 @@ impl<'a> Builder<'a> {
                 let v = self.typed(x, b.ty)?;
                 self.give(b.ty, b.base, k, &v);
             }
+            ("zero", [a]) => {
+                let b = self.buffer(a)?;
+                let bytes = self.bin(Bin::Mul, U64, b.len, Src::K(self.records.layout(b.ty).1));
+                self.host(Host::Zero, &[b.base, bytes], []);
+            }
             ("count_eq" | "find_eq", [a, x]) => {
                 let b = self.buffer(a)?;
                 let key = self.typed(x, b.ty)?.one;
@@ -1699,7 +1716,11 @@ impl<'a> Builder<'a> {
                 let good = self.bin(Bin::Ne, U64, n, Src::K(u64::MAX));
                 return Ok(Val::new(Ty::Bool, good));
             }
-            ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
+            (
+                "new" | "field" | "variant" | "ok" | "err" | "is_ok" | "is_err" | "unwrap"
+                | "error",
+                _,
+            ) => {
                 return self.record(op, args, n);
             }
             ("parallel", [count, name, rest @ ..]) => return self.parallel(count, name, rest),
@@ -2662,6 +2683,14 @@ impl<'a> Builder<'a> {
                 let mut out = self.value(ty, &parts);
                 out.live = v.live;
                 Ok(out)
+            }
+            ("is_err", [r]) => {
+                let v = self.expr(r, None)?;
+                let Some(Shape::Result(_)) = self.records.shape(v.ty) else {
+                    return self.no(op, n);
+                };
+                let d = self.bin(Bin::Eq, Ty::Bool, v.one, Src::K(0));
+                Ok(Val::new(Ty::Bool, d))
             }
             ("is_ok" | "unwrap" | "error", [r]) => {
                 let v = self.expr(r, None)?;
