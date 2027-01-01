@@ -25,7 +25,8 @@ def compile_host(source, *flags):
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
-         "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
+         "-tune-cpu", "generic",
+         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE else ["-Oz"]),
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
          *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
         cwd=source.parent, capture_output=True)

@@ -149,7 +149,11 @@ pub fn build<'a>(
         };
         b.m.funcs.push(f);
     }
-    if goal != Goal::Probe {
+    if goal == Goal::Build
+        && let [main] = roots
+    {
+        b.m.entry = *main as u32;
+    } else if goal != Goal::Probe {
         b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
     }
     b.place();

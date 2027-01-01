@@ -5,25 +5,23 @@
 #define L_FLOAT_PRINT
 #define L_JSON
 #define L_MAX_OUTPUT UINT64_MAX
+#ifdef _WIN32
+#define L_HOST_IO
+#pragma clang attribute push(__attribute__((minsize)), apply_to=function)
+#endif
 #include "../runtime.c"
-#include "../count.c"
-#include "../decimal.c"
-#include "../items.c"
-#include "../sort.c"
 #include "../parse.c"
 #include "../float.c"
 #include "../args.c"
 #include "../text.c"
 #include "../hex.c"
-#include "../dict.c"
-#include "../cut.c"
 
 uint64_t host_more[2];
 /* A program inside the compiler's process gets its own command line. */
 const uint16_t *host_command;
 
 void host_start(uint64_t limit, uint64_t args) {
-    l_remaining = limit;
+    l_spent = ~limit;
 #ifdef L_LINUX
     l_argc = (int)*linux_stack;
     l_argv = (char **)(linux_stack + 1);
@@ -57,6 +55,33 @@ void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }
 void host_flush(void) { l_flush(); }
 uint64_t host_read(uint8_t *p, uint64_t n) { return l_read(p, n); }
 
+_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
+_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+
+uint64_t host_json_valid(const uint8_t *p, uint64_t n) {
+    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
+}
+uint64_t host_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
+                      uint8_t *out, uint64_t cap) {
+    return l_parse_json(p,n,key,size,out,cap);
+}
+uint64_t host_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_quote(p,n,out,cap);
+}
+uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_unquote(p,n,out,cap);
+}
+
+#ifdef _WIN32
+#pragma clang attribute pop
+#endif
+#include "../count.c"
+#include "../decimal.c"
+#include "../items.c"
+#include "../sort.c"
+#include "../dict.c"
+#include "../cut.c"
+
 static inline __attribute__((always_inline))
 uint64_t digits(l_digits *s, uint8_t *p, uint64_t cap, unsigned bits, _Bool is_signed) {
     if (!s->buf) { s->buf = p; s->cap = cap; }
@@ -83,6 +108,9 @@ uint64_t host_word(l_items *s, uint8_t *p, uint64_t cap, uint64_t limit) {
 uint64_t host_parse_u(const uint8_t *p, uint64_t n, uint64_t bits) { return (uint64_t)l_parse_int(p, n, (unsigned)bits, 0, host_more); }
 uint64_t host_parse_i(const uint8_t *p, uint64_t n, uint64_t bits) { return (uint64_t)l_parse_int(p, n, (unsigned)bits, 1, host_more); }
 uint64_t host_parse_f(const uint8_t *p, uint64_t n, uint64_t bits) { return (uint64_t)l_parse_float(p, n, bits == 32, host_more); }
+void host_sort_u16(void *p, uint64_t n) { l_sort(p, n, 16, 0); }
+void host_sort_u32(void *p, uint64_t n) { l_sort(p, n, 32, 0); }
+void host_sort_u64(void *p, uint64_t n) { l_sort(p, n, 64, 0); }
 void host_sort(void *p, uint64_t n, uint64_t bits, uint64_t kind) { l_sort(p, n, (unsigned)bits, (unsigned)kind); }
 
 uint64_t host_arg_count(void) { return l_arg_count(); }
@@ -104,23 +132,6 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
 }
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
-
-_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
-_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
-
-uint64_t host_json_valid(const uint8_t *p, uint64_t n) {
-    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
-}
-uint64_t host_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
-                      uint8_t *out, uint64_t cap) {
-    return l_parse_json(p,n,key,size,out,cap);
-}
-uint64_t host_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
-    return l_quote(p,n,out,cap);
-}
-uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
-    return l_unquote(p,n,out,cap);
-}
 
 /* Pure workers can parse and split literals concurrently. Keep their second
    result on the caller's stack instead of sharing host_more. */
