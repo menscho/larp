@@ -1770,6 +1770,8 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let f = g.symbol("host_exit");
     g.a.call_symbol(f);
 
+    let entry_end = g.a.code.len() as u32;
+
     // Callees before callers.
     let mut order = Vec::new();
     let mut state = vec![0u8; m.funcs.len()];
@@ -1875,12 +1877,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             public: true,
         });
     }
-    object.symbols.push(Symbol {
-        name: "start",
-        section: Some(0),
-        value: 0,
-        public: true,
-    });
+    object.entry(entry_end, 40);
     let (host, entry) = if config.linux {
         (&include_bytes!("linux.obj")[..], "linux_start")
     } else {

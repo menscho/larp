@@ -234,8 +234,12 @@ pub fn build(
     #[cfg(all(windows, target_arch = "x86_64"))]
     let direct = windows
         && p.constant.is_some()
-        && matches!(opt.backend.as_str(), "auto" | "direct")
-        && (opt.backend == "direct" || env::var_os("LARP_ZIG").is_none());
+        && match opt.backend.as_str() {
+            "auto" => env::var_os("LARP_ZIG").is_none(),
+            "fast" => module(p, opt).is_ok(),
+            "direct" => true,
+            _ => false,
+        };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let direct = false;
     if opt.backend == "direct" && !direct {
@@ -267,9 +271,9 @@ pub fn build(
     } else {
         None
     };
-    let kind = if direct {
+    let kind = if direct && opt.backend != "fast" {
         "direct"
-    } else if fast.is_some() {
+    } else if direct || fast.is_some() {
         "fast"
     } else {
         "cc"

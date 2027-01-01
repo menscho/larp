@@ -65,6 +65,33 @@ impl<'a> Section<'a> {
 }
 
 impl<'a> Object<'a> {
+    /// The generated entry starts with sub rsp, imm8 and never returns.
+    pub fn entry(&mut self, end: u32, frame: u8) {
+        let start = self.symbols.len() as u32;
+        for (name, section) in [("start", 0), ("", self.sections.len() as u32)] {
+            self.symbols.push(Symbol {
+                name,
+                section: Some(section),
+                value: 0,
+                public: name == "start",
+            });
+        }
+        let info = vec![1, 4, 1, 0, 4, (frame / 8 - 1) << 4 | 2, 0, 0];
+        self.sections.push(Section::new(RDATA, info, 4));
+        let mut row = vec![0; 12];
+        put(&mut row, 4, end);
+        let mut table = Section::new(RDATA, row, 4);
+        table.pdata = true;
+        for (at, symbol) in [(0, start), (4, start), (8, start + 1)] {
+            table.relocs.push(Reloc {
+                at,
+                symbol,
+                kind: 3,
+            });
+        }
+        self.sections.push(table);
+    }
+
     pub fn parse(b: &'a [u8]) -> Option<Self> {
         if u16_at(b, 0)? != 0x8664 {
             return None;
