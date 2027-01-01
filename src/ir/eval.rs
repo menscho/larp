@@ -403,6 +403,7 @@ impl<'a> Machine<'a> {
                 self.put(1, text.as_bytes());
             }
             Host::Flush => {}
+            Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)
     }

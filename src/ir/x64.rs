@@ -8,6 +8,9 @@ use super::*;
 use crate::link::{self, Object, Section, Symbol};
 use crate::memory::HashMap;
 
+#[path = "vector.rs"]
+mod vector;
+
 static HOST: &[u8] = include_bytes!("host.obj");
 
 /// A closed interval of instruction halves: 2k + 2 reads and 2k + 3 writes.
@@ -1011,6 +1014,7 @@ impl Gen<'_> {
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
+            Host::Vector(name) => name,
         };
         let moves: Vec<_> = args
             .iter()
@@ -1097,6 +1101,7 @@ impl Gen<'_> {
             writes(op, &mut name);
         }
         let local = |r: Reg| self.local[r as usize] as usize;
+        vector::rewrite(&mut ops, names.len(), local);
         join(&mut ops, names.len(), local);
         let float: Vec<bool> = names
             .iter()

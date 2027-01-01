@@ -63,6 +63,47 @@ uint64_t host_digits(l_digits *s, uint8_t *p, uint64_t cap) { return digits(s, p
 uint64_t host_digits_u(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 0); }
 uint64_t host_digits_i(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 1); }
 
+/* Sum a whole unchecked stream. Only a token split across reads needs
+   a decimal carry. A separator can terminate an arbitrarily long token. */
+L_HOST_AVX2 static uint64_t sum256(uint8_t *p, uint64_t cap, uint64_t total) {
+    uint64_t carry = 0;
+    for (;;) {
+        uint64_t n = l_read(p, cap), first = 0;
+        if (!n) {
+            host_more[0] = total + carry;
+            return 0;
+        }
+        while (carry && first < n && (unsigned)p[first]-48 < 10)
+            carry = carry * 10 + p[first++] - 48;
+        if (first == n) continue;
+        total += carry;
+        carry = 0;
+        for (uint64_t i = first; n-i >= 64; i += 64) {
+            uint64_t marks = l_separators(p+i);
+            while (marks) {
+                uint64_t end = i + (unsigned)__builtin_ctzll(marks);
+                marks &= marks-1;
+                if (!L_SPACE(p[end])) return 2;
+                if (first != end) total += l_full_token(p, first, end);
+                first = end + 1;
+            }
+        }
+        for (; first < n; ++first) {
+            unsigned c = p[first];
+            if (c-48 < 10) carry = carry*10 + c-48;
+            else if (L_SPACE(c)) { total += carry; carry = 0; }
+            else return 2;
+        }
+    }
+}
+uint64_t host_sum_digits(l_digits *s, uint8_t *p, uint64_t cap, uint64_t total) {
+    if (avx2()) return sum256(p,cap,total);
+    uint64_t status;
+    while ((status = host_digits(s,p,cap)) == 1) total += host_more[0];
+    host_more[0] = total;
+    return status;
+}
+
 static uint64_t item(l_items *s, int status) {
     host_more[0] = (uint64_t)s->item;
     host_more[1] = s->size;
