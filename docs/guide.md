@@ -72,7 +72,7 @@ Files and directories use `fs` and bounded UTF-8 paths converted to at most 1,02
 (print (parallel_sum square 1 101 4))
 ```
 
-`parallel_sum` splits a half-open range into contiguous pieces and joins all workers. The optional worker count includes the caller and ranges from 1 to 16, default 4. Each worker function takes and returns `u64`. It must be free of external effects and declared scratch buffers throughout the call graph. The launch requires `task`. Results add modulo 2^64. The first failing worker to trap can terminate the program. Prefer ordinary `sum` for small ranges or deterministic trap order. Thread creation can cost more than a short loop.
+`parallel_sum` splits a half-open range into parts, 4 by default and 16 at most, and adds the results modulo 2^64. `parallel` splits a buffer, see [Threads](language.md#threads). Both follow the rules there. The function of `start_job` takes and returns `u64`, has no external effects and no buffers.
 
 [Dashboard](../examples/dashboard.larp) shows timers and system readings. [Studio](../examples/studio.larp) uses a native list, tree, table, a static vector drawing and a background calculation.
 

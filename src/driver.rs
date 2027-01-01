@@ -60,6 +60,20 @@ fn module(p: &Program, opt: &Options) -> Result<Module> {
         Some(Err(u)) => return Err(u.error("E_BACKEND")),
         None => return Err(failure("E_BACKEND", "nothing to run")),
     };
+    if !windows {
+        // Without threads the program runs the parts of a parallel call.
+        for op in m.funcs.iter_mut().flat_map(|f| &mut f.ops) {
+            if let Op::Host {
+                h: Host::Parts(_),
+                d,
+                ..
+            } = op
+            {
+                let (d, s) = (d[0], Src::K(0));
+                *op = Op::Set { d, s };
+            }
+        }
+    }
     ir::opt::optimize(&mut m);
     Ok(m)
 }

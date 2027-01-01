@@ -745,9 +745,10 @@ class Machine:
                 return
         raise AssertionError(name)
 
-    def invoke(self, name, a, s, at):
+    def passed(self, name, a, s, added=0):
+        """The function that a call means, its result and its arguments."""
         params, ret, code = self.fns[name][:3]
-        assert len(params) == len(a)
+        assert len(params) == len(a) + added
         fs, binds = [None] * len(a), {}
         # A bare number takes the type that the other arguments decide.
         bare = [self.letter(p[1]) and x.kind == "atom" and self.is_number(x.value) for p, x in zip(params, a)]
@@ -769,6 +770,10 @@ class Machine:
             self.fns.setdefault(name, [[(p[0], binds.get(p[1], p[1]), p[2]) for p in params], ret,
                                        [bound(n, binds) for n in code], None])
         self.calls[self.current].add(name)
+        return name, ret, fs
+
+    def invoke(self, name, a, s, at):
+        name, ret, fs = self.passed(name, a, s)
         caller = self.current
 
         def go(e):
@@ -1042,6 +1047,32 @@ class Machine:
             out = "i64" if INTS[t][0] else "u64"
             return out, lambda e: wrap(sum(items(e)), out)
         return self.total(a[0].value, a[1:-1], a[-1], None, s)
+
+    def do_parallel(self, a, want, s, at):
+        """One call for each part, in order. No part sees what others write."""
+        count = self.typed(a[0], "u64", s)
+        name, ret, fs = self.passed(a[1].value, a[2:], s, 1)
+        assert ret == "void"
+        def go(e):
+            n = count(e)
+            if not 1 <= n <= 64:
+                raise Trap("R_BOUNDS", a[0].start)
+            view, *rest = [f(e) for f in fs]
+            each, more = divmod(view.len, n)
+            for k in range(n):
+                start = each * k + min(k, more)
+                part = View(view.data, view.at + start, each + (k < more), view.type)
+                self.call(name, [part, *rest, start])
+        return "void", go
+
+    def do_parallel_sum(self, a, want, s, at):
+        name = a[0].value
+        lo, hi = self.typed(a[1], "u64", s), self.typed(a[2], "u64", s)
+        self.calls[self.current].add(name)
+        def go(e):
+            first, end = lo(e), hi(e)
+            return sum(self.call(name, [i]) for i in range(first, end)) & MAX
+        return "u64", go
 
     def do_count(self, a, want, s, at):
         return self.total(a[0].value, a[1:-1], a[-1], "bool", s)

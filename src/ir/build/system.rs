@@ -54,7 +54,6 @@ services! {
     Cpu => "win_cpu",
     Ram => "win_ram",
     Meter => "win_meter",
-    Parallel => "win_parallel",
     Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
@@ -97,10 +96,8 @@ impl<'a> Builder<'a> {
         if self.groups[j] == 0 {
             return Ok(Src::K(j as u64));
         }
-        self.workers.push(j);
-        Ok(Src::K(
-            (self.functions.len() + self.workers.len() - 1) as u64,
-        ))
+        let f = self.first(j);
+        Ok(Src::K(self.outlined(f).into()))
     }
 
     fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
@@ -208,14 +205,6 @@ impl<'a> Builder<'a> {
                     return self.service(f, &[id, b.base, b.len], Ty::Bool);
                 }
                 return self.service(Sys::KeyRemove, &[id], Ty::Bool);
-            }
-            ("parallel_sum", [name, lo, hi, rest @ ..]) => {
-                let f = self.worker(name)?;
-                let a = self.typed(lo, U64)?;
-                let a = self.pin(a, std::slice::from_ref(hi)).one;
-                let b = self.word(hi)?;
-                let count = rest.first().and_then(|x| self.constant(x)).unwrap_or(4);
-                return self.service(Sys::Parallel, &[f, a, b, Src::K(count)], U64);
             }
             ("dir_create", [path]) => {
                 let p = self.buffer(path)?;

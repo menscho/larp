@@ -164,33 +164,4 @@ static int64_t l_sql(const char *file,const char *sql,int bind,int64_t arg) {
 
 #ifdef L_THREADS
 typedef uint64_t (*l_task_fn)(uint64_t);
-typedef struct {l_task_fn fn; uint64_t lo,hi,result;} l_range_job;
-static DWORD WINAPI l_reduce(void *data){
-    l_range_job *job=data;uint64_t sum=0;
-    for(uint64_t i=job->lo;i<job->hi;++i)sum+=job->fn(i);
-    job->result=sum;
-    return 0;
-}
-static uint64_t l_parallel(l_task_fn fn,uint64_t lo,uint64_t hi,unsigned workers){
-    if(hi<=lo)return 0;
-    if(hi-lo<workers)workers=(unsigned)(hi-lo);
-    l_range_job jobs[16];
-    HANDLE threads[16];
-    for(unsigned i=0;i<workers;i++){
-        uint64_t next=lo+(hi-lo)/(workers-i);
-        jobs[i]=(l_range_job){fn,lo,next,0};
-        threads[i]=i+1<workers?CreateThread(0,0,l_reduce,jobs+i,0,0):0;
-        if(!threads[i])l_reduce(jobs+i);
-        lo=next;
-    }
-    uint64_t total=0;
-    for(unsigned i=0;i<workers;i++){
-        if(threads[i]){
-            if(WaitForSingleObject(threads[i],INFINITE)!=WAIT_OBJECT_0)L_TRAP("R_TASK");
-            CloseHandle(threads[i]);
-        }
-        total+=jobs[i].result;
-    }
-    return total;
-}
 #endif

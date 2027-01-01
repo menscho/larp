@@ -10,6 +10,10 @@
 #pragma clang attribute push(__attribute__((minsize)), apply_to=function)
 #endif
 #include "../runtime.c"
+#ifdef _WIN32
+#undef L_TRAP
+#define L_TRAP(msg) io_trap((const uint8_t *)msg "\n", sizeof(msg))
+#endif
 #include "../parse.c"
 #include "../float.c"
 #include "../args.c"
@@ -513,8 +517,9 @@ uint64_t host_utf8(const uint8_t *p, uint64_t n) {
 
 #endif
 #include "grow.c"
-/* Pure workers can parse and split literals concurrently. Keep their second
-   result on the caller's stack instead of sharing host_more. */
+#ifdef _WIN32
+/* Threads keep a second result on the stack of the caller instead of sharing
+   host_more. */
 uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned kind, uint64_t *more) {
     if (kind == 2) return l_parse_float(p,n,bits == 32,more);
     return l_parse_int(p,n,bits,kind == 1,more);
@@ -522,3 +527,7 @@ uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned
 uint64_t host_worker_cut(const uint8_t *p, uint64_t n, unsigned sep, uint64_t i, uint64_t *more) {
     return (uint64_t)l_cut(p,n,sep,i,more);
 }
+uint64_t host_worker_key(uint64_t *d, uint64_t i, uint64_t a, uint64_t b, uint64_t *more) {
+    return (uint64_t)(d[L_CAP] == G_MARK ? g_key(d, i, more) : l_key_at(d, i, more));
+}
+#endif

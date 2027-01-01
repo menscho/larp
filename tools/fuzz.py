@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess as sp
 import tempfile
 import threading
@@ -42,6 +43,8 @@ class Generator:
         self.lists, self.structs, self.enums = [], {}, {}
         # T is any type in a generic function and N any integer.
         self.letters = ()
+        # Functions for threads, and those that threads cannot call.
+        self.parts, self.loud = [], set()
 
     def name(self, prefix):
         self.serial += 1 + (f"{prefix}{self.serial + 1}" in FLOATS)
@@ -470,6 +473,78 @@ class Generator:
             return f"(append {xs} {' '.join(items)})"
         return f"(print (len {xs}))"
 
+    def silent(self, text):
+        called = set(re.findall(r"\((\w+)", text))
+        return not called & {"print", "eprint", "write", "exit", "arg", "arg_count", "parallel", "parallel_sum",
+                             *self.loud}
+
+    def quiet(self, make):
+        """Text without output or threads, if a few attempts find any."""
+        for _ in range(9):
+            saved = [list(x) for x in (self.scope, self.bufs, self.dicts, self.lists)]
+            text = make()
+            if self.silent(text):
+                return text
+            self.scope, self.bufs, self.dicts, self.lists = saved
+        return ""
+
+    def part(self):
+        """A function for the parts of a parallel call, or for a parallel sum."""
+        r, name, both = self.r, self.name("f"), self.r.random() < .25
+        self.scope, self.bufs, self.lists, self.dicts, self.roots = [], [], [], [], {}
+        text, params, self.cyclic = [], [], False
+        if not both:
+            t, p = self.stored(), self.name("p")
+            text.append(f"({p} (rw {t}))")
+            params.append((t, "rw"))
+            self.bufs.append((p, t, 0, True))
+            for _ in range(r.randrange(3)):
+                t, p = self.stored(), self.name("p")
+                if r.random() < .5:
+                    text.append(f"({p} (ro {t}))")
+                    params.append((t, "ro"))
+                    self.bufs.append((p, t, 0, False))
+                else:
+                    text.append(f"({p} {t})")
+                    params.append((t, ""))
+                    self.scope.append((p, "let", t))
+        at = self.name("p")
+        text.append(f"({at} u64)")
+        self.scope.append((at, "let", "u64"))
+        body = [self.quiet(lambda: self.statement(2)) for _ in range(r.randint(1, 5))]
+        if both:
+            last = self.quiet(lambda: self.expr("u64", 3, True)) or at
+            self.parts.append((name, None))
+            return f"(fn {name} ({' '.join(text)}) u64 {' '.join(body)} {last})"
+        part, t = text[0][1:].split()[0], params[0][0]
+        x = self.quiet(lambda: self.expr(t, 2, True))
+        if x:
+            body.append(f"(for i 0 (len {part}) (if (== (& (+ i {at}) 3) 1) (put {part} i {x})))")
+        self.parts.append((name, params))
+        return f"(fn {name} ({' '.join(text)}) void {' '.join(body)})"
+
+    def parallel(self):
+        r = self.r
+        name, params = r.choice(self.parts)
+        if params is None:
+            lo = r.randrange(9)
+            return f"(print (parallel_sum {name} {lo} {lo + r.randrange(20)}{r.choice(['', ' 1', ' 2', ' 5', ' 16'])}))"
+        count = r.choice([1, 2, 2, 3, 3, 4, 5, 8, f"(+ 1 (% {self.expr('u64', 1, True)} 6))",
+                          f"(% {self.expr('u64', 1, True)} 3)" if r.random() < self.traps * 9 else 2])
+        args, loans = [], []
+        for t, mode in params:
+            if not mode:
+                args.append(self.expr(t, 2, True))
+                continue
+            b = self.view(t, mode == "rw")
+            root = b and self.root(b[0])
+            if not b or any(x == root and "rw" in (mode, m) for x, m in loans):
+                return None
+            loans.append((root, mode))
+            args.append(b[0])
+        show = f"(for i 0 (len {args[0]}) (print (get {args[0]} i)))" if params[0][0] in (*NUMBERS, "bool") else ""
+        return f"(parallel {count} {name} {' '.join(args)}) {show}"
+
     def block(self, count, d):
         """Statements in a fresh scope, as source text."""
         mark, bufs, dicts, lists = len(self.scope), len(self.bufs), len(self.dicts), len(self.lists)
@@ -483,7 +558,12 @@ class Generator:
                          "put", "put", "buf", "map", "filter", "each", "assert", "sort", "copy", "write",
                          "items", "line", "view", "update", "leave", "total", "stop",
                          "dict", "slot", "slot", "slot", "element", "element",
-                         "list", "push", "push", "push", "push", "push", "field", "field", "record"])
+                         "list", "push", "push", "push", "push", "push", "field", "field", "record",
+                         *["parallel"] * 12 * bool(self.parts)])
+        if kind == "parallel":
+            text = None if self.cyclic else self.parallel()
+            if text:
+                return text
         if kind == "record" and (self.structs or self.enums):
             v, t = self.name("v"), r.choice([*self.structs, *self.enums])
             text = f"(var {v} {self.named(t, 2)})"
@@ -702,7 +782,10 @@ class Generator:
         # One or two functions that call each other and count down.
         both = [self.signature([("u64", "n")]) for _ in range(self.r.choice([1, 1, 2]))]
         cycle = [s[0] for s in both]
-        return " ".join(self.define(*s, cycle) for s in both)
+        text = " ".join(self.define(*s, cycle) for s in both)
+        if not self.silent(text):
+            self.loud.update(f[0] for f in cycle)
+        return text
 
     def signature(self, params):
         r, name, ret = self.r, self.name("f"), self.type()
@@ -759,6 +842,8 @@ class Generator:
             self.cycle = []
         self.ret = None
         source = f"(fn {name} ({' '.join(text)}) {ret} {body} {last})"
+        if not self.silent(source):
+            self.loud.add(name)
         self.fns.append(f)
         self.letters = ()
         return source
@@ -805,6 +890,9 @@ class Generator:
         r = self.r
         records = self.records()
         functions = [self.function() for _ in range(r.randrange(4))]
+        if r.random() < .25:
+            functions += [self.part() for _ in range(r.randint(1, 2))]
+            functions += [self.function() for _ in range(r.randrange(2))]
         parts = []
         self.scope, self.bufs, self.dicts, self.lists, self.cyclic = [], [], [], [], False
         parts.append(self.block_open(r.randrange(3, 9)))

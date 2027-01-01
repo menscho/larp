@@ -51,7 +51,10 @@ pub(super) struct Registers {
     // Largest frame and deepest outside call of each recursive group.
     groups: HashMap<u32, (u64, u64)>,
     pub(super) area: u32,
+    /// Whether several threads can run functions of the program, and whether
+    /// each of them has its own storage.
     pub(super) threaded: bool,
+    pub(super) split: bool,
     // The current function.
     pub(super) local: Vec<u32>,
     pub(super) locs: Vec<Loc>,
@@ -83,17 +86,21 @@ pub(super) const AREA: u32 = 4;
 pub(super) const CODE: u32 = 5;
 pub(super) const FIXED: u32 = 6;
 
+/// The function that another thread runs for this service.
 pub(super) fn callback(op: &Op) -> Option<usize> {
-    if let Op::Host {
-        h: Host::Sys(Sys::Parallel | Sys::Launch),
-        args,
-        ..
-    } = op
-        && let Src::K(f) = args[0]
-    {
-        Some(f as usize)
-    } else {
-        None
+    match op {
+        Op::Host {
+            h: Host::Parts(f), ..
+        } => Some(*f as usize),
+        Op::Host {
+            h: Host::Sys(Sys::Launch),
+            args,
+            ..
+        } => match args[0] {
+            Src::K(f) => Some(f as usize),
+            Src::R(_) => None,
+        },
+        _ => None,
     }
 }
 
@@ -338,6 +345,7 @@ impl Host {
                 "host_worker_parse"
             }
             Host::Cut if worker => "host_worker_cut",
+            Host::Key | Host::KeyAny if worker => "host_worker_key",
             Host::Parse(ty) => {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
@@ -374,6 +382,7 @@ impl Host {
             Host::Flush => "host_flush",
             Host::Vector(name) => name,
             Host::Sys(s) => s.symbol(),
+            Host::Parts(_) => "host_parts",
             Host::Native(_) => unreachable!("only for Windows"),
         };
         (name, extra)
@@ -421,6 +430,7 @@ impl<'a, A: Default> Generator<'a, A> {
                     .iter()
                     .flat_map(|f| &f.ops)
                     .any(|op| callback(op).is_some()),
+                split: m.threads(),
                 local: vec![u32::MAX; m.regs.len()],
                 locs: Vec::new(),
                 frame: 0,
@@ -772,7 +782,7 @@ impl Registers {
                     ..
                 } => Some(args.len().saturating_sub(4)),
                 Op::Host {
-                    h: Host::Parse(_) | Host::Cut,
+                    h: Host::Parse(_) | Host::Cut | Host::Key | Host::KeyAny,
                     ..
                 } if self.threaded => Some(2),
                 Op::Call { args, d, .. } if self.threaded => {

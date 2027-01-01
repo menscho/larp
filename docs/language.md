@@ -329,6 +329,33 @@ Windows 10 and later provide the [CNG algorithm handles](https://learn.microsoft
 
 The example key is temporary. Real applications need independent key storage, rotation and a per-key usage limit appropriate to randomly generated nonces. Never reuse a nonce under a key. See [Microsoft's guidance](https://learn.microsoft.com/en-us/windows/win32/secbp/best-practices-for-the-security-apis). Larp supplies no password derivation, replay protection or transport protocol. The new bindings are experimental and have had interoperability testing only.
 
+## Threads
+
+```larp
+(fn squares ((part (rw u64)) (add u64) (at u64)) void
+  (for i 0 (len part)
+    (let x (+ at i))
+    (put part i (+ (* x x) add))))
+(buf xs u64 1000000)
+(parallel 6 squares xs 1)
+```
+
+`(parallel n f xs arg ...)` splits a buffer, list or slice into `n` parts of nearly equal size, from 1 to 64, and calls `f` once for each part at the same time. The function gets the part, the other arguments and last the place of the first element of the part. It returns nothing. The other arguments are values or `(ro T)` views, so no part can see what another one writes. For a result, split a small buffer with one element for each part, and choose the work by its place:
+
+```larp
+(fn total ((out (rw u64)) (xs (ro u64)) (at u64)) void
+  (let n (/ (+ (len xs) 5) 6))
+  (let from (min (* at n) (len xs)))
+  (put out 0 (sum (slice xs from (min (+ from n) (len xs))))))
+(buf sums u64 6)
+(parallel 6 total sums xs)
+(print (sum sums))
+```
+
+The result is the same as with one call after the other, also if parts trap: the program reports the first part that does. Every part has its own buffers, lists and dicts, so the function can use them freely. `storage_bytes` counts them once. Parts cannot read input, print, use arguments or windows, or start parts (`E_EFFECT`). A call with parts has the effect `task`.
+
+Threads start with the first call and wait for the next one, which then costs about 10 microseconds. They exist on Windows. On other targets and in the evaluator the parts run in order.
+
 ## Native windows
 
 A `window` runs one Windows dialog until closed. The compiler generates a static UTF-16 dialog template and the OS creates the controls. The `ui` effect is inferred through calls. A program with UI and no `in` or `out` effects uses the Windows GUI subsystem. Standard stream effects keep a console. UI builds use Windows 10 version 1703 or later for [per-monitor DPI awareness](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext). Default speed builds include a [visual styles manifest](https://learn.microsoft.com/en-us/windows/win32/controls/cookbook-overview). Size builds use classic controls.

@@ -16,9 +16,9 @@ IMPORT(Compress);
 IMPORT(Decompress);
 IMPORT(CloseCompressor);
 IMPORT(CloseDecompressor);
-__declspec(noreturn) void host_trap(const uint8_t *, uint64_t);
+__declspec(noreturn) void io_trap(const uint8_t *, uint64_t);
 #undef L_TRAP
-#define L_TRAP(msg) host_trap((const uint8_t *)msg "\n", sizeof(msg))
+#define L_TRAP(msg) io_trap((const uint8_t *)msg "\n", sizeof(msg))
 #include "../services.c"
 
 uint64_t win_key_save(WCHAR *id, const uint8_t *p, uint64_t n) {
@@ -29,10 +29,6 @@ uint64_t win_key_load(WCHAR *id, uint8_t *p, uint64_t n) {
 }
 uint64_t win_key_remove(WCHAR *id) {
     return CredDeleteW(id,CRED_TYPE_GENERIC,0) != 0;
-}
-
-uint64_t win_parallel(l_task_fn fn, uint64_t lo, uint64_t hi, unsigned count) {
-    return l_parallel(fn,lo,hi,count);
 }
 
 int64_t win_sql(const char *file, const char *sql, int bind, int64_t arg) {

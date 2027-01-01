@@ -19,9 +19,9 @@ int64_t sys_gcm(uint64_t seal, const uint8_t *key, const uint8_t *src, unsigned 
     return l_gcm(seal, key, src, n, aad, size, out);
 }
 
-__declspec(noreturn) void host_trap(const uint8_t *, uint64_t);
+__declspec(noreturn) void io_trap(const uint8_t *, uint64_t);
 #undef L_TRAP
-#define L_TRAP(msg) host_trap((const uint8_t *)msg "\n", sizeof(msg))
+#define L_TRAP(msg) io_trap((const uint8_t *)msg "\n", sizeof(msg))
 #include "../hex.c"
 #include "../ui.c"
 

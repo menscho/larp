@@ -1,6 +1,7 @@
 //! Translate checked source into the register form. What a target does not
 //! have returns Unsupported and never a guess.
 use super::*;
+mod parallel;
 pub mod system;
 mod ui;
 use crate::memory::HashMap;
@@ -131,7 +132,8 @@ pub struct Builder<'a> {
     framed: bool,
     frames: Vec<(usize, u32, u64)>,
     /// Recursive functions that a thread enters at the first level.
-    workers: Vec<usize>,
+    /// Functions that the program does not name, behind all others.
+    outlined: Vec<Func>,
     level: Src,
     ops: Vec<Op>,
     labels: Vec<u32>,
@@ -190,7 +192,7 @@ pub fn build<'a>(
         frame: None,
         framed: false,
         frames: Vec::new(),
-        workers: Vec::new(),
+        outlined: Vec::new(),
         level: Src::K(0),
         ops: Vec::new(),
         labels: Vec::new(),
@@ -215,10 +217,7 @@ pub fn build<'a>(
         };
         b.m.funcs.push(f);
     }
-    for j in std::mem::take(&mut b.workers) {
-        let f = b.first(j);
-        b.m.funcs.push(f);
-    }
+    b.m.funcs.append(&mut b.outlined);
     match (goal, roots) {
         (Goal::Build, [main]) => b.m.entry = *main as u32,
         (Goal::Test | Goal::Run(_), _) => b.entry(roots, goal != Goal::Run(false)),
@@ -613,6 +612,10 @@ impl<'a> Builder<'a> {
                 self.types(f.ret)
             },
         })
+    }
+    fn outlined(&mut self, f: Func) -> u32 {
+        self.outlined.push(f);
+        (self.functions.len() + self.outlined.len() - 1) as u32
     }
     /// Enter a recursive function with the parameters of its caller.
     fn first(&mut self, j: usize) -> Func {
@@ -1678,6 +1681,11 @@ impl<'a> Builder<'a> {
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, n);
             }
+            ("parallel", [count, name, rest @ ..]) => return self.parallel(count, name, rest),
+            ("parallel_sum", [name, lo, hi, rest @ ..]) => {
+                let count = rest.first().and_then(|x| self.constant(x)).unwrap_or(4);
+                return self.parallel_sum(name, lo, hi, count);
+            }
             _ if self.native => return self.system(op, args, n),
             _ => return self.no(op, n),
         }
@@ -1971,13 +1979,11 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn call(&mut self, j: usize, args: &'a [Node<'a>], at: u32) -> R<Val> {
-        let f = &self.functions[j];
-        if f.native.is_some() {
-            return self.native(j, args);
-        }
+    /// The values for the parameters of a function.
+    fn given(&mut self, j: usize, args: &'a [Node<'a>]) -> R<Vec<Src>> {
         let mut out = Vec::new();
-        for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
+        let params = &self.functions[j].params;
+        for (i, (p, a)) in params.iter().zip(args).enumerate() {
             match p.mode {
                 Mode::Value => {
                     let v = self.typed(a, p.ty)?;
@@ -1995,6 +2001,14 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        Ok(out)
+    }
+    fn call(&mut self, j: usize, args: &'a [Node<'a>], at: u32) -> R<Val> {
+        let f = &self.functions[j];
+        if f.native.is_some() {
+            return self.native(j, args);
+        }
+        let mut out = self.given(j, args)?;
         self.signature(j);
         let group = self.groups[j];
         if group != 0 && group == self.groups[self.index] {

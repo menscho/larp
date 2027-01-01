@@ -378,7 +378,7 @@ impl<'a> Check<'a> {
                 Ok(U64)
             }
             ("start_job", [name, x]) if win.receiver => {
-                self.worker(name)?;
+                self.worker(name, Thread::Worker)?;
                 self.typed(x, U64)?;
                 Ok(Ty::Bool)
             }

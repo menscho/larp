@@ -566,7 +566,7 @@ impl<'a> Machine<'a> {
                 self.put(1, text.as_bytes());
             }
             Host::Sys(_) | Host::Native(_) => unreachable!(),
-            Host::Flush => {}
+            Host::Flush | Host::Parts(_) => {}
             Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)

@@ -78,7 +78,17 @@ pub struct Call {
     pub stdin_borrowed: bool,
     pub in_window: bool,
     pub repeated: bool,
-    pub worker: bool,
+    pub thread: Thread,
+}
+
+/// Which thread runs a call.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Thread {
+    Same,
+    /// A worker of a window, which shares the storage of the program.
+    Worker,
+    /// Part of a parallel call, with its own storage.
+    Part,
 }
 
 /// Where each instance of a generic function is.
@@ -484,7 +494,7 @@ impl<'a> Check<'a> {
                 self.body.repeats |= args.len() > 1 && op == "print";
             }
             ("parallel_sum", [name, lo, hi, rest @ ..]) if rest.len() <= 1 => {
-                self.worker(name)?;
+                self.worker(name, Thread::Part)?;
                 self.typed(lo, U64)?;
                 self.typed(hi, U64)?;
                 if let [limit] = rest {
@@ -494,6 +504,14 @@ impl<'a> Check<'a> {
                     }
                 }
                 return Ok(U64);
+            }
+            ("parallel", [count, name, args @ ..]) => {
+                let n = count.atom().ok().and_then(int_literal);
+                if n.is_some_and(|n| !(1..=64).contains(&n)) {
+                    return Err(count.span.err("E_LENGTH", "expected 1 to 64 parts"));
+                }
+                self.typed(count, U64)?;
+                self.parts(name, args)?;
             }
             ("app" | "windows" | "window", _) => self.windows(op, args, span)?,
             (
@@ -633,7 +651,34 @@ impl<'a> Check<'a> {
         self.functions[self.index].module.is_none()
     }
 
-    fn worker(&mut self, name: &Node) -> Result<()> {
+    /// (parallel COUNT FN VIEW ARG ...) calls the function once for each part
+    /// of the view, with the place of its first element as the last argument.
+    fn parts(&mut self, name: &'a Node<'a>, args: &'a [Node<'a>]) -> Result<()> {
+        let Some(&j) = self.symbols.get(name.name()?) else {
+            return Err(name.span.err("E_FN", "unknown function for the parts"));
+        };
+        self.reach(j, name.span)?;
+        let f = &self.functions[j];
+        let fits = match f.params.as_slice() {
+            [part, rest @ .., at] => {
+                let read = |p: &Param| matches!(p.mode, Mode::Value | Mode::Read);
+                part.mode == Mode::Write
+                    && rest.iter().all(read)
+                    && (at.ty, at.mode) == (U64, Mode::Value)
+            }
+            _ => false,
+        };
+        if !fits || f.ret != Ty::Unit || f.native.is_some() {
+            let text =
+                "expected a function like (fn f ((part (rw T)) (x (ro T)) (at u64)) void ...)";
+            return Err(name.span.err("E_TYPE", text));
+        }
+        self.pass(j, args, 1, name.span, Thread::Part)?;
+        self.body.effects |= TASK;
+        Ok(())
+    }
+
+    fn worker(&mut self, name: &Node, thread: Thread) -> Result<()> {
         let Some(&target) = self.symbols.get(name.name()?) else {
             return Err(name.span.err("E_FN", "unknown worker function"));
         };
@@ -649,10 +694,12 @@ impl<'a> Check<'a> {
             span: name.span,
             stdin_borrowed: false,
             in_window: self.window.is_some(),
-            worker: true,
+            thread,
             repeated: true,
         });
-        self.body.uses |= THREADS | SYSTEM;
+        if thread == Thread::Worker {
+            self.body.uses |= THREADS | SYSTEM;
+        }
         self.body.effects |= TASK;
         Ok(())
     }
@@ -668,13 +715,23 @@ impl<'a> Check<'a> {
         if op == "main" {
             return Err(span.err("E_MAIN", "main cannot be called"));
         }
+        self.pass(j, args, 0, span, Thread::Same)
+    }
+
+    /// Check the arguments of a call. The compiler adds some at the end.
+    fn pass(
+        &mut self,
+        j: usize,
+        args: &'a [Node<'a>],
+        added: usize,
+        span: Span,
+        thread: Thread,
+    ) -> Result<Ty> {
         let f = &self.functions[j];
-        if args.len() != f.params.len() {
-            let text = format!(
-                "'{op}' expects {}, got {}",
-                arguments(f.params.len()),
-                args.len()
-            );
+        let expected = f.params.len() - added;
+        if args.len() != expected {
+            let (name, n) = (f.name, arguments(expected));
+            let text = format!("'{name}' expects {n}, got {}", args.len());
             return Err(span.err("E_ARITY", text));
         }
         let mut loans: Vec<(Origin, Mode)> = Vec::new();
@@ -732,8 +789,8 @@ impl<'a> Check<'a> {
             span,
             stdin_borrowed: !matches!(self.input, Input::Free),
             in_window: self.window.is_some(),
-            repeated: self.loops != 0,
-            worker: false,
+            repeated: self.loops != 0 || thread != Thread::Same,
+            thread,
         });
         Ok(ret)
     }

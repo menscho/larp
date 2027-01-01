@@ -177,7 +177,10 @@ fn missing_credential_clears_buffer() {
 
 #[test]
 fn parallel_callbacks() {
-    run(include_str!("../examples/parallel.larp"), b"338350\n");
+    run(
+        include_str!("../examples/parallel.larp"),
+        b"338350\n332834500\n",
+    );
     run(
         r#"(fn wide ((a u64)(b u64)(c u64)(d u64)(e u64)(f u64)(g u64)(h u64)) u64 (!) (+ a h))
         (fn task ((x u64)) u64 (!) (wide x 0 0 0 0 0 0 (len (word "a bbb" (% x 2)))))

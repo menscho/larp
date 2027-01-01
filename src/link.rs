@@ -66,7 +66,7 @@ impl<'a> Section<'a> {
 
 impl<'a> Object<'a> {
     /// Resolve the host's I/O calls before marking reachable sections.
-    pub fn io(&mut self, buffered: bool) {
+    pub fn io(&mut self, buffered: bool, threads: bool) {
         // Short runtime functions have no alignment requirement on x64.
         // Leave the loop alignment of the larger kernels intact.
         for section in &mut self.sections {
@@ -81,6 +81,8 @@ impl<'a> Object<'a> {
                 ("io_write", true) => "io_line",
                 ("io_put", true) => "io_piece",
                 ("io_write" | "io_put", false) => "io_raw",
+                ("io_trap", _) if threads => "part_trap",
+                ("io_trap", _) => "host_trap",
                 _ => continue,
             };
         }
@@ -214,6 +216,8 @@ fn library(name: &str) -> Option<&str> {
         | "GetProcAddress"
         | "FreeLibrary"
         | "CreateThread"
+        | "CreateEventA"
+        | "SetEvent"
         | "WaitForSingleObject"
         | "GetModuleHandleW"
         | "GetProcessHeap"

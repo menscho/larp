@@ -54,7 +54,7 @@
     "fs": "file, directory, image and SQLite operations",
     "net": "http_get",
     "vault": "key_save, key_load, key_remove",
-    "task": "parallel_sum and start_job",
+    "task": "parallel, parallel_sum and start_job",
     "args": "arg, arg_count",
     "time": "std/time",
     "native": "functions declared with extern"
@@ -179,7 +179,8 @@
     "key_save": "(key_save NAME_LITERAL DATA) -> bool. Store 1 to 512 bytes as a Windows generic credential. Effect vault.",
     "key_load": "(key_load NAME_LITERAL DEST) -> bool. Exact size, destination cleared on failure. Effect vault.",
     "key_remove": "(key_remove NAME_LITERAL) -> bool. Remove a Larp credential. Effect vault.",
-    "parallel_sum": "(parallel_sum FN LO HI [WORKERS]) -> u64. Pure u64 to u64 function without buffers, 1..16 workers, default 4. Effect task.",
+    "parallel": "(parallel N FN VIEW ARGS...) -> void. Calls (fn FN ((part (rw T)) ARGS... (at u64)) void ...) at the same time for N parts of the view, 1..64. ARGS are values or (ro T) views, at is the place of the first element. Same result as in order. No input or output in parts. Effect task.",
+    "parallel_sum": "(parallel_sum FN LO HI [PARTS]) -> u64. Sum of a u64 to u64 function over a range in 1..16 parts, default 4. Effect task.",
     "app": "(app TITLE OPTIONS... CONTROLS... HANDLERS...) -> void. Resizable native Windows application, effect ui.",
     "windows": "(windows (app ...) ...) -> void. Up to 16 simultaneous dialogs with a shared message loop.",
     "size": "(size WIDTH HEIGHT) initial app window pixels",

@@ -1,3 +1,10 @@
 (fn square ((x u64)) u64 (!) (* x x))
 (test small (== (square 3) 9))
 (print (parallel_sum square 1 101 4))
+
+; Each part of xs gets the function, its other arguments and its place.
+(fn squares ((part (rw u64)) (add u64) (at u64)) void
+  (for i 0 (len part) (put part i (+ add (square (+ at i))))))
+(buf xs u64 1000)
+(parallel 6 squares xs 1)
+(print (sum xs))

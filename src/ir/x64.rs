@@ -1126,7 +1126,8 @@ impl Gen<'_> {
         if let Host::Native(k) = h {
             return self.native(k, args, d);
         }
-        let private = self.regs.threaded && matches!(h, Host::Parse(_) | Host::Cut);
+        let private = self.regs.threaded
+            && matches!(h, Host::Parse(_) | Host::Cut | Host::Key | Host::KeyAny);
         let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
             .iter()
@@ -1144,7 +1145,12 @@ impl Gen<'_> {
                 )
             })
             .collect();
-        if let Host::Sys(Sys::Parallel | Sys::Launch) = h
+        if let Host::Parts(f) = h {
+            let to = [RDX, 8].map(Loc::R);
+            self.copy(&[(to[0], self.src(args[0])), (to[1], self.src(args[1]))]);
+            self.a
+                .lea(true, RCX, Rm::Sym(CODE, self.starts[f as usize] as i32));
+        } else if let Host::Sys(Sys::Launch) = h
             && let Src::K(f) = args[0]
         {
             // A u64 -> u64 function already uses Windows RCX/RAX and preserves
@@ -1634,11 +1640,15 @@ impl Gen<'_> {
                 }
                 Op::Addr { d, at, data } => {
                     let t = self.out(*d);
-                    self.a.lea(
-                        true,
-                        t,
-                        Rm::Sym(if *data { DATA } else { STORAGE }, *at as i32),
-                    );
+                    let from = if *data {
+                        Rm::Sym(DATA, *at as i32)
+                    } else if self.regs.split {
+                        self.a.own(t);
+                        Rm::Mem(t, None, *at as i32)
+                    } else {
+                        Rm::Sym(STORAGE, *at as i32)
+                    };
+                    self.a.lea(true, t, from);
                     self.done(*d, t);
                 }
                 Op::Load { ty, d, base, i } => {
@@ -1798,6 +1808,15 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.call_symbol(f);
         g.a.load(RSP, Rm::Reg(RAX));
     }
+    let reserve = g.regs.split.then(|| {
+        g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
+        g.a.imm(RDX, m.storage.max(1).into());
+        g.a.imm(8, 1);
+        let at = g.a.code.len() - 4;
+        let f = g.symbol("host_threads");
+        g.a.call_symbol(f);
+        at
+    });
     if m.arena() != 0 {
         g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
         g.a.imm(RDX, m.arena());
@@ -1826,6 +1845,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     if let Some(at) = pages {
         g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
     }
+    if let Some(at) = reserve {
+        let stack = u32::try_from(stack).ok()?;
+        g.a.code[at..at + 4].copy_from_slice(&stack.to_le_bytes());
+    }
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
     }
@@ -1849,7 +1872,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.extend(RDX, Rm::Mem(RCX, None, -1), 8, false);
         g.a.alu_imm(true, Alu::And, Rm::Reg(RSP), -16);
         g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 32);
-        let f = g.symbol("host_trap");
+        let f = g.symbol(if g.regs.split {
+            "part_trap"
+        } else {
+            "host_trap"
+        });
         g.a.call_symbol(f);
     }
 
@@ -1874,16 +1901,15 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
-    let mut host = Object::parse(host)?;
-    if !config.linux {
-        host.io(config.buffered || config.max_output.is_some());
-    }
-    let mut objects = vec![object, host];
+    let mut objects = vec![object, Object::parse(host)?];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
     }
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
+    }
+    for o in objects.iter_mut().skip(1).filter(|_| !config.linux) {
+        o.io(config.buffered || config.max_output.is_some(), m.threads());
     }
     let mut image = link::link(&objects, entry, config.linux)?;
     image.stack = stack.max(image.stack);

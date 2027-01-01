@@ -27,7 +27,7 @@ if os.name == "nt":
     RUN = {"linux-x64": targets.linux, "wasm32-wasi": targets.wasm}
     if "LARP_QEMU" in os.environ:
         RUN["linux-arm64"] = targets.arm
-EXAMPLES = """add bytes copy filter hello imports json lf lines numbers pipe range ratio scale
+EXAMPLES = """add bytes copy filter hello imports json lf lines numbers parallel pipe range ratio scale
               sieve slow stats sum words""".split()
 
 

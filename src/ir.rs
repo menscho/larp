@@ -154,6 +154,10 @@ pub enum Host {
     Sys(build::system::Sys),
     /// A function of a library, by its place in `Module::natives`.
     Native(u32),
+    /// Run each part of a parallel call with this function, which gets the
+    /// address of the job and the number of the part. Without threads the
+    /// result is false, and the program runs them itself.
+    Parts(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -361,6 +365,19 @@ pub struct Module {
     pub natives: Vec<Native>,
 }
 impl Module {
+    /// Whether threads run parts of it, each with its own storage.
+    pub fn threads(&self) -> bool {
+        let mut ops = self.funcs.iter().flat_map(|f| f.ops.iter());
+        ops.any(|op| {
+            matches!(
+                op,
+                Op::Host {
+                    h: Host::Parts(_),
+                    ..
+                }
+            )
+        })
+    }
     /// Bytes of address space to reserve.
     pub fn arena(&self) -> u64 {
         self.areas.last().map_or(0, Area::end)

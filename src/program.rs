@@ -1,4 +1,4 @@
-use crate::check::{Body, Instances, check};
+use crate::check::{Body, Instances, Thread, check};
 use crate::ir;
 use crate::json::{Map, Value, json};
 use crate::memory::{HashMap, HashSet};
@@ -136,11 +136,17 @@ impl Walk<'_> {
         for call in &self.code[i].calls {
             let span = call.span;
             let child = self.state[call.target];
-            if call.worker && (child.effects != 0 || child.scratch) {
+            if call.thread == Thread::Worker && (child.effects != 0 || child.scratch) {
                 return Err(span.err(
                     "E_EFFECT",
                     "workers require pure functions without static buffers",
                 ));
+            }
+            if call.thread == Thread::Part
+                && child.effects & (INPUT | OUTPUT | ARGS | UI | TASK) != 0
+            {
+                let text = "parts cannot read, print, use arguments or windows, or start parts";
+                return Err(span.err("E_EFFECT", text));
             }
             if call.in_window && child.effects & UI != 0 {
                 return Err(span.err("E_UI", "cannot open another window inside a window action"));

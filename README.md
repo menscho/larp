@@ -90,7 +90,7 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | [imports](examples/imports.larp) | Shared local functions and tests |
 | [ratio](examples/ratio.larp) | Record arguments and checked results |
 | [json](examples/json.larp) | Read and decode one JSON string |
-| [parallel](examples/parallel.larp) | Worker reduction over an integer range |
+| [parallel](examples/parallel.larp) | Threads over a range and over a buffer |
 | [counter](examples/counter.larp) | Stateful native buttons and an output field |
 | [fingerprint](examples/fingerprint.larp) | Unicode text, SHA-256 and random bytes in a native app |
 | [sealed](examples/sealed.larp) | Authenticated encryption and decryption |

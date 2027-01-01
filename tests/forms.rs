@@ -1208,3 +1208,85 @@ fn files_compare_and_observed_results_become_tests() {
             .success()
     );
 }
+
+#[test]
+fn parts_have_their_own_storage_and_know_their_place() {
+    // More parts than elements, buffers, lists, dicts, recursion, second
+    // results of services and more calls than threads.
+    let src = r#"
+        (result Number u64)
+        (fn down ((n u64) (xs (list u64))) u64
+          (buf b u8 64) (put b (% n 64) 1) (push xs n)
+          (if (== n 0) (len xs) (+ (u64 (get b (% n 64))) (down (- n 1) xs))))
+        (fn work ((out (rw u64)) (names (ro u8)) (add u64) (at u64)) void
+          (if (== (len out) 0) (return))
+          (dict d) (list xs u64)
+          (for i 0 500 (slot d (word names (% i 5))))
+          (let size (len (key d (% at 5))))
+          (let n (unwrap (parse Number (part "10,20,30" ',' (% at 3)))))
+          (put out 0 (+ (* 1000 (+ n size)) (down at xs) add)))
+        (buf out u64 12)
+        (parallel 64 work out "a bb ccc dddd e" 7)
+        (for x out (print x))
+        (for i 0 200 (parallel 3 work (slice out 1 4) "a b c d e" i))
+        (print (get out 1) " " (get out 2) " " (get out 3) " " (get out 4))
+        (fn own ((i u64)) u64 (buf t u64 9) (put t (% i 9) i) (sum t))
+        (print (parallel_sum own 5 105 7) " " (parallel_sum own 9 9))"#;
+    let first = (0..12).map(|at| {
+        let size = [1, 2, 3, 4, 1][at % 5];
+        let n = [10, 20, 30][at % 3];
+        1000 * (n + size) + 2 * at + 1 + 7
+    });
+    let mut expected: String = first.map(|v| format!("{v}\n")).collect();
+    expected += "11200 21202 31204 21016\n";
+    expected += &format!("{} 0\n", (5..105).sum::<u64>());
+    prints(src, "", &expected);
+}
+
+#[test]
+fn the_first_part_that_traps_ends_the_program() {
+    // Part 1 takes longer than the others that trap.
+    let src = "(fn late ((part (rw u8)) (at u64)) void
+          (if (== at 1) (do (var n 0) (while (< n 30000000) (+= n (+ 1 (& n 1)))) (assert (== n 0))))
+          (if (>= at 2) (put part 9 1)))
+        (buf xs u8 4) (print 1) (parallel 4 late xs) (print 2)";
+    let o = Program::new(src).all(b"", &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.starts_with("R_ASSERT@"), "{err}");
+    assert_eq!(o.stdout, b"1\n");
+    for n in ["(- (len xs) 1)", "(+ 64 (len xs))"] {
+        let f = "(fn f ((part (rw u8)) (at u64)) void (put part 0 1)) (buf xs u8 1)";
+        traps(&format!("{f} (parallel {n} f xs)"), "", "R_BOUNDS");
+    }
+}
+
+#[test]
+fn parts_share_nothing_that_one_of_them_writes() {
+    let f = "(fn f ((part (rw u8)) (x (ro u8)) (at u64)) void (put part 0 (get x 0)))";
+    let main = "(buf a u8 8) (buf b u8 8)";
+    rejects(&format!("{f} {main} (parallel 2 f a a)"), "E_ALIAS");
+    rejects(&format!("{f} {main} (parallel 2 f a)"), "E_ARITY");
+    rejects(&format!("{f} {main} (parallel 65 f a b)"), "E_LENGTH");
+    rejects(&format!("{f} {main} (parallel 2 f \"a\" b)"), "E_READONLY");
+    for (params, body, code) in [
+        (
+            "(part (rw u8)) (other (rw u8)) (at u64)",
+            "(return)",
+            "E_TYPE",
+        ),
+        (
+            "(part (rw u8)) (other (list u8)) (at u64)",
+            "(return)",
+            "E_TYPE",
+        ),
+        ("(part (ro u8)) (at u64)", "(return)", "E_TYPE"),
+        ("(part (rw u8)) (at u8)", "(return)", "E_TYPE"),
+        ("(part (rw u8)) (at u64)", "(print at)", "E_EFFECT"),
+        ("(part (rw u8)) (at u64)", "(parallel 2 f part)", "E_EFFECT"),
+        ("(part (rw u8)) (at u64)", "(exit 1)", "E_EFFECT"),
+    ] {
+        let g = "(fn f ((part (rw u8)) (at u64)) void (put part 0 1))";
+        let src = format!("{g} (fn g ({params}) void {body}) {main} (parallel 2 g a)");
+        rejects(&src, code);
+    }
+}

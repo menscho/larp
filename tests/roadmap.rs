@@ -249,14 +249,13 @@ fn direct_matches_checked_backend_and_declines_traps() {
         );
     }
 }
-#[cfg(windows)]
 #[test]
 fn worker_restrictions_and_checked_platform_calls() {
     run(
         "(fn sq ((i u64)) u64 (* i i))(print(parallel_sum sq 1 101 4))(print(parallel_sum sq 3 2 4))",
         b"338350\n0\n",
     );
-    for body in ["(print i)i", "(buf a u8 16)(sum a)", "(sum (ints))"] {
+    for body in ["(print i)i", "(sum (ints))"] {
         reject(
             &format!(
                 "(fn f ((i u64)) u64 {body})(fn g ((i u64)) u64 (f i))(print(parallel_sum g 0 9))"

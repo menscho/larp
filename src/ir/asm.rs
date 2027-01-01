@@ -354,6 +354,12 @@ impl Asm {
             kind: REL32,
         });
     }
+    /// Load the word that each Windows thread has for the program.
+    pub fn own(&mut self, d: u8) {
+        self.code
+            .extend([0x65, 0x48 | (d >> 3) << 2, 0x8b, 4 | (d & 7) << 3, 0x25]);
+        self.u32(40);
+    }
     /// Call through the address that the loader stores at the symbol.
     pub fn call_import(&mut self, symbol: u32) {
         self.op(false, &[0xff], 2, Rm::Sym(symbol, 0));

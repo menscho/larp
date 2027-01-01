@@ -36,24 +36,106 @@ typedef struct { uint8_t *base, *allocation; uint64_t protect, size; unsigned st
 OS void *__stdcall VirtualAlloc(void *, uint64_t, unsigned, unsigned);
 OS uint64_t __stdcall VirtualQuery(const void *, l_pages *, uint64_t);
 OS void *__stdcall AddVectoredExceptionHandler(unsigned, long (__stdcall *)(l_record **));
-static uint8_t *l_arena;
+/* One region for the program and one for each thread of a parallel call. */
+static uint8_t *l_arenas[65];
 static uint64_t l_reserved;
 
 static long __stdcall l_commit(l_record **what) {
-    const uint64_t at = (*what)->info[1] - (uint64_t)l_arena;
-    if ((*what)->code != 0xc0000005 || at >= l_reserved) return 0;
-    const uint64_t page = at & ~4095ULL;
+    uint8_t *const *arena = l_arenas;
+    while (*arena && (*what)->info[1] - (uint64_t)*arena >= l_reserved) ++arena;
+    if ((*what)->code != 0xc0000005 || !*arena) return 0;
+    const uint64_t page = ((*what)->info[1] - (uint64_t)*arena) & ~4095ULL;
     l_pages before;
-    const _Bool more = page && VirtualQuery(l_arena + page - 1, &before, sizeof before) && before.state == 0x1000;
+    const _Bool more = page && VirtualQuery(*arena + page - 1, &before, sizeof before) && before.state == 0x1000;
     uint64_t n = more ? 1 << 20 : 1 << 14;
     if (n > l_reserved - page) n = l_reserved - page;
-    if (!VirtualAlloc(l_arena + page, n, 0x1000, 4)) l_exhausted();
+    if (!VirtualAlloc(*arena + page, n, 0x1000, 4)) l_exhausted();
     return -1;
+}
+static void l_reserve(uint8_t **to) {
+    uint8_t **arena = l_arenas;
+    while (*arena) ++arena;
+    *to = VirtualAlloc(0, l_reserved, 0x2000, 4);
+    if (!*to) l_exhausted();
+    *arena = *to;
 }
 void host_arena(uint8_t **to, uint64_t bytes) {
     l_reserved = bytes;
-    *to = l_arena = VirtualAlloc(0, bytes, 0x2000, 4);
-    if (!l_arena || !AddVectoredExceptionHandler(1, l_commit)) l_exhausted();
+    l_reserve(to);
+    if (!AddVectoredExceptionHandler(1, l_commit)) l_exhausted();
+}
+
+/* A parallel call. The caller runs the first part. Each other part has a
+   thread with its own storage and growing memory, which waits for more calls.
+   The word at gs:40, free for programs, points to the storage of a thread. */
+OS void *__stdcall CreateEventA(void *, int, int, const char *);
+OS int __stdcall SetEvent(void *);
+OS void *__stdcall CreateThread(void *, uint64_t, unsigned (__stdcall *)(void *), void *, unsigned, unsigned *);
+OS unsigned __stdcall WaitForSingleObject(void *, unsigned);
+typedef struct {
+    void (*fn)(const uint64_t *, uint64_t);
+    const uint64_t *job;
+    uint64_t i;
+    void *go, *done;
+    const uint8_t *trap;
+    uint64_t size;
+} l_part;
+static l_part *l_parts[64];
+static uint64_t l_storage, l_stack;
+
+static void l_own(void *storage) { __asm__ volatile("movq %0, %%gs:40" : : "r"(storage) : "memory"); }
+void host_threads(void *storage, uint64_t bytes, uint64_t stack) {
+    l_storage = bytes;
+    l_stack = stack;
+    l_own(storage);
+}
+static unsigned __stdcall l_serve(void *at) {
+    l_part *p = at;
+    l_own((uint8_t *)at + 4096);
+    for (;;) {
+        WaitForSingleObject(p->go, ~0u);
+        p->fn(p->job, p->i);
+        SetEvent(p->done);
+    }
+}
+static l_part *l_hire(uint64_t i) {
+    l_part *p = l_parts[i] = VirtualAlloc(0, 4096 + l_storage, 0x3000, 4);
+    if (!p) l_exhausted();
+    p->i = i;
+    p->go = CreateEventA(0, 0, 0, 0);
+    p->done = CreateEventA(0, 0, 0, 0);
+    if (l_reserved) l_reserve((uint8_t **)((uint8_t *)p + 4096));
+    if (!p->go || !p->done || !CreateThread(0, l_stack, l_serve, p, 0x10000, 0)) l_exhausted();
+    return p;
+}
+uint64_t host_parts(void (*fn)(const uint64_t *, uint64_t), const uint64_t *job, uint64_t n) {
+    for (uint64_t i = 1; i < n; ++i) {
+        l_part *p = l_parts[i] ? l_parts[i] : l_hire(i);
+        p->fn = fn;
+        p->job = job;
+        SetEvent(p->go);
+    }
+    fn(job, 0);
+    for (uint64_t i = 1; i < n; ++i) {
+        l_part *p = l_parts[i];
+        WaitForSingleObject(p->done, ~0u);
+        if (p->trap) host_trap(p->trap, p->size);
+    }
+    return 1;
+}
+/* The caller reports the trap of the first part that has one. */
+_Noreturn void part_trap(const uint8_t *text, uint64_t n) {
+    uint8_t *own;
+    __asm__ volatile("movq %%gs:40, %0" : "=r"(own));
+    for (unsigned i = 1; i < 64; ++i) {
+        l_part *p = l_parts[i];
+        if (!p || (uint8_t *)p + 4096 != own) continue;
+        p->trap = text;
+        p->size = n;
+        SetEvent(p->done);
+        for (;;) WaitForSingleObject(p->go, ~0u);
+    }
+    host_trap(text, n);
 }
 #endif
 
