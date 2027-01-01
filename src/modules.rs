@@ -15,6 +15,8 @@ use std::{
 const LIBRARY: &[(&str, &str)] = &[
     ("std/time", include_str!("../std/time.larp")),
     ("std/file", include_str!("../std/file.larp")),
+    ("std/net", include_str!("../std/net.larp")),
+    ("std/http", include_str!("../std/http.larp")),
     #[cfg(test)]
     ("std/handle", tests::HANDLE),
 ];

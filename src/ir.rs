@@ -316,6 +316,7 @@ pub struct Native {
     pub floats: u32,
     pub float: bool,
     /// Where the program declares it, if it does.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub at: Option<u32>,
 }
 impl Native {

@@ -1,0 +1,307 @@
+; A web server for many connections in one thread. All its memory is given by
+; the caller: one entry for each connection, and room for one request each.
+(import "std/net")
+(extern "ws2_32.dll" net
+  (_http_poll "WSAPoll" ((all (rw Http)) (n (len all)) (ms i32)) i32))
+(extern "kernel32.dll" net
+  (_http_clock "GetTickCount64" () u64))
+
+; NetPoll with a number in its gap. Entry 1 is the listening socket, and those
+; after it have the bytes they hold times 256 plus the second of their start.
+; Entry 0 is the server: where the request ends, its entry, flags, entries.
+(struct Http (_socket i64) (_wants i16) (_ready i16) (_state u32))
+; Positions in the buffer of requests. The head ends where the body starts.
+(struct HttpRequest (start u64) (body u64) (end u64))
+(struct HttpHead (_size u64) (_body u64) (_status u64) (_flags i16))
+
+; Flags: 1 answered, 2 close, 4 without a body, 8 waits for a go.
+; 0x4000 in _ready means that a whole request may be there already.
+; A connection with 0xffffff bytes has its last answer, the rest is ignored.
+
+(fn _http_now () u32
+  (u32 (& (/ (_http_clock) 1000) 255)))
+
+(fn http_listen ((web (rw Http)) (host (ro u8)) (port u16)) bool
+  (if (or (< (len web) 3) (> (len web) 32767)) (return false))
+  (let door (net_listen host port))
+  (if (not (net_waits door false)) (return false))
+  (put web 0 (new Http 0 0 1 2))
+  (put web 1 (new Http door 256 0 0))
+  true)
+
+(fn http_port ((web (ro Http))) i64
+  (net_port (get web 1 _socket)))
+
+; Names are in lower case here, and no other valid character turns into one.
+(fn _http_same ((a (ro u8)) (name (ro u8))) bool
+  (if (!= (len a) (len name)) (return false))
+  (for i 0 (len a) (if (!= (| (get a i) 32) (get name i)) (return false)))
+  true)
+
+; Position of the first byte from low to high, or the length.
+(fn _http_find ((text (ro u8)) (low u8) (high u8)) u64
+  (for i 0 (len text)
+    (let b (get text i))
+    (if (and (>= b low) (<= b high)) (return i)))
+  (len text))
+
+; The length of the first line, -1 if it has no end yet, -2 if it is invalid.
+(fn _http_line ((text (ro u8))) i64
+  (let n (len text))
+  (for i 0 n
+    (let b (get text i))
+    (if (and (< b 32) (!= b 9))
+      (do
+        (if (!= b '\r') (return -2))
+        (if (== (+ i 1) n) (break))
+        (return (if (== (get text (+ i 1)) '\n') (i64 i) -2)))))
+  -1)
+
+; Where a value starts after the colon, and its length.
+(struct HttpValue (_from u64) (_size u64))
+(fn _http_value ((line (ro u8)) (colon u64)) HttpValue
+  (let rest (slice line (+ colon 1) (len line)))
+  (let from (_http_find rest 33 255))
+  (var end (len rest))
+  (while (and (> end from) (<= (get rest (- end 1)) 32)) (-= end 1))
+  (new HttpValue (+ colon 1 from) (- end from)))
+
+; Check the head and find out how long the request is. A size of 0 and no
+; status mean that more has to come.
+(fn _http_head ((text (ro u8))) HttpHead
+  (let bad (new HttpHead 0 0 400 2))
+  (var at 0)
+  (var flags (i16 0))
+  (var body 0)
+  (var sized false)
+  (while true
+    (let first (== at 0))
+    (let found (_http_line (slice text at (len text))))
+    (if (< found 0) (return (if (== found -1) (new HttpHead 0 0 0 0) bad)))
+    (let line (slice text at (+ at (u64 found))))
+    (+= at (+ (len line) 2))
+    (if (== (len line) 0) (if first (return bad) (break)))
+    (let space (_http_find line 0 32))
+    (if first
+      (do
+        (let rest (slice line (min (+ space 1) (len line)) (len line)))
+        (let target (_http_find rest 0 32))
+        (let version (slice rest (min (+ target 1) (len rest)) (len rest)))
+        (if (or (== space 0) (== target 0) (!= (len version) 8)
+                (not (text_eq (slice version 0 5) "HTTP/")))
+          (return bad))
+        (if (text_eq version "HTTP/1.0") (set flags 2)
+          (if (not (text_eq version "HTTP/1.1")) (return (new HttpHead 0 0 505 2))))
+        (if (text_eq (slice line 0 space) "HEAD") (|= flags 4))
+        (continue)))
+    (let colon (_http_find line ':' ':'))
+    (if (or (== colon 0) (== colon (len line)) (< space colon)) (return bad))
+    (let name (slice line 0 colon))
+    (let v (_http_value line colon))
+    (let value (slice line (field v _from) (+ (field v _from) (field v _size))))
+    (cond
+      ((_http_same name "content-length")
+        (if (or sized (== (len value) 0) (> (len value) 15)) (return bad))
+        (set sized true)
+        (for b value
+          (if (> (- b '0') 9) (return bad))
+          (set body (+ (* body 10) (u64 (- b '0'))))))
+      ((_http_same name "transfer-encoding") (return (new HttpHead 0 0 411 2)))
+      ((_http_same name "expect") (|= flags 8))
+      ((_http_same name "connection")
+        (if (_http_same value "close") (|= flags 2))
+        (if (_http_same value "keep-alive") (&= flags 13)))))
+  (new HttpHead at body 0 flags))
+
+(fn _http_move ((in (rw u8)) (from u64) (to u64) (n u64)) void
+  (for i 0 n (put in (+ to i) (get in (+ from i)))))
+
+; Close a connection and move the last one into its place.
+(fn _http_drop ((web (rw Http)) (in (rw u8)) (room u64) (i u64)) void
+  (let _ (net_close (get web i _socket)))
+  (let last (- (u64 (get web 0 _state)) 1))
+  (let n (u64 (>> (get web last _state) 8)))
+  (if (and (!= i last) (<= n room)) (_http_move in (* last room) (* i room) n))
+  (put web i (get web last))
+  (put web 0 _state (u32 last)))
+
+; Nothing follows, but closing at once could destroy the answer on its way.
+(fn _http_leave ((web (rw Http)) (i u64)) void
+  (let _ (net_finish (get web i _socket)))
+  (put web i _state (| 0xffffff00 (_http_now))))
+
+(fn _http_refuse ((web (rw Http)) (i u64) (status u64)) void
+  (put web 0 (new Http 0 (i16 i) 2 (get web 0 _state)))
+  (let _ (http_reply web status "" ""))
+  (put web 0 _wants 0)
+  (_http_leave web i))
+
+; Read what has arrived. The result has an end of 0 if no request is complete.
+(fn _http_step ((web (rw Http)) (in (rw u8)) (room u64) (i u64)) HttpRequest
+  (let none (new HttpRequest 0 0 0))
+  (let s (get web i _socket))
+  (let more (== (get web i _ready) 0x4000))
+  (let at (* i room))
+  (let old (u64 (>> (get web i _state) 8)))
+  (var n old)
+  (put web i _ready 0)
+  (if (not more)
+    (do
+      (let left (== old 0xffffff))
+      (let got (net_read s (slice in (+ at (if left 0 old)) (+ at room))))
+      (if (== got -2) (return none))
+      (if (<= got 0) (do (_http_drop web in room i) (return none)))
+      (if left (return none))
+      (+= n (u64 got))
+      (put web i _state
+        (| (u32 (<< n 8)) (if (== old 0) (_http_now) (& (get web i _state) 255))))))
+  (let h (_http_head (slice in at (+ at n))))
+  (let size (field h _size))
+  (let whole (+ size (field h _body)))
+  (let status
+    (cond
+      ((!= (field h _status) 0) (field h _status))
+      ((> whole room) 413)
+      ((and (== size 0) (== n room)) 431)
+      (else 0)))
+  (if (!= status 0) (do (_http_refuse web i status) (return none)))
+  (if (or (== size 0) (< n whole))
+    (do
+      (if (and (!= (& (field h _flags) 8) 0) (or more (< old size)))
+        (do (let _ (net_write s "HTTP/1.1 100 Continue\r\n\r\n"))))
+      (return none)))
+  (put web 0 (new Http (i64 whole) (i16 i) (& (field h _flags) 6) (get web 0 _state)))
+  (new HttpRequest at (+ at size) (+ at whole)))
+
+; Wait until something happens, let new connections in and old ones go.
+(fn _http_wait ((web (rw Http)) (in (rw u8)) (room u64)) void
+  (var n (u64 (get web 0 _state)))
+  (let full (== n (len web)))
+  (let now (_http_now))
+  (let last (get web 1 _state))
+  ; After a long answer, look at what has arrived before anyone is late.
+  (if (and (!= last now) (!= last 256) (> (& (- now last) 255) 2))
+    (put web 1 _state 256)
+    (if (!= last now)
+      (do
+        (put web 1 _state now)
+        (var i n)
+        (while (> i 2)
+          (-= i 1)
+          (let state (get web i _state))
+          (if (> (& (- now state) 255) (cond (full 2) ((>= state 0xffffff00) 5) (else 60)))
+            (_http_drop web in room i)))
+        (set n (u64 (get web 0 _state))))))
+  (let _ (_http_poll (slice web (if (== n (len web)) 2 1) n) (if (> n 2) 1000 -1)))
+  (if (or (== n (len web)) (== (get web 1 _ready) 0)) (return))
+  (while (< n (len web))
+    (let s (net_accept (get web 1 _socket)))
+    (if (== s -1) (break))
+    (put web n (new Http s 256 0 (_http_now)))
+    (+= n 1))
+  (put web 0 _state (u32 n)))
+
+; Go on after the answer to a request. Returns where the search continues.
+(fn _http_done ((web (rw Http)) (in (rw u8)) (room u64) (i u64)) u64
+  (put web 0 _wants 0)
+  (if (!= (& (get web 0 _ready) 3) 1) (do (_http_leave web i) (return i)))
+  (let end (u64 (get web 0 _socket)))
+  (let rest (- (u64 (>> (get web i _state) 8)) end))
+  (put web i _state (| (u32 (<< rest 8)) (_http_now)))
+  (if (== rest 0) (return i))
+  (_http_move in (+ (* i room) end) (* i room) rest)
+  (put web i _ready 0x4000)
+  (+ i 1))
+
+; The next whole request of any connection. Answer it before the next call.
+(fn http_next ((web (rw Http)) (in (rw u8))) HttpRequest
+  (let room (min (/ (len in) (len web)) 0xfffffe))
+  (var i (u64 (get web 0 _wants)))
+  (if (> i 1) (set i (_http_done web in room i)))
+  (while true
+    (while (> i 2)
+      (-= i 1)
+      (if (!= (get web i _ready) 0)
+        (do
+          (let r (_http_step web in room i))
+          (if (!= (field r end) 0) (return r)))))
+    (_http_wait web in room)
+    (set i (u64 (get web 0 _state))))
+  (new HttpRequest 0 0 0))
+
+(fn _http_send ((web (rw Http)) (status u64) (type (ro u8)) (headers (ro u8)) (body (ro u8))) bool
+  (let i (u64 (get web 0 _wants)))
+  (let flags (get web 0 _ready))
+  (if (or (< i 2) (!= (& flags 1) 0) (< status 200) (> status 999)) (return false))
+  (list out u8)
+  (append out "HTTP/1.1 " status " \r\n")
+  (if (!= (len type) 0) (append out "Content-Type: " type "\r\n"))
+  (append out headers)
+  (if (!= status 204) (append out "Content-Length: " (len body) "\r\n"))
+  (if (!= (& flags 2) 0) (append out "Connection: close\r\n"))
+  (append out "\r\n")
+  (if (and (== (& flags 4) 0) (!= status 204) (!= status 304)) (append out body))
+  ; The system takes all of it or, if the client does not read, nothing.
+  (let ok (== (net_write (get web i _socket) out) (i64 (len out))))
+  (put web 0 _ready (| flags (if ok 1 3)))
+  ok)
+
+(fn http_reply ((web (rw Http)) (status u64) (type (ro u8)) (body (ro u8))) bool
+  (_http_send web status type "" body))
+
+; The headers are whole lines that end with CR and LF.
+(fn http_reply_with ((web (rw Http)) (status u64) (headers (ro u8)) (body (ro u8))) bool
+  (_http_send web status "" headers body))
+
+; Copy the value of a header. Returns its length, or -1 if it is missing or
+; too long.
+(fn http_header ((head (ro u8)) (name (ro u8)) (to (rw u8))) i64
+  (var at 0)
+  (while (< at (len head))
+    (let rest (slice head at (len head)))
+    (let line (slice rest 0 (_http_find rest '\n' '\n')))
+    (let colon (_http_find line ':' ':'))
+    (if (and (!= at 0) (< colon (len line)) (_http_same (slice line 0 colon) name))
+      (do
+        (let v (_http_value line colon))
+        (if (> (field v _size) (len to)) (return -1))
+        (return (i64 (copy (slice line (field v _from) (+ (field v _from) (field v _size))) to)))))
+    (+= at (+ (len line) 1)))
+  -1)
+
+(fn _http_hex ((c u8)) u64
+  (cond
+    ((and (>= c '0') (<= c '9')) (u64 (- c '0')))
+    ((and (>= (| c 32) 'a') (<= (| c 32) 'f')) (u64 (- (| c 32) 87)))
+    (else 16)))
+
+; Copy a field of a form or of what follows the ? in a path, and decode it.
+; Returns its length, or -1 if it is missing, invalid or too long.
+(fn http_field ((form (ro u8)) (name (ro u8)) (to (rw u8))) i64
+  (var at 0)
+  (while (< at (len form))
+    (let rest (slice form at (len form)))
+    (let pair (slice rest 0 (_http_find rest '&' '&')))
+    (let equal (_http_find pair '=' '='))
+    (if (text_eq (slice pair 0 equal) name)
+      (do
+        (var i (+ equal 1))
+        (var n 0)
+        (while (< i (len pair))
+          (var c (get pair i))
+          (if (== c '+') (set c ' '))
+          (if (== c '%')
+            (do
+              (if (> (+ i 3) (len pair)) (return -1))
+              (let high (_http_hex (get pair (+ i 1))))
+              (let low (_http_hex (get pair (+ i 2))))
+              (if (or (> high 15) (> low 15)) (return -1))
+              (set c (u8 (+ (* high 16) low)))
+              (+= i 2)))
+          (if (== n (len to)) (return -1))
+          (put to n c)
+          (+= n 1)
+          (+= i 1))
+        (return (i64 n))))
+    (+= at (+ (len pair) 1)))
+  -1)
