@@ -102,7 +102,7 @@ void host_table(uint64_t *d) {
     l_dict(d, G_MARK, 0, 15);
 }
 uint64_t host_slot_any(uint64_t *d, const uint8_t *key, uint64_t n, uint64_t add) {
-    return d[L_CAP] == G_MARK ? g_slot(d, key, n, add != 0) : l_slot(d, key, n, add != 0);
+    return d[L_CAP] == G_MARK ? g_slot(d, key, n, add != 0) : host_slot(d, key, n, add);
 }
 uint64_t host_key_any(uint64_t *d, uint64_t i) {
     return (uint64_t)(d[L_CAP] == G_MARK ? g_key(d, i, host_more) : l_key_at(d, i, host_more));
