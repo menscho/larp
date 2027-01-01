@@ -986,6 +986,12 @@ impl<'a> Machine<'a> {
         if len == 0 {
             return true;
         }
+        if ty == Ty::U(32) && at < HIGH {
+            return self.sort_fixed_u32(at, len);
+        }
+        if ty == Ty::U(64) && at < HIGH {
+            return self.sort_fixed_u64(at, len);
+        }
         let sign = if n <= 4 { 1u32 << (n * 8 - 1) } else { 0 };
         if at >= HIGH {
             if n <= 4 {
@@ -1051,6 +1057,98 @@ impl<'a> Machine<'a> {
             for (out, x) in data.as_chunks_mut::<8>().0.iter_mut().zip(v) {
                 let x = if signed { x ^ (1 << 63) } else { x };
                 *out = x.to_le_bytes();
+            }
+        }
+        true
+    }
+
+    /// Sort `u32` elements in place without copying them out of fixed memory.
+    fn sort_fixed_u32(&mut self, at: u64, len: usize) -> bool {
+        if len < 2 {
+            return true;
+        }
+        let start = at as usize;
+        let data = &mut self.memory.fixed[start..start + len * 4];
+        let mut tmp = vec![0u32; len];
+        for pass in 0..4 {
+            let shift = pass * 8;
+            let mut count = [0usize; 256];
+            if pass % 2 == 0 {
+                for c in data.as_chunks::<4>().0 {
+                    let x = u32::from_le_bytes(*c);
+                    count[((x >> shift) & 255) as usize] += 1;
+                }
+            } else {
+                for &x in tmp.iter() {
+                    count[((x >> shift) & 255) as usize] += 1;
+                }
+            }
+            let mut sum = 0;
+            for c in &mut count {
+                let k = *c;
+                *c = sum;
+                sum += k;
+            }
+            if pass % 2 == 0 {
+                for c in data.as_chunks::<4>().0 {
+                    let x = u32::from_le_bytes(*c);
+                    let k = ((x >> shift) & 255) as usize;
+                    tmp[count[k]] = x;
+                    count[k] += 1;
+                }
+            } else {
+                for &x in tmp.iter() {
+                    let k = ((x >> shift) & 255) as usize;
+                    let p = count[k];
+                    data[p * 4..p * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                    count[k] += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// Sort `u64` elements in place without copying them out of fixed memory.
+    fn sort_fixed_u64(&mut self, at: u64, len: usize) -> bool {
+        if len < 2 {
+            return true;
+        }
+        let start = at as usize;
+        let data = &mut self.memory.fixed[start..start + len * 8];
+        let mut tmp = vec![0u64; len];
+        for pass in 0..8 {
+            let shift = pass * 8;
+            let mut count = [0usize; 256];
+            if pass % 2 == 0 {
+                for c in data.as_chunks::<8>().0 {
+                    let x = u64::from_le_bytes(*c);
+                    count[((x >> shift) & 255) as usize] += 1;
+                }
+            } else {
+                for &x in tmp.iter() {
+                    count[((x >> shift) & 255) as usize] += 1;
+                }
+            }
+            let mut sum = 0;
+            for c in &mut count {
+                let k = *c;
+                *c = sum;
+                sum += k;
+            }
+            if pass % 2 == 0 {
+                for c in data.as_chunks::<8>().0 {
+                    let x = u64::from_le_bytes(*c);
+                    let k = ((x >> shift) & 255) as usize;
+                    tmp[count[k]] = x;
+                    count[k] += 1;
+                }
+            } else {
+                for &x in tmp.iter() {
+                    let k = ((x >> shift) & 255) as usize;
+                    let p = count[k];
+                    data[p * 8..p * 8 + 8].copy_from_slice(&x.to_le_bytes());
+                    count[k] += 1;
+                }
             }
         }
         true
