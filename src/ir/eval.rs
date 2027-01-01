@@ -597,15 +597,17 @@ impl<'a> Machine<'a> {
             }
             Host::Sort(ty) => {
                 let n = size(ty);
-                let mut items = Vec::with_capacity(a[1] as usize);
-                for i in 0..a[1] {
-                    let v = self.read(ty, a[0] + i * n);
-                    items.push((sort_key(ty, v), v));
-                }
-                arrange(&mut items);
-                for (i, (_, v)) in items.iter().enumerate() {
-                    let v = &v.to_le_bytes()[..n as usize];
-                    self.memory.put(a[0] + i as u64 * n, v);
+                if !self.sort_int(ty, a[0], a[1] as usize) {
+                    let mut items = Vec::with_capacity(a[1] as usize);
+                    for i in 0..a[1] {
+                        let v = self.read(ty, a[0] + i * n);
+                        items.push((sort_key(ty, v), v));
+                    }
+                    arrange(&mut items);
+                    for (i, (_, v)) in items.iter().enumerate() {
+                        let v = &v.to_le_bytes()[..n as usize];
+                        self.memory.put(a[0] + i as u64 * n, v);
+                    }
                 }
                 work = a[1] * 8;
             }
@@ -701,6 +703,97 @@ impl<'a> Machine<'a> {
             Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)
+    }
+
+    /// Sort integer scalars in place with a stable radix sort. Returns false
+    /// for other types, which take the general path.
+    fn sort_int(&mut self, ty: Ty, at: u64, len: usize) -> bool {
+        let (n, signed, pass) = match ty {
+            Ty::Bool | Ty::U(8) => (1usize, false, 1u8),
+            Ty::I(8) => (1, true, 1),
+            Ty::U(16) => (2, false, 2),
+            Ty::I(16) => (2, true, 2),
+            Ty::U(32) => (4, false, 4),
+            Ty::I(32) => (4, true, 4),
+            Ty::U(64) => (8, false, 8),
+            Ty::I(64) => (8, true, 8),
+            _ => return false,
+        };
+        if len == 0 {
+            return true;
+        }
+        let sign = if n < 4 {
+            1u32 << (n * 8 - 1)
+        } else if n == 4 {
+            1u32 << 31
+        } else {
+            0
+        };
+        if at >= HIGH {
+            if n <= 4 {
+                let mask = if n == 4 {
+                    u32::MAX
+                } else {
+                    (1u32 << (n * 8)) - 1
+                };
+                let mut v: Vec<u32> = (0..len)
+                    .map(|i| {
+                        let x = self.read(ty, at + i as u64 * n as u64) as u32 & mask;
+                        if signed { x ^ sign } else { x }
+                    })
+                    .collect();
+                radix_u32(&mut v, pass);
+                for (i, &x) in v.iter().enumerate() {
+                    let x = if signed { x ^ sign } else { x };
+                    self.memory
+                        .put(at + i as u64 * n as u64, &x.to_le_bytes()[..n]);
+                }
+            } else {
+                let mut v: Vec<u64> = (0..len)
+                    .map(|i| {
+                        let x = self.read(ty, at + i as u64 * n as u64);
+                        if signed { x ^ (1 << 63) } else { x }
+                    })
+                    .collect();
+                radix_u64(&mut v, pass);
+                for (i, &x) in v.iter().enumerate() {
+                    let x = if signed { x ^ (1 << 63) } else { x };
+                    self.memory.put(at + i as u64 * n as u64, &x.to_le_bytes());
+                }
+            }
+            return true;
+        }
+        let start = at as usize;
+        let bytes = len * n;
+        let data = &mut self.memory.fixed[start..start + bytes];
+        if n <= 4 {
+            let mut v: Vec<u32> = data
+                .chunks_exact(n)
+                .map(|c| {
+                    let x = c.iter().rev().fold(0u32, |x, b| x << 8 | u32::from(*b));
+                    if signed { x ^ sign } else { x }
+                })
+                .collect();
+            radix_u32(&mut v, pass);
+            for (out, x) in data.chunks_exact_mut(n).zip(v) {
+                let x = if signed { x ^ sign } else { x };
+                out.copy_from_slice(&x.to_le_bytes()[..n]);
+            }
+        } else {
+            let mut v: Vec<u64> = data
+                .chunks_exact(8)
+                .map(|c| {
+                    let x = u64::from_le_bytes(c.try_into().unwrap());
+                    if signed { x ^ (1 << 63) } else { x }
+                })
+                .collect();
+            radix_u64(&mut v, pass);
+            for (out, x) in data.chunks_exact_mut(8).zip(v) {
+                let x = if signed { x ^ (1 << 63) } else { x };
+                out.copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        true
     }
 
     /// Address and length of one key in the layout of `dict.c`.
@@ -903,6 +996,66 @@ impl<'a> Machine<'a> {
             },
             bits,
         ]
+    }
+}
+
+fn radix_u32(v: &mut Vec<u32>, passes: u8) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut tmp = vec![0u32; n];
+    for pass in 0..passes {
+        let shift = u32::from(pass) * 8;
+        let mut count = [0usize; 256];
+        for &x in v.iter() {
+            count[((x >> shift) & 255) as usize] += 1;
+        }
+        let mut sum = 0;
+        for c in &mut count {
+            let k = *c;
+            *c = sum;
+            sum += k;
+        }
+        for &x in v.iter() {
+            let k = ((x >> shift) & 255) as usize;
+            tmp[count[k]] = x;
+            count[k] += 1;
+        }
+        std::mem::swap(v, &mut tmp);
+    }
+    if passes % 2 == 1 {
+        std::mem::swap(v, &mut tmp);
+    }
+}
+
+fn radix_u64(v: &mut Vec<u64>, passes: u8) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut tmp = vec![0u64; n];
+    for pass in 0..passes {
+        let shift = u32::from(pass) * 8;
+        let mut count = [0usize; 256];
+        for &x in v.iter() {
+            count[((x >> shift) & 255) as usize] += 1;
+        }
+        let mut sum = 0;
+        for c in &mut count {
+            let k = *c;
+            *c = sum;
+            sum += k;
+        }
+        for &x in v.iter() {
+            let k = ((x >> shift) & 255) as usize;
+            tmp[count[k]] = x;
+            count[k] += 1;
+        }
+        std::mem::swap(v, &mut tmp);
+    }
+    if passes % 2 == 1 {
+        std::mem::swap(v, &mut tmp);
     }
 }
 
