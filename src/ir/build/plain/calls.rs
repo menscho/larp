@@ -1544,6 +1544,10 @@ impl<'a> Plain<'a> {
                     [x] => self.whole(x)?,
                     _ => Self::int(-1),
                 };
+                if like.t == T::Bytes {
+                    let least = Src::K(u64::MAX);
+                    self.check(Bin::Ge, I64, most.p[0], least, "R_VALUE", n.span);
+                }
                 self.lib("_rest", &[like, most], n.span)
             }
             "readline" => self.lib("_next_line", &[like], n.span),

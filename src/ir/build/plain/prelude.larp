@@ -477,6 +477,11 @@ def _keep_set(r, a, b, inside):
     for k in a:
         if (_seek(b, k) >= 0) == inside: _slot(r, k)
 
+def _both_sets(r, a, b):
+    # Equal values can differ in kind, CPython takes them from the smaller set.
+    if len(b) > len(a): _keep_set(r, a, b, True)
+    else: _keep_set(r, b, a, True)
+
 # Texts.
 def _compare(a, b):
     n = len(a)

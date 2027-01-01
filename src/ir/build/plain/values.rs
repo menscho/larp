@@ -1310,21 +1310,19 @@ impl<'a> Plain<'a> {
             ("*", t, Str | Bytes | List(_)) if whole(t) => return self.arith(op, b, a, at, n),
             ("-" | "&" | "|" | "^", Set(x), Set(_)) => {
                 let r = self.empty(Set(x), 0);
-                let (yes, no) = (
-                    Value::new(Bool, &[Src::K(1)]),
-                    Value::new(Bool, &[Src::K(0)]),
-                );
-                let list = |r: &Value, v: &Value, w: &Value, k: &Value| {
-                    [r.clone(), v.clone(), w.clone(), k.clone()]
+                let keep = |v: &Value, w: &Value| {
+                    let no = Value::new(Bool, &[Src::K(0)]);
+                    [r.clone(), v.clone(), w.clone(), no]
                 };
-                if op == "|" {
+                if op == "&" {
+                    self.lib("_both_sets", &[r.clone(), a.clone(), b.clone()], at)?;
+                } else if op == "|" {
                     self.lib("_merge_set", &[r.clone(), a.clone()], at)?;
                     self.lib("_merge_set", &[r.clone(), b.clone()], at)?;
                 } else {
-                    let inside = if op == "&" { &yes } else { &no };
-                    self.lib("_keep_set", &list(&r, a, b, inside), at)?;
+                    self.lib("_keep_set", &keep(a, b), at)?;
                     if op == "^" {
-                        self.lib("_keep_set", &list(&r, b, a, inside), at)?;
+                        self.lib("_keep_set", &keep(b, a), at)?;
                     }
                 }
                 return Ok(r);

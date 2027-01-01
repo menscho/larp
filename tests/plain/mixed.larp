@@ -162,3 +162,4 @@ for big in [3, 2.75, True]:
     print("%d|%5d|%-4d|" % (big, big, big))
 line = deque([1, "x"])
 print(line, list(line), f"{line}", {"a": deque()}, isinstance(line, list))
+print({1} & {1.0}, {1.0} & {1}, {2, 3} & {3.0})
