@@ -15,6 +15,10 @@ macro_rules! services {
 }
 
 services! {
+    JsonValid => "win_json_valid",
+    JsonGet => "win_json_get",
+    JsonQuote => "win_json_quote",
+    JsonUnquote => "win_json_unquote",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
     DirCreate => "win_dir_create",
@@ -42,14 +46,30 @@ impl<'a> Builder<'a> {
     pub(super) fn system(&mut self, op: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> R<Val> {
         let at = n.span.start;
         match (op, args) {
+            ("json_get", [src, key, dst]) => {
+                let a = self.buffer(src)?;
+                let k = self.buffer(key)?;
+                let b = self.buffer(dst)?;
+                return self.service(
+                    Sys::JsonGet,
+                    &[a.base, a.len, k.base, k.len, b.base, b.len],
+                    U64,
+                );
+            }
+            ("json_valid", [src]) => {
+                let a = self.buffer(src)?;
+                return self.service(Sys::JsonValid, &[a.base, a.len], Ty::Bool);
+            }
             ("dir_create", [path]) => {
                 let p = self.buffer(path)?;
                 return self.service(Sys::DirCreate, &[p.base, p.len], Ty::Bool);
             }
-            ("file_read" | "file_write" | "dir_list", [a, b]) => {
+            ("file_read" | "file_write" | "dir_list" | "json_quote" | "json_unquote", [a, b]) => {
                 let a = self.buffer(a)?;
                 let b = self.buffer(b)?;
                 let (f, ty) = match op {
+                    "json_quote" => (Sys::JsonQuote, U64),
+                    "json_unquote" => (Sys::JsonUnquote, U64),
                     "file_read" => (Sys::FileRead, U64),
                     "file_write" => (Sys::FileWrite, Ty::Bool),
                     _ => (Sys::DirList, U64),

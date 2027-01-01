@@ -69,3 +69,17 @@ fn files_and_directories() {
         b"ok\x0018446744073709551615\n\xce\xbb.txt\n",
     );
 }
+
+#[test]
+fn json_bytes() {
+    run(
+        include_str!("../examples/json.larp"),
+        "Hello, \u{3bb}".as_bytes(),
+    );
+    run(
+        r#"(buf b u8 16)(print (json_valid "false") " " (json_valid "[1,]"))
+        (write b (json_quote "a\u0000" b))
+        (print (json_get "{}" "" b))"#,
+        b"true false\n\"a\\u0000\"18446744073709551615\n",
+    );
+}
