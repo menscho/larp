@@ -79,7 +79,7 @@ fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
         return None;
     }
     let object = crate::link::Object::parse(&out.stdout)?;
-    Some(crate::link::link(&[object], "mainCRTStartup")?.file(false))
+    Some(crate::link::link(&[object], "mainCRTStartup", false)?.file(false))
 }
 
 /// Machine code from the built-in generator. It covers console programs, and

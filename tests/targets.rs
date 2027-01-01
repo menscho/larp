@@ -30,10 +30,12 @@ fn build(target: &str) -> Vec<u8> {
 #[test]
 fn static_elf() {
     let b = build("linux-x64");
+    assert!(b.len() <= 5 * 1024, "{} bytes", b.len());
     assert_eq!(&b[..7], b"\x7fELF\x02\x01\x01");
     let word = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     assert_eq!(word(32), 64);
     assert_eq!(b[56], 4);
+    let (mut offset, mut page) = (0, 0);
     for (i, flags) in [5, 4, 6, 6].into_iter().enumerate() {
         let p = 64 + i * 56;
         assert_eq!(word(p) >> 32, flags);
@@ -43,6 +45,10 @@ fn static_elf() {
         }
         assert_eq!(word(p) as u32, 1);
         assert_eq!(word(p + 8) % 4096, word(p + 16) % 4096);
+        assert_eq!(word(p + 8), offset);
+        assert!(word(p + 16) >= page);
+        offset += word(p + 32);
+        page = (word(p + 16) + word(p + 40)).next_multiple_of(4096);
         if i == 0 {
             assert!((word(p + 16)..word(p + 16) + word(p + 32)).contains(&word(24)));
         }
@@ -50,6 +56,7 @@ fn static_elf() {
             assert!(word(p + 40) >= word(p + 32) + 65536);
         }
     }
+    assert_eq!(offset, b.len() as u64);
 }
 
 #[test]
