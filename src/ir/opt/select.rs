@@ -53,8 +53,6 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
         if !keep[i] || ty.float() || t <= i || i + 1 >= ops.len() || incoming[i + 1] != 0 {
             continue;
         }
-        // A conditional increment where the candidate was computed for
-        // another use (often an index comparison).
         if t == i + 2
             && let Op::Jump { to } = ops[i + 1]
         {
@@ -67,24 +65,6 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
                 to,
             };
             keep[i + 1] = false;
-            continue;
-        }
-        if t == i + 2
-            && let Op::Set { d, s: R(new) } = ops[i + 1]
-            && regs[d as usize] == U64
-            && increment(&mut ops[..i], &incoming, d, new)
-            && incoming[i] == 0
-        {
-            let r = regs.len() as Reg;
-            regs.push(Ty::Bool);
-            ops[i] = flag(&ops[i], false, r);
-            ops[i + 1] = Op::Bin {
-                op: Add,
-                ty: U64,
-                d,
-                a: R(d),
-                b: R(r),
-            };
             continue;
         }
         if t == i + 3
@@ -168,47 +148,6 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
         }
     }
     simplify::compact(ops, &keep);
-}
-
-fn increment(ops: &mut [Op], incoming: &[usize], d: Reg, new: Reg) -> bool {
-    let mut base = None;
-    for (i, op) in ops.iter_mut().enumerate().rev().take(12) {
-        if incoming[i] != 0
-            || matches!(
-                op,
-                Op::Jump { .. } | Op::Trap { .. } | Op::Ret { .. } | Op::Exit { .. }
-            )
-        {
-            break;
-        }
-        if base.is_none()
-            && let Op::Bin {
-                op: Add,
-                ty: U64,
-                d: r,
-                a,
-                b: K(1),
-            } = *op
-            && r == new
-            && a != R(new)
-            && a != R(d)
-        {
-            base = Some(a);
-            continue;
-        }
-        if let Op::Set { d: r, s } = *op
-            && r == d
-        {
-            return base == Some(s);
-        }
-        if outputs(op)
-            .iter()
-            .any(|&r| r == d || r == new || base == Some(R(r)))
-        {
-            break;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

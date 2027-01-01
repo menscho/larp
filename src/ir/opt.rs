@@ -112,6 +112,7 @@ fn inline(m: &mut Module) {
         }
     }
     let mut eligible = vec![false; n];
+    let mut scalar_loop = vec![false; n];
     let mut map = Vec::new();
     let mut budget = 32_768;
     while let Some(i) = ready.pop() {
@@ -123,6 +124,7 @@ fn inline(m: &mut Module) {
                 offsets.push(out.len() as u32);
                 if let Op::Call { f, args, d } = &op
                     && eligible[*f as usize]
+                    && (!scalar_loop[*f as usize] || args.iter().any(|s| matches!(s, K(_))))
                 {
                     let body = &m.funcs[*f as usize];
                     let cost = body.ops.len() + args.len() + d.len();
@@ -142,6 +144,14 @@ fn inline(m: &mut Module) {
                 let t = target(&mut out[k]).unwrap();
                 *t = offsets[*t as usize];
             }
+            // Without a constant argument or buffer accesses, a loop gains
+            // little from inlining and keeps the caller's registers live.
+            scalar_loop[i] =
+                out.iter().enumerate().any(
+                    |(k, op)| matches!(op,Op::Branch{to,..}|Op::Jump{to} if (*to as usize)<=k),
+                ) && !out
+                    .iter()
+                    .any(|op| matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Host { .. }));
             m.funcs[i].ops = out;
             eligible[i] = m.funcs[i].ops.len() <= if callers[i].len() == 1 { 1024 } else { 192 };
         }
@@ -211,6 +221,52 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn specialize_scalar_loops_only_for_constants() {
+        let call = |s| Op::Call {
+            f: 0,
+            args: Box::new([s]),
+            d: Box::new([]),
+        };
+        let ret = Op::Ret { v: Box::new([]) };
+        let mut m = Module {
+            regs: vec![U64; 2],
+            entry: 1,
+            funcs: vec![
+                Func {
+                    params: vec![0],
+                    ops: vec![
+                        Op::Bin {
+                            op: Bin::Sub,
+                            ty: U64,
+                            d: 0,
+                            a: R(0),
+                            b: K(1),
+                        },
+                        Op::Branch {
+                            op: Bin::Ne,
+                            ty: U64,
+                            a: R(0),
+                            b: K(0),
+                            when: true,
+                            to: 0,
+                        },
+                        ret.clone(),
+                    ],
+                    ..Func::default()
+                },
+                Func {
+                    params: vec![1],
+                    ops: vec![call(R(1)), call(K(5)), ret],
+                    ..Func::default()
+                },
+            ],
+            ..Module::default()
+        };
+        inline(&mut m);
+        assert!(matches!(m.funcs[1].ops[0], Op::Call { .. }));
+        assert!(matches!(m.funcs[1].ops[1], Op::Set { s: K(5), .. }));
+    }
     #[test]
     fn inline_returns_and_keep_cycles() {
         let call = |f| Op::Call {
