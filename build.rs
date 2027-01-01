@@ -57,5 +57,15 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=larp={}", file.display());
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=larp=/STACK:8388608");
+        println!("cargo:rustc-link-arg-bin=larp=/ENTRY:start");
+        println!("cargo:rustc-link-arg-bin=larp=/SUBSYSTEM:CONSOLE");
+        // Carry the few C functions that std needs. The redistributable may be
+        // missing, and loading its libraries is a third of the start time.
+        for lib in ["msvcrt", "vcruntime", "ucrt"] {
+            println!("cargo:rustc-link-arg-bin=larp=/NODEFAULTLIB:{lib}.lib");
+        }
+        for lib in ["libcmt", "libvcruntime", "libucrt"] {
+            println!("cargo:rustc-link-arg-bin=larp=/DEFAULTLIB:{lib}.lib");
+        }
     }
 }
