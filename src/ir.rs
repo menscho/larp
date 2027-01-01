@@ -10,6 +10,7 @@ pub mod build;
 pub mod eval;
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub mod jit;
+mod native;
 pub mod opt;
 pub mod wasm;
 pub mod x64;
