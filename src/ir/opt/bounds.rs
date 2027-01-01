@@ -5,13 +5,21 @@ use Bin::*;
 // everything. At a loop header keep only facts that survive every back edge.
 pub(super) fn bounds(m: &mut Module) {
     let mut high = vec![(0, u64::MAX); m.regs.len()];
+    let mut room = vec![(0, 0); m.regs.len()];
+    let mut uses = vec![0; m.regs.len()];
     let mut epoch = 0usize;
     for f in &mut m.funcs {
         epoch += 1;
         let ops = &mut f.ops;
         let mut edges = vec![None; ops.len()];
         let mut budget = 4 * ops.len();
+        let mut safe = vec![false; ops.len()];
         for (i, op) in ops.iter_mut().enumerate() {
+            inputs(op, |s| {
+                if let R(r) = s {
+                    uses[*r as usize] += 1;
+                }
+            });
             if let Some(t) = target(op) {
                 let t = *t as usize;
                 edges[t] = Some(if t < i && edges[t].is_none() && i - t < budget {
@@ -42,6 +50,7 @@ pub(super) fn bounds(m: &mut Module) {
                     for op in &mut ops[i..=end] {
                         for r in outputs(op) {
                             high[*r as usize].0 = 0;
+                            room[*r as usize].0 = 0;
                         }
                     }
                     if let Some((r, hi)) = limit {
@@ -51,6 +60,28 @@ pub(super) fn bounds(m: &mut Module) {
             }
             let op = &mut ops[i];
             let get = |s| upper(&high, epoch, s);
+            let available = match *op {
+                Op::Addr { at, data, .. } => {
+                    let n = if data {
+                        m.data.len()
+                    } else {
+                        m.storage as usize
+                    };
+                    (epoch, n.saturating_sub(at as usize) as u64)
+                }
+                Op::Set { s: R(r), .. } => room[r as usize],
+                Op::Load {
+                    ty,
+                    base: R(r),
+                    i: index,
+                    ..
+                } => {
+                    let (time, bytes) = room[r as usize];
+                    safe[i] = time == epoch && get(index) < bytes / size(ty);
+                    (0, 0)
+                }
+                _ => (0, 0),
+            };
             let max = match *op {
                 Op::Set { s, .. } => get(s),
                 Op::Bin { op, ty, a, b, .. } if !ty.float() => {
@@ -118,9 +149,16 @@ pub(super) fn bounds(m: &mut Module) {
                     _ => u64::MAX,
                 };
                 high[r as usize] = (epoch, max.min(cap));
+                room[r as usize] = available;
             }
         }
         super::simplify::compact(ops, &keep);
+        let mut k = 0;
+        safe.retain(|_| {
+            k += 1;
+            keep[k - 1]
+        });
+        select::select(ops, &mut m.regs, &safe, &uses);
     }
 }
 

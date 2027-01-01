@@ -4,6 +4,7 @@ use Src::{K, R};
 mod bounds;
 mod loops;
 mod reuse;
+mod select;
 mod simplify;
 
 pub fn optimize(m: &mut Module) {
