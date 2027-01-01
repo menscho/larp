@@ -551,10 +551,29 @@ impl<'a> Plain<'a> {
         self.b.mark(stop);
         Ok(())
     }
+    pub fn is_range(&self, n: &Node) -> bool {
+        matches!(n.call(), Ok(("call", [f, ..]))
+            if f.is("range") && self.builtin("range"))
+    }
     /// A new list with the values of a source.
     pub fn collect(&mut self, n: &'a Node<'a>) -> Result<Value> {
         let c = self.cell_at(n, "all");
+        if n.atom().is_ok() {
+            let v = self.load_at(n)?;
+            if let T::List(from) = v.t {
+                self.merge(c, self.of(from), "an element", n.span)?;
+                let list = self.empty(T::List(c), 0);
+                self.lib("_extend", &[list.clone(), v], n.span)?;
+                return Ok(list);
+            }
+        }
         let list = self.empty(T::List(c), 0);
+        if self.is_range(n) {
+            let [from, end, by] = self.range_of(&n.call()?.1[1..], n)?;
+            self.merge(c, T::Int, "an element", n.span)?;
+            let n = self.count_of(from, end, by);
+            self.reserve(&list, n)?;
+        }
         self.each(n, &mut |p, v| p.append(&list, v, n.span))?;
         Ok(list)
     }

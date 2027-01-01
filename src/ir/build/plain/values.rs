@@ -190,7 +190,7 @@ impl<'a> Plain<'a> {
             ("**", 2) => v(0)?.checked_pow(u32::try_from(v(1)?).ok()?)?,
             ("<<", 2) => {
                 let (a, b) = (v(0)?, v(1)?);
-                let by = (0..126).contains(&b).then(|| 1i128 << b)?;
+                let by = (0..127).contains(&b).then(|| 1i128 << b)?;
                 a.checked_mul(by)?
             }
             ("+", 2) => v(0)?.checked_add(v(1)?)?,
@@ -198,7 +198,7 @@ impl<'a> Plain<'a> {
             ("*", 2) => v(0)?.checked_mul(v(1)?)?,
             _ => return None,
         };
-        (r.unsigned_abs() < 1 << 126).then_some(r)
+        Some(r)
     }
     fn number(&self, v: i128, at: Span) -> Result<Value> {
         if let Ok(v) = i64::try_from(v) {
@@ -703,11 +703,7 @@ impl<'a> Plain<'a> {
             (T::Int | T::Bool, T::Int | T::Bool) => (op, I64, a.p[0], b.p[0]),
             (T::Nat, T::Nat) => (op, U64, a.p[0], b.p[0]),
             (T::Int | T::Nat | T::Wide | T::Bool | T::Float, T::Float)
-            | (T::Float, T::Int | T::Nat | T::Wide | T::Bool) => {
-                let x = self.coerce(&a, T::Float, at);
-                let y = self.coerce(&b, T::Float, at);
-                (op, F64, x.p[0], y.p[0])
-            }
+            | (T::Float, T::Int | T::Nat | T::Wide | T::Bool) => self.against(op, &a, &b, at)?,
             (T::Int, T::Nat) | (T::Nat, T::Int) => {
                 // A negative number is below every unsigned one.
                 let signed = if a.t == T::Int { a.p[0] } else { b.p[0] };
@@ -741,6 +737,36 @@ impl<'a> Plain<'a> {
                 (op, I64, r, zero)
             }
         })
+    }
+    /// Compare numbers of which at least one is a float. A large integer is
+    /// rounded first, so it is looked at again if the rounded one is equal.
+    fn against(&mut self, op: Bin, a: &Value, b: &Value, at: Span) -> Result<Test> {
+        let (x, y) = (self.coerce(a, T::Float, at), self.coerce(b, T::Float, at));
+        let t = (op, F64, x.p[0], y.p[0]);
+        let exact = |v: &Value| match (v.t, v.p[0]) {
+            (T::Bool, _) => true,
+            (T::Float, Src::K(k)) => f64::from_bits(k).abs() < (1u64 << 53) as f64,
+            (T::Int, Src::K(k)) => (k as i64).unsigned_abs() <= 1 << 53,
+            _ => false,
+        };
+        if (a.t, b.t) == (T::Float, T::Float) || exact(a) || exact(b) {
+            return Ok(t);
+        }
+        let d = self.b.bin(op, F64, t.2, t.3);
+        let (r, end) = (self.b.reg(Ty::Bool), self.b.label());
+        self.b.set(r, d);
+        self.b.branch(Bin::Ne, F64, t.2, t.3, true, end);
+        let first = a.t != T::Float;
+        let (whole, other) = if first { (a, b) } else { (b, a) };
+        let mut args = self.halves(whole);
+        args.push(other.clone());
+        let side = self.lib("_beside", &args, at)?.p[0];
+        let zero = Src::K(0);
+        let (x, y) = if first { (side, zero) } else { (zero, side) };
+        let d = self.b.bin(op, I64, x, y);
+        self.b.set(r, d);
+        self.b.mark(end);
+        Ok((Bin::Ne, Ty::Bool, Src::R(r), zero))
     }
     /// -1, 0 or 1 for values of a type that has an order.
     pub fn order(&mut self, a: &Value, b: &Value, at: Span) -> Result<Src> {
@@ -841,9 +867,7 @@ impl<'a> Plain<'a> {
                 (Bin::Ne, Ty::Bool, both, zero)
             }
             (Float, Int | Nat | Wide | Bool | Float) | (Int | Nat | Wide | Bool, Float) => {
-                let x = self.coerce(a, Float, at);
-                let y = self.coerce(b, Float, at);
-                (Bin::Eq, F64, x.p[0], y.p[0])
+                self.against(Bin::Eq, a, b, at)?
             }
             (Str, Str) | (Bytes, Bytes) => self.same_text(a, b),
             (List(_), List(_)) => {
@@ -1940,10 +1964,13 @@ impl<'a> Plain<'a> {
         if let T::Tuple(_) = base.t {
             let types = self.elements(base.t);
             let Some(k) = self.constant(i) else {
-                let list = self.list_of(&base, c.span)?;
-                let i = self.whole(i)?;
+                let (base, i) = (self.keep_over(&base, i), self.whole(i)?);
                 let len = Src::K(types.len() as u64);
                 let k = self.place_of(len, &i, n.span)?;
+                if types.iter().all(|t| *t == types[0]) {
+                    return Ok(self.pick_one(&base, types[0], k));
+                }
+                let list = self.list_of(&base, c.span)?;
                 return Ok(self.element(&list, k));
             };
             let k = if k < 0 { k + types.len() as i128 } else { k };
@@ -1962,6 +1989,23 @@ impl<'a> Plain<'a> {
         let base = self.keep_over(&base, i);
         let i = self.expr(i)?;
         self.item(&base, &i, n.span)
+    }
+    /// An element of a tuple whose elements have one type, by way of storage
+    /// that the next such access uses again.
+    fn pick_one(&mut self, v: &Value, t: T, k: Src) -> Value {
+        let at = self.scratch(v.p.len());
+        let data = self.word(at.into());
+        for (i, x) in v.p.iter().enumerate() {
+            self.store_word(data, i as u64, *x);
+        }
+        let types = self.parts(t);
+        let first = self.b.bin(Bin::Mul, U64, k, Src::K(types.len() as u64));
+        let mut p = Vec::new();
+        for (i, ty) in types.into_iter().enumerate() {
+            let at = self.b.bin(Bin::Add, U64, first, Src::K(i as u64));
+            p.push(self.load_word(ty, data, at));
+        }
+        Value { t, p }
     }
     /// The element of a container at an index or a key.
     pub fn item(&mut self, c: &Value, i: &Value, at: Span) -> Result<Value> {
@@ -2251,6 +2295,42 @@ impl<'a> Plain<'a> {
     pub fn part_of(&mut self, list: &Value, lo: Src, hi: Src, at: Span) -> Result<Value> {
         let [lo, hi] = [lo, hi].map(|p| Value::new(T::Int, &[p]));
         self.lib("_part", &[list.clone(), lo, hi], at)
+    }
+    /// `c[from:to:step] = [x] * m` without the list on the right.
+    pub fn fill_slice(&mut self, target: &'a Node<'a>, value: &'a Node<'a>) -> Result<bool> {
+        let Ok(("slice", [c, from, to, step])) = target.call() else {
+            return Ok(false);
+        };
+        let Ok(("*", [list, count])) = value.call() else {
+            return Ok(false);
+        };
+        let Ok(("list", [x])) = list.call() else {
+            return Ok(false);
+        };
+        if step.is("_") || step.is("1") || matches!(x.call(), Ok(("*", [_]))) {
+            return Ok(false);
+        }
+        let x = self.expr(x)?;
+        let x = self.keep(&x);
+        let m = self.load_at(count)?;
+        let m = self.as_int(&m, count.span)?.p[0];
+        let m = self.b.bin(Bin::Max, I64, m, Src::K(0));
+        let at = target.span;
+        let c = self.load_at(c)?;
+        let T::List(cell) = c.t else {
+            return if c.t == T::Any {
+                Ok(true)
+            } else {
+                self.wrong(at, "a list", c.t)
+            };
+        };
+        self.merge(cell, x.t, "an element", at)?;
+        let x = self.coerce(&x, self.of(cell), at);
+        let len = self.length(&c);
+        let [a, by, n] = self.steps(len, from, to, step)?;
+        self.check(Bin::Eq, U64, n.p[0], m, "R_VALUE", at);
+        self.lib("_paint", &[c, a, by, n, x], at)?;
+        Ok(true)
     }
     pub fn set_slice(
         &mut self,

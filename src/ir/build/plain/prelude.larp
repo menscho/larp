@@ -107,19 +107,24 @@ def _repeat(s, k):
             i += 1
     return _like(s, p, n * k)
 
+# Copies double until a block fills the nearest cache.
 def _repeat_list(xs, k):
     r = xs[0:0]
     n = len(xs)
     if k <= 0 or n == 0: return r
     _small(n, k)
     _reserve(r, n * k)
-    i = 0
-    while i < k:
-        j = 0
-        while j < n:
-            r.append(xs[j])
-            j += 1
-        i += 1
+    p = _word(_head(r))
+    size = n * _size(xs)
+    _copy(_word(_head(xs)), size, p)
+    have = size
+    most = k * size
+    while have < most:
+        if size < 16384: size = have
+        m = min(size, most - have)
+        _copy(p, m, p + have)
+        have += m
+    _setlen(r, n * k)
     return r
 
 def _joined(a, b):
@@ -127,9 +132,16 @@ def _joined(a, b):
     _extend(r, b)
     return r
 
+# The source can be the list itself, so its length and address come from
+# before and after the room is made.
 def _extend(a, b):
     n = len(b)
     _reserve(a, len(a) + n)
+    if _alike(a, b):
+        size = _size(a)
+        _copy(_word(_head(b)), n * size, _word(_head(a)) + len(a) * size)
+        _setlen(a, len(a) + n)
+        return
     i = 0
     while i < n:
         a.append(b[i])
@@ -137,12 +149,15 @@ def _extend(a, b):
 
 def _part(xs, a, b):
     r = _new(xs)
-    if a < b:
-        _reserve(r, b - a)
-        while a < b:
-            r.append(xs[a])
-            a += 1
+    if a < b: _extend_part(r, xs, a, b)
     return r
+
+def _extend_part(r, xs, a, b):
+    if a >= b: return
+    size = _size(xs)
+    _reserve(r, len(r) + b - a)
+    _copy(_word(_head(xs)) + a * size, (b - a) * size, _word(_head(r)) + len(r) * size)
+    _setlen(r, len(r) + b - a)
 
 # The first index and the number of elements of a slice with a step.
 def _stride(n, low, a, high, b, step):
@@ -183,6 +198,20 @@ def _store(xs, a, step, ys):
     for y in ys:
         xs[a] = y
         a += step
+
+# One value at every step.
+def _paint(xs, a, step, k, x):
+    if _size(xs) == 1:
+        p = _word(_head(xs)) + a
+        while k > 0:
+            _setbyte(p, _raw(x))
+            p += step
+            k -= 1
+        return
+    while k > 0:
+        xs[a] = x
+        a += step
+        k -= 1
 
 def _splice(xs, a, b, ys):
     b = max(a, b)
@@ -267,56 +296,103 @@ def _chars(s):
         i += 1
     return r
 
-# A stable merge sort of positions.
+# Whether one element belongs before another that has the same rank.
+def _ahead(xs, e, f, down):
+    if _ranked(xs): return False
+    if down: return xs[f] < xs[e]
+    return xs[e] < xs[f]
+
+# A stable merge sort of positions. Each comes with a number that decides most
+# comparisons, so the elements themselves are rarely read.
 def _order(xs, down):
     n = len(xs)
-    a = []
-    _reserve(a, n)
+    r = []
+    _reserve(r, n)
+    top = _static(8)
+    a = _alloc(16 * n)
+    b = _alloc(16 * n)
+    flip = 0
+    if down: flip = -1
     i = 0
+    p = a
     while i < n:
-        a.append(i)
+        _setword(p, _rank(xs[i]) ^ flip)
+        _setword(p + 8, i)
+        p += 16
         i += 1
-    b = a[0:n]
-    w = 1
-    while w < n:
+    lo = 0
+    while lo < n:
+        hi = min(lo + 8, n)
+        i = lo + 1
+        while i < hi:
+            p = a + 16 * i
+            x = _word(p)
+            e = _word(p + 8)
+            j = i
+            while j > lo:
+                y = _word(p - 16)
+                if y < x: break
+                if y == x and not _ahead(xs, e, _word(p - 8), down): break
+                _setword(p, y)
+                _setword(p + 8, _word(p - 8))
+                p -= 16
+                j -= 1
+            _setword(p, x)
+            _setword(p + 8, e)
+            i += 1
+        lo = hi
+    w = 128
+    end = 16 * n
+    while w < end:
         lo = 0
-        while lo < n:
-            mid = min(lo + w, n)
-            hi = min(lo + 2 * w, n)
-            i = lo
-            j = mid
-            k = lo
-            while i < mid and j < hi:
-                if down: right = xs[a[i]] < xs[a[j]]
-                else: right = xs[a[j]] < xs[a[i]]
-                if right:
-                    b[k] = a[j]
-                    j += 1
-                else:
-                    b[k] = a[i]
-                    i += 1
-                k += 1
-            while i < mid:
-                b[k] = a[i]
-                i += 1
-                k += 1
-            while j < hi:
-                b[k] = a[j]
-                j += 1
-                k += 1
+        while lo < end:
+            mid = min(lo + w, end)
+            hi = min(lo + 2 * w, end)
+            _merge_runs(xs, a + lo, a + mid, a + hi, b + lo, down)
             lo = hi
         t = a
         a = b
         b = t
         w = 2 * w
-    return a
+    _setlen(r, n)
+    i = 0
+    while i < n:
+        r[i] = _word(a + 16 * i + 8)
+        i += 1
+    _setstatic(8, top)
+    return r
+
+def _merge_runs(xs, p, mid, hi, to, down):
+    q = mid
+    if p < mid and q < hi:
+        x = _word(p)
+        y = _word(q)
+        while True:
+            if y < x or y == x and _ahead(xs, _word(q + 8), _word(p + 8), down):
+                _setword(to, y)
+                _setword(to + 8, _word(q + 8))
+                to += 16
+                q += 16
+                if q >= hi: break
+                y = _word(q)
+            else:
+                _setword(to, x)
+                _setword(to + 8, _word(p + 8))
+                to += 16
+                p += 16
+                if p >= mid: break
+                x = _word(p)
+    _copy(p, mid - p, to)
+    _copy(q, hi - q, to + mid - p)
 
 def _arrange(xs, order):
+    top = _static(8)
     old = xs[0:len(xs)]
     i = 0
     for k in order:
         xs[i] = old[k]
         i += 1
+    _setstatic(8, top)
 
 def _heap_up(h, i):
     x = h[i]
@@ -378,10 +454,12 @@ def _hash_float(x):
     return _hash_int(_signed(_bits(x + 0.0)))
 
 def _find_key(d, k):
+    if len(_index(d)) == 0: return -1
+    return _find_hash(d, k, _hash(k))
+
+def _find_hash(d, k, h):
     ix = _index(d)
     m = len(ix) - 1
-    if m < 0: return -1
-    h = _hash(k)
     i = h & m
     while True:
         e = ix[i] - 1
@@ -390,10 +468,11 @@ def _find_key(d, k):
         i = (i + 1) & m
 
 def _slot(d, k):
-    e = _find_key(d, k)
-    if e >= 0: return e
-    if (len(_hashes(d)) + 1) * 3 > len(_index(d)) * 2: _rehash(d)
     h = _hash(k)
+    if len(_index(d)) > 0:
+        e = _find_hash(d, k, h)
+        if e >= 0: return e
+    if (len(_hashes(d)) + 1) * 3 > len(_index(d)) * 2: _rehash(d)
     _keys(d).append(k)
     _hashes(d).append(h)
     _blank(d)
@@ -429,9 +508,29 @@ def _rehash(d):
         _enter(d, hs[i], i + 1)
         i += 1
 
+# The index keeps no trace of a removed entry. Entries behind the gap move up
+# if they are still found from where their hash points.
 def _forget(d, e):
-    _hashes(d)[e] = -1
+    ix = _index(d)
+    hs = _hashes(d)
+    m = len(ix) - 1
+    i = hs[e] & m
+    while ix[i] != e + 1: i = (i + 1) & m
+    j = i
+    while True:
+        j = (j + 1) & m
+        f = ix[j]
+        if f == 0: break
+        if (j - hs[f - 1]) & m >= (j - i) & m:
+            ix[i] = f
+            i = j
+    ix[i] = 0
+    hs[e] = -1
     _setlive(d, _live(d) - 1)
+    n = len(hs)
+    if e == n - 1:
+        while n > 0 and hs[n - 1] < 0: n -= 1
+        _cut(d, n)
 
 def _clear(d):
     _cut(d, 0)
@@ -445,6 +544,7 @@ def _last_entry(d):
 
 def _live_keys(d):
     r = []
+    _reserve(r, len(d))
     for k in d: r.append(k)
     return r
 
@@ -482,7 +582,6 @@ def _both_sets(r, a, b):
     if len(b) > len(a): _keep_set(r, a, b, True)
     else: _keep_set(r, b, a, True)
 
-# Texts.
 def _compare(a, b):
     n = len(a)
     m = len(b)
@@ -490,6 +589,14 @@ def _compare(a, b):
     p = _ptr(a)
     q = _ptr(b)
     i = 0
+    while i + 8 <= k:
+        x = _word(p + i)
+        y = _word(q + i)
+        if x != y:
+            i += _low_byte(x ^ y)
+            k = i + 1
+            break
+        i += 8
     while i < k:
         x = _byte(p + i)
         y = _byte(q + i)
@@ -500,6 +607,24 @@ def _compare(a, b):
     if n < m: return -1
     if n > m: return 1
     return 0
+
+# The first eight bytes of a text as a number that orders like the text.
+def _rank_text(s):
+    n = len(s)
+    p = _ptr(s)
+    if n >= 8:
+        x = _word(p)
+        x = (x & 71777214294589695) << 8 | (x >> 8) & 71777214294589695
+        x = (x & 281470681808895) << 16 | (x >> 16) & 281470681808895
+        x = x << 32 | (x >> 32) & 4294967295
+    else:
+        x = 0
+        i = 0
+        while i < 8:
+            x = x << 8
+            if i < n: x = x | _byte(p + i)
+            i += 1
+    return x ^ -9223372036854775807 - 1
 
 def _compare_lists(a, b):
     n = len(a)
@@ -1332,6 +1457,25 @@ def _wide_float(a, x):
     v = float(a) * scale
     if minus: return -v
     return v
+
+# The order of an integer and a float that it rounds to.
+def _beside(a, x, y):
+    if y >= 170141183460469231731687303715884105728.0: return -1
+    h = _trunc(y * 5.421010862427522e-20)
+    r = y - float(h) * 18446744073709551616.0
+    minus = r < 0.0
+    if minus: r = -r
+    u = _bits(0)
+    if r >= 9223372036854775808.0:
+        u = _bits(1) << 63
+        r -= 9223372036854775808.0
+    u = u + _bits(_trunc(r))
+    if minus:
+        u = _bits(0) - u
+        h -= 1
+    if x != h: return 1 if x > h else -1
+    if a != u: return 1 if a > u else -1
+    return 0
 
 def _wide_text(a, x):
     minus = x < 0

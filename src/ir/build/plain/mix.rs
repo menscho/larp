@@ -374,6 +374,22 @@ impl<'a> Plain<'a> {
         })?;
         self.joined(w, at)
     }
+    /// Run code for two numbers that are not rounded to a common kind.
+    fn compared(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        want: Option<T>,
+        at: Span,
+        f: Both<'_, 'a>,
+    ) -> Result<Value> {
+        if (self.mask(a.t) | self.mask(b.t)) & FLOAT == 0 {
+            return self.numbers(a, b, want, at, f);
+        }
+        self.cases(a, want, "R_TYPE", at, &mut |p, x| {
+            p.cases(b, want, "R_TYPE", at, &mut |p, y| f(p, x, y))
+        })
+    }
 
     // Operations.
     pub fn mixed_float(&mut self, v: &Value, at: Span) -> Value {
@@ -444,7 +460,7 @@ impl<'a> Plain<'a> {
         f: Both<'_, 'a>,
     ) -> Result<Value> {
         if self.numeric(a.t) && self.numeric(b.t) {
-            return self.numbers(a, b, want, at, f);
+            return self.compared(a, b, want, at, f);
         }
         if self.mask(a.t) & self.mask(b.t) == 0 {
             return self.no_order(a, b, at);
@@ -472,7 +488,7 @@ impl<'a> Plain<'a> {
                 Ok(p.bool(t))
             };
             let r = if g == NUMBER {
-                self.numbers(&x, &y, Some(T::Bool), at, &mut f)?
+                self.compared(&x, &y, Some(T::Bool), at, &mut f)?
             } else {
                 f(self, &x, &y)?
             };
@@ -525,12 +541,7 @@ impl<'a> Plain<'a> {
     }
     pub fn mixed_hash(&mut self, v: &Value, at: Span) -> Result<Src> {
         let r = self.cases(v, Some(T::Int), "R_TYPE", at, &mut |p, x| {
-            let h = match x.t {
-                // A whole float is the same key as the int.
-                T::Float => p.lib("_hash_float", std::slice::from_ref(x), at)?.p[0],
-                _ => p.hash(x, at)?,
-            };
-            Ok(Value::new(T::Int, &[h]))
+            Ok(Value::new(T::Int, &[p.hash(x, at)?]))
         })?;
         Ok(r.p[0])
     }

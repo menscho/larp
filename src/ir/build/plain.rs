@@ -246,6 +246,7 @@ struct Plain<'a> {
     /// Storage for defaults and for results of cached functions.
     defaults: HashMap<usize, u32>,
     storage: u32,
+    scratch: (u32, usize),
     new_calls: BTreeSet<(usize, usize)>,
     me: usize,
     vars: Vec<Var>,
@@ -320,6 +321,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         homes: HashMap::default(),
         defaults: HashMap::default(),
         storage: 0,
+        scratch: (0, 0),
         new_calls: BTreeSet::new(),
         me: 0,
         vars: Vec::new(),
@@ -700,6 +702,7 @@ impl<'a> Plain<'a> {
             at::FREE
         };
         (self.places, self.storage) = (0, first);
+        self.scratch = (0, 0);
         self.homes.clear();
         self.bound.clear();
         self.flags.clear();
@@ -1133,6 +1136,16 @@ impl<'a> Plain<'a> {
         let at = at as u32;
         self.b.ops.push(Op::Addr { d, at, data: false });
         Src::R(d)
+    }
+    /// Words in storage for a moment, always the same ones.
+    fn scratch(&mut self, n: usize) -> u32 {
+        let (at, room) = self.scratch;
+        if n <= room {
+            return at;
+        }
+        self.scratch = (self.storage, n);
+        self.storage += 8 * n as u32;
+        self.scratch.0
     }
     fn get_static(&mut self, at: u64) -> Src {
         let base = self.word(at);
@@ -1608,6 +1621,7 @@ impl<'a> Plain<'a> {
         let span = n.span;
         match (op, args) {
             ("=", [target, value]) if self.rename(target, value) => {}
+            ("=", [target, value]) if self.fill_slice(target, value)? => {}
             ("=", [targets @ .., value]) => {
                 let v = self.expr(value)?;
                 let many = targets.len() > 1 || targets[0].list().is_ok();

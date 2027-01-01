@@ -1,0 +1,54 @@
+# Lists that are built, copied and sorted in one go.
+words = ["pear", "apple", "fig", "applesauce", "apple pie", "", "banana", "fig tree", "apple", "zebra crossing", "zebra", "applesauce2"]
+print(sorted(words), sorted(words, reverse=True))
+rows = [(i * 7919 % 13, words[i % 12]) for i in range(40)]
+print(sorted(rows))
+print(sorted(rows, key=lambda r: r[0]))
+print(sorted(rows, key=lambda r: -r[0], reverse=True))
+print(sorted(rows, key=lambda r: r[1], reverse=True))
+numbers = [(i * 7919 + 13) % 101 - 50 for i in range(100)]
+numbers.sort()
+print(numbers[:10], numbers[-10:], sorted([0.5, -1.0, 2.25, -0.0, 0.0, 1e300, -1e300], reverse=True))
+# What was sorted before leaves garbage that new objects must not see.
+d = {}
+for w in words: d[w] = len(w)
+print(d, [0] * 9, [[]] * 2, [False] * 5)
+flags = [True] * 30
+flags[4::2] = [False] * 13
+flags[9:30:3] = [False] * 7
+print(flags)
+steps = list(range(20))
+steps[1::4] = [-1] * 5
+print(steps, steps[3:11], steps[::-3])
+try:
+    steps[0::3] = [5] * 4
+except ValueError:
+    print("size")
+for n in [0, 1, 2, 7]:
+    print([1, 2, 3] * n, [(1, "a")] * n, [None] * n)
+long = [1, 2, 3] * 3001
+print(len(long), sum(long), long[9000:])
+steps.extend(steps)
+print(steps, len(range(3, 20, 4)), len(range(5, 0, -2)), len(range(5, 0)))
+mixed = [1]
+mixed.extend([2.5, 3])
+print(mixed)
+# Removal closes the gap in the index.
+d = {i * 16: i for i in range(50)}
+for i in range(0, 50, 3): del d[i * 16]
+print(d, [i for i in range(50) if i * 16 in d])
+for i in range(49, 20, -1): d.pop(i * 16, None)
+d[800] = 1
+d[336] = 2
+print(d, 320 in d, 800 in d, list(d))
+counts = {}
+for i in range(3000):
+    counts[i % 97] = counts.get(i % 97, 0) + 1
+    if i % 5 == 0: del counts[i % 97]
+print(len(counts), sum(counts.values()), sorted(counts.items())[:5])
+which = [(3, 4, 5)[i % 3] + ("a", "bb")[i % 2].count("b") for i in range(7)]
+print(which, [(1, -1)[i] for i in range(-2, 2)])
+try:
+    print((1, 2)[len(which)])
+except IndexError:
+    print("index")

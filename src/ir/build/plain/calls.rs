@@ -985,6 +985,12 @@ impl<'a> Plain<'a> {
             }
             ("min" | "max" | "sum" | "any" | "all", _) => self.reduce(name, args, n),
             ("range" | "zip" | "map" | "filter" | "enumerate" | "reversed", _) => self.collect(n),
+            ("len", [x]) if self.is_range(x) => {
+                let (_, ends) = x.call()?;
+                let [from, end, by] = self.range_of(&ends[1..], x)?;
+                let n = self.count_of(from, end, by);
+                Ok(Value::new(T::Int, &[n]))
+            }
             ("sorted", [x]) => {
                 let list = self.collect(x)?;
                 self.sort(&list, take(&named, "key"), take(&named, "reverse"), n)?;
@@ -1915,6 +1921,9 @@ impl<'a> Plain<'a> {
             }
             ("partition" | "rpartition", [x]) => {
                 let x = self.word_arg(v, x)?;
+                if x.t != T::Any {
+                    self.check(Bin::Ne, U64, x.p[1], Src::K(0), "R_VALUE", at);
+                }
                 self.lib("_partition", &[s, x, flag(name == "rpartition")], at)?
             }
             ("lower" | "casefold", []) => self.lib("_case", &[s, Self::int(0)], at)?,
@@ -2473,6 +2482,23 @@ impl<'a> Plain<'a> {
                 let size = self.stride(self.of(c)).0;
                 int(Src::K(size))
             }
+            "_alike" => Ok(flag(match (v[0].t, v[1].t) {
+                (T::List(a), T::List(b)) => self.alike(self.of(a), self.of(b)),
+                _ => false,
+            })),
+            "_raw" => int(a(0)),
+            "_rank" => int(self.rank(&v[0], at)?),
+            "_ranked" => {
+                let T::List(c) = v[0].t else { unreachable!() };
+                let t = self.of(c);
+                Ok(flag(matches!(t, T::Bool | T::Int | T::Nat | T::Float)))
+            }
+            "_low_byte" => {
+                let d = self.b.reg(U64);
+                let (op, ty, a) = (Un::Ctz, U64, a(0));
+                self.b.ops.push(Op::Un { op, ty, d, a });
+                int(self.b.bin(Bin::Shr, U64, Src::R(d), Src::K(3)))
+            }
             "_keys" => Ok(self.column(&v[0], 0)),
             "_vals" => Ok(self.column(&v[0], 1)),
             "_hashes" => Ok(self.column(&v[0], 2)),
@@ -2565,6 +2591,50 @@ impl<'a> Plain<'a> {
             _ => Err(at.err("E_NAME", format!("unknown function '{name}'"))),
         }
     }
+    /// Whether values of two types look the same in storage.
+    fn alike(&self, a: T, b: T) -> bool {
+        match (a, b) {
+            (T::Tuple(_), T::Tuple(_)) => {
+                let (x, y) = (self.elements(a), self.elements(b));
+                x.len() == y.len() && x.into_iter().zip(y).all(|(x, y)| self.alike(x, y))
+            }
+            _ => a == b && a != T::Any,
+        }
+    }
+    /// A number that orders like the value where two numbers differ. What has
+    /// no such number gets zero.
+    fn rank(&mut self, v: &Value, at: Span) -> Result<Src> {
+        let top = Src::K(1 << 63);
+        Ok(match v.t {
+            T::Bool | T::Int => v.p[0],
+            T::Nat => self.b.bin(Bin::Xor, U64, v.p[0], top),
+            T::Wide => v.p[1],
+            T::Float => {
+                // Both zeros are equal, and every NaN comes last.
+                let x = self.b.bin(Bin::Add, Ty::F(64), v.p[0], Src::K(0));
+                let bits = self.bits(I64, x);
+                let sign = self.b.bin(Bin::Shr, I64, bits, Src::K(63));
+                let low = self.b.bin(Bin::And, I64, sign, Src::K(i64::MAX as u64));
+                let r = self.b.bin(Bin::Xor, I64, bits, low);
+                let d = self.b.reg(I64);
+                let end = self.b.label();
+                self.b.set(d, r);
+                self.b.branch(Bin::Eq, Ty::F(64), x, x, true, end);
+                self.b.set(d, Src::K(i64::MAX as u64));
+                self.b.mark(end);
+                Src::R(d)
+            }
+            T::Str | T::Bytes => self.lib("_rank_text", std::slice::from_ref(v), at)?.p[0],
+            T::Tuple(_) => match self.elements(v.t).first() {
+                Some(&t) => {
+                    let n = self.parts(t).len();
+                    self.rank(&Value::new(t, &cut(v, 0, n)), at)?
+                }
+                None => Src::K(0),
+            },
+            _ => Src::K(0),
+        })
+    }
     /// The value that a missing key gets.
     fn blank(&mut self, t: T) -> Value {
         match t {
@@ -2590,12 +2660,8 @@ impl<'a> Plain<'a> {
                 self.hash(&Value::new(T::Int, &[mix]), at)?
             }
             T::Float => {
-                // Both zeros are the same key.
-                let x = self.b.bin(Bin::Add, F64, v.p[0], Src::K(0));
-                let p = self.alloc(Src::K(8));
-                self.b.store(F64, p, Src::K(0), x);
-                let bits = self.load_word(U64, p, Src::K(0));
-                self.lib("_hash_int", &[Value::new(T::Int, &[bits])], at)?.p[0]
+                // A whole float is the same key as the int.
+                self.lib("_hash_float", std::slice::from_ref(v), at)?.p[0]
             }
             T::Str | T::Bytes => self.lib("_hash_text", std::slice::from_ref(v), at)?.p[0],
             T::Row(_) => {

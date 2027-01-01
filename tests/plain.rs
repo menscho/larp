@@ -71,6 +71,14 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/keys.larp"),
             include_str!("plain/keys.txt"),
         ),
+        (
+            include_str!("plain/numbers.larp"),
+            include_str!("plain/numbers.txt"),
+        ),
+        (
+            include_str!("plain/bulk.larp"),
+            include_str!("plain/bulk.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }
