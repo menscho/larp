@@ -83,3 +83,13 @@ fn json_bytes() {
         b"true false\n\"a\\u0000\"18446744073709551615\n",
     );
 }
+
+#[test]
+fn xpress_round_trip() {
+    run(
+        r#"(buf b u8 256)(buf c u8 512)(map x b 77)
+        (let n (compress b c))(wipe b)
+        (print (decompress (slice c 0 n) b))(print (sum b))"#,
+        b"256\n19712\n",
+    );
+}

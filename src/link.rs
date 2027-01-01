@@ -168,6 +168,8 @@ fn library(name: &str) -> Option<&'static str> {
         | "FindNextFileW"
         | "FindClose"
         | "GetCommandLineW" => "KERNEL32.dll",
+        "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
+        | "CloseCompressor" | "CloseDecompressor" => "cabinet.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,
     })

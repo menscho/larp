@@ -19,6 +19,7 @@ services! {
     JsonGet => "win_json_get",
     JsonQuote => "win_json_quote",
     JsonUnquote => "win_json_unquote",
+    Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
     DirCreate => "win_dir_create",
@@ -59,6 +60,21 @@ impl<'a> Builder<'a> {
             ("json_valid", [src]) => {
                 let a = self.buffer(src)?;
                 return self.service(Sys::JsonValid, &[a.base, a.len], Ty::Bool);
+            }
+            ("compress" | "decompress", [src, dst]) => {
+                let a = self.buffer(src)?;
+                let b = self.buffer(dst)?;
+                return self.service(
+                    Sys::Pack,
+                    &[
+                        Src::K((op == "decompress").into()),
+                        a.base,
+                        a.len,
+                        b.base,
+                        b.len,
+                    ],
+                    U64,
+                );
             }
             ("dir_create", [path]) => {
                 let p = self.buffer(path)?;

@@ -1,7 +1,17 @@
 /* Windows SDK services, linked by reachable section. */
 #define L_WINSDK
 #define L_FILES
+#define L_PACK
 #include "../runtime.c"
+/* The MinGW compression header omits dllimport. */
+#include <compressapi.h>
+#define IMPORT(f) OS __typeof__(f) f
+IMPORT(CreateCompressor);
+IMPORT(CreateDecompressor);
+IMPORT(Compress);
+IMPORT(Decompress);
+IMPORT(CloseCompressor);
+IMPORT(CloseDecompressor);
 #include "../services.c"
 #define L_JSON
 #include "../text.c"
@@ -18,6 +28,10 @@ uint64_t win_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap
 }
 uint64_t win_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
     return l_unquote(p,n,out,cap);
+}
+
+uint64_t win_pack(int unpack, const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_pack(unpack,p,n,out,cap);
 }
 
 uint64_t win_file_read(const uint8_t *p, uint64_t n, uint8_t *dst, uint64_t cap) {
