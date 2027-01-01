@@ -148,7 +148,7 @@ fn stops(op: &Op) -> bool {
 }
 
 /// Write a result directly into the variable that receives it next.
-fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) {
+fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) -> Vec<u8> {
     let mut uses = vec![0u8; names];
     let mut marked = vec![false; ops.len() + 1];
     for op in ops.iter() {
@@ -176,9 +176,199 @@ fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) {
         }
         ops[k] = Op::Set { d, s: Src::R(d) };
     }
+    uses
 }
 
+/// A product plus a displacement in one instruction. Only consume a
+/// temporary with one definition and one use inside this block.
+fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32, bool)> {
+    let [
+        Op::Bin {
+            op: Bin::Mul,
+            ty,
+            d: tmp,
+            a,
+            b,
+        },
+        Op::Bin {
+            op: Bin::Add,
+            ty: out,
+            d,
+            a: Src::R(r),
+            b: Src::K(k),
+        },
+        ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if tmp != r || ty != out || !matches!(ty, Ty::U(32 | 64) | Ty::I(64)) || !single(*tmp) {
+        return None;
+    }
+    let (x, factor) = match (a, b) {
+        (x, Src::K(k)) | (Src::K(k), x) => (*x, *k),
+        _ => return None,
+    };
+    if !matches!(factor, 2 | 3 | 5 | 9) {
+        return None;
+    }
+    Some((
+        *d,
+        x,
+        (factor - 1).trailing_zeros() as u8,
+        i32::try_from(*k as i64).ok()?,
+        ty.bits() == 64,
+    ))
+}
+
+enum Arm {
+    Shift(Src, u8),
+    Lea(Src, u8, i32),
+    Copy(Src),
+}
+impl Arm {
+    fn parse(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Self)> {
+        let ops = match ops {
+            [rest @ .., Op::Set { d, s: Src::R(r) }] if d == r => rest,
+            _ => ops,
+        };
+        match ops {
+            [
+                Op::Bin {
+                    op: Bin::Shr,
+                    ty: Ty::U(64),
+                    d,
+                    a,
+                    b: Src::K(n @ 1..=63),
+                },
+            ] => Some((*d, Self::Shift(*a, *n as u8))),
+            [Op::Set { d, s }] => Some((*d, Self::Copy(*s))),
+            [_, _] => {
+                let (d, x, scale, off, true) = scaled(ops, single)? else {
+                    return None;
+                };
+                Some((d, Self::Lea(x, scale, off)))
+            }
+            _ => None,
+        }
+    }
+}
 impl Gen<'_> {
+    // A branch around a single increment. Unsigned comparisons can
+    // feed carry straight to the addition.
+    fn increment(&mut self, branch: &Op, add: &Op) -> bool {
+        let Op::Branch {
+            op, ty, a, b, when, ..
+        } = *branch
+        else {
+            return false;
+        };
+        let Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64) | Ty::I(64),
+            d,
+            a: Src::R(r),
+            b: Src::K(1),
+        } = *add
+        else {
+            return false;
+        };
+        if r != d || ty.float() {
+            return false;
+        }
+        let Loc::R(t) = self.at(d) else { return false };
+        let c = if matches!(ty, Ty::U(_))
+            && matches!((op, when), (Bin::Gt, false) | (Bin::Le, true))
+            && matches!(b, Src::R(_))
+        {
+            self.compare(Bin::Lt, ty, b, a)
+        } else {
+            self.compare(op, ty, a, b) ^ u8::from(when)
+        };
+        if c == cc::B {
+            self.a.alu_imm(true, Alu::Adc, Rm::Reg(t), 0);
+        } else {
+            self.a.lea(true, RAX, Rm::Mem(t, None, 1));
+            self.a.cmov(c, t, Rm::Reg(RAX));
+        }
+        true
+    }
+
+    fn arm(&mut self, arm: Arm, t: u8) {
+        match arm {
+            Arm::Copy(x) => self.load(t, self.src(x)),
+            Arm::Lea(x, scale, off) => {
+                let x = self.int(x, t);
+                self.a.lea(true, t, Rm::Mem(x, Some((x, scale)), off));
+            }
+            Arm::Shift(x, n) => {
+                self.load(t, self.src(x));
+                self.a.shift(true, Shift::Shr, t, Some(n));
+            }
+        }
+    }
+
+    // Both arms read their inputs at the branch. Compute into scratch
+    // registers so neither arm can overwrite the other's inputs.
+    fn select(
+        &mut self,
+        ops: &[Op],
+        k: usize,
+        incoming: &[u8],
+        uses: &[u8],
+        dead: &[bool],
+    ) -> Option<usize> {
+        let Op::Branch {
+            op,
+            ty,
+            a,
+            b,
+            when,
+            to,
+        } = ops[k]
+        else {
+            return None;
+        };
+        let alt = to as usize;
+        if ty.float() || alt < k + 3 || alt > k + 5 || incoming[alt] != 1 {
+            return None;
+        }
+        let Op::Jump { to } = ops[alt - 1] else {
+            return None;
+        };
+        let end = to as usize;
+        if end <= alt
+            || end > alt + 3
+            || incoming[k + 1..alt]
+                .iter()
+                .chain(&incoming[alt + 1..end])
+                .any(|i| *i != 0)
+        {
+            return None;
+        }
+        let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+        let (d, left) = Arm::parse(&ops[k + 1..alt - 1], &single)?;
+        let (r, right) = Arm::parse(&ops[alt..end], single)?;
+        if dead[k + 1]
+            || dead[alt]
+            || d != r
+            || self.m.regs[d as usize].float()
+            || !matches!(self.at(d), Loc::R(_) | Loc::S(_))
+        {
+            return None;
+        }
+        // Integer compares with a register on the left need at most rcx.
+        if !matches!(self.src(a), Loc::R(_)) {
+            return None;
+        }
+        self.arm(left, RAX);
+        self.arm(right, RDX);
+        let c = self.compare(op, ty, a, b);
+        self.a.cmov(c ^ u8::from(!when), RAX, Rm::Reg(RDX));
+        self.done(d, RAX);
+        Some(end)
+    }
+
     fn symbol(&mut self, name: &'static str) -> u32 {
         let at = self
             .symbols
@@ -496,7 +686,7 @@ impl Gen<'_> {
                     self.load(t, l);
                     self.a.shift(whole, shift, t, None);
                 }
-                if op == Bin::Shl && !wide {
+                if op == Bin::Shl && !wide && (bits < 32 || signed) {
                     self.a.extend(t, Rm::Reg(t), bits, signed);
                 }
                 return self.done(d, t);
@@ -528,7 +718,7 @@ impl Gen<'_> {
         }
         // Bitwise results of canonical operands are canonical already.
         let logic = matches!(op, Bin::And | Bin::Or | Bin::Xor);
-        let whole = wide || logic;
+        let whole = wide || logic && signed;
         let t = self.out(d);
         let imm = self.small(b);
         let x = self.src(a);
@@ -568,7 +758,8 @@ impl Gen<'_> {
                     _ => None,
                 };
                 // Update a frame slot in place.
-                if let (Some(alu), Loc::S(_), true) = (alu, x, whole && self.at(d) == x) {
+                if let (Some(alu), Loc::S(_), true) = (alu, x, (whole || logic) && self.at(d) == x)
+                {
                     let place = self.rm(x);
                     if let Some(k) = imm {
                         self.a.alu_imm(true, alu, place, k);
@@ -602,13 +793,13 @@ impl Gen<'_> {
                         None => self.a.imul(whole, t, y),
                     }
                 }
-                if !whole && (bits < 32 || signed) {
+                if !whole && !logic && (bits < 32 || signed) {
                     self.a.extend(t, Rm::Reg(t), bits, signed);
                 }
                 return self.done(d, t);
             }
         }
-        if !whole && (bits < 32 || signed) {
+        if !whole && !logic && (bits < 32 || signed) {
             self.a.extend(t, Rm::Reg(t), bits, signed);
         }
         self.done(d, t);
@@ -1097,7 +1288,7 @@ impl Gen<'_> {
             writes(op, &mut name);
         }
         let local = |r: Reg| self.local[r as usize] as usize;
-        join(&mut ops, names.len(), local);
+        let uses = join(&mut ops, names.len(), local);
         let float: Vec<bool> = names
             .iter()
             .map(|r| self.m.regs[*r as usize].float())
@@ -1109,9 +1300,12 @@ impl Gen<'_> {
         let mut nest = vec![0i32; n + 1];
         let mut loops = vec![false; n + 1];
         heads[0] = true;
+        heads[n] = true;
+        let mut incoming = vec![0u8; n + 1];
         for (k, op) in ops.iter().enumerate() {
             if let Some(t) = target(op) {
                 heads[t] = true;
+                incoming[t] = incoming[t].saturating_add(1);
                 heads[k + 1] = true;
                 if t <= k {
                     nest[t] += 1;
@@ -1448,7 +1642,13 @@ impl Gen<'_> {
 
         let mut spots = vec![0; n + 1];
         let mut jumps: Vec<(usize, usize)> = Vec::new();
+
+        let mut skip = 0;
+
         for k in 0..n {
+            if k < skip {
+                continue;
+            }
             // A loop whose test repeats at its end starts after that test.
             let tested = |k: usize| loops[k] && matches!(ops[k], Op::Branch { .. });
             if loops[k] && !tested(k) || k > 0 && tested(k - 1) {
@@ -1457,6 +1657,38 @@ impl Gen<'_> {
             spots[k] = self.a.code.len();
             if dead[k] {
                 continue;
+            }
+
+            let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+            if !heads[k + 1]
+                && !dead[k + 1]
+                && let Some((d, x, scale, off, wide)) = scaled(&ops[k..], single)
+            {
+                let t = self.out(d);
+                let x = self.int(x, t);
+                self.a.lea(wide, t, Rm::Mem(x, Some((x, scale)), off));
+                self.done(d, t);
+                skip = k + 2;
+                continue;
+            }
+            if !loops[k]
+                && let Op::Branch { to, .. } = ops[k]
+            {
+                let end = to as usize;
+                if end >= k + 2
+                    && end <= k + 3
+                    && incoming[k + 1..end].iter().all(|i| *i == 0)
+                    && (end == k + 2 || matches!(ops[k+2],Op::Set{d,s:Src::R(r)} if d==r))
+                    && !dead[k + 1]
+                    && self.increment(&ops[k], &ops[k + 1])
+                {
+                    skip = end;
+                    continue;
+                }
+                if let Some(end) = self.select(&ops, k, &incoming, &uses, &dead) {
+                    skip = end;
+                    continue;
+                }
             }
             match &ops[k] {
                 Op::Set { d, s } => {
@@ -1618,7 +1850,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         m,
         a: Asm::default(),
         starts: vec![usize::MAX; m.funcs.len()],
-        changes: vec![0; m.funcs.len()],
+        changes: vec![HOST_CHANGES; m.funcs.len()],
         stack: vec![0; m.funcs.len()],
         calls: Vec::new(),
         traps: Vec::new(),
@@ -1757,4 +1989,30 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         public: true,
     });
     link::link(&[object, Object::parse(HOST)?], "start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scale_needs_a_private_intermediate() {
+        let ops = [
+            Op::Bin {
+                op: Bin::Mul,
+                ty: Ty::U(64),
+                d: 1,
+                a: Src::K(3),
+                b: Src::R(0),
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: Ty::U(64),
+                d: 2,
+                a: Src::R(1),
+                b: Src::K(7),
+            },
+        ];
+        assert_eq!(scaled(&ops, |r| r == 1), Some((2, Src::R(0), 1, 7, true)));
+        assert_eq!(scaled(&ops, |_| false), None);
+    }
 }
