@@ -253,14 +253,40 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
 }
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 L_HOST_AVX2 static uint64_t utf256(const uint8_t *p, uint64_t n) {
-    uint64_t i = 0;
-    for (; n - i >= 32; i += 32) {
-        block32 v;
-        __builtin_memcpy(&v, p+i, 32);
-        if (__builtin_ia32_pmovmskb256(v)) break;
+    typedef unsigned char bytes __attribute__((vector_size(32)));
+    uint64_t count = 0, need = 0;
+    /* One byte of lookahead suffices for overlong, surrogate and range
+       checks. Shift the lead masks to predict every continuation byte. */
+    while (n > 32) {
+        bytes v;
+        __builtin_memcpy(&v,p,32);
+#define MASK(x) ((uint32_t)__builtin_ia32_pmovmskb256((block32)(x)))
+        if (need || MASK(v)) {
+            bytes next;
+            __builtin_memcpy(&next,p+1,32);
+            bytes bad = (bytes)((v == 192) | (v == 193) | (v > 244) |
+                ((v == 224) & (next < 160)) | ((v == 237) & (next >= 160)) |
+                ((v == 240) & (next < 144)) | ((v == 244) & (next >= 144)));
+            uint32_t cont = MASK((v & 192) == 128);
+            need |= ((uint64_t)MASK(v >= 192) << 1) |
+                    ((uint64_t)MASK(v >= 224) << 2) |
+                    ((uint64_t)MASK(v >= 240) << 3);
+            if (MASK(bad) || (uint32_t)need != cont) return UINT64_MAX;
+            need >>= 32;
+            count += 32 - (unsigned)__builtin_popcount(cont);
+        } else count += 32;
+#undef MASK
+        p += 32;
+        n -= 32;
     }
-    uint64_t rest = l_utf8(p+i, n-i);
-    return rest == UINT64_MAX ? rest : i + rest;
+    while (need) {
+        if (!n || (*p & 192) != 128) return UINT64_MAX;
+        ++p;
+        --n;
+        need >>= 1;
+    }
+    uint64_t rest = l_utf8(p,n);
+    return rest == UINT64_MAX ? rest : count + rest;
 }
 uint64_t host_utf8(const uint8_t *p, uint64_t n) {
     return n >= 32 && avx2() ? utf256(p,n) : l_utf8(p,n);

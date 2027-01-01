@@ -38,6 +38,10 @@ def compile_host():
 def test_host():
     larp = ROOT / "larp.exe"
     cases = [
+        ("""(for l (lines 512) (print (utf8_len l)))""",
+         b"".join(b"a"*i + code + b"z"*35 + b"\n" for i in range(28, 67)
+                  for code in (b"\xf0\x90\x80\x80", b"\xed\xa0\x80", b"\xc2\x80",
+                               b"\xe0\x9f\xbf", b"\xf4\x90\x80\x80", b"\xe2\x82\xac"))),
         ("(print (sum b (chunks) (count_eq b 255)))", b"\\xff"*65537+b"x"*130),
         ("""(buf a u8 1027) (buf b u8 1027)
             (for j 0 1027 (put a j 254))
