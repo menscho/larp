@@ -15,7 +15,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 | `src/ir/opt.rs`, `src/ir/opt/*` | Optimizer on the register program, only for generated code |
 | `src/ir/eval.rs` | Evaluator for `eval`, `test`, `serve` |
 | `src/ir/x64.rs`, `src/ir/asm.rs`, `src/ir/jit.rs` | Own code generator, encoder, in-process run |
-| `src/ir/host.c`, `src/ir/host.obj` | Runtime services for the own generator, compiled ahead by `tools/host.py` and committed |
+| `src/ir/host.c`, `src/ir/grow.c`, `src/ir/host.obj` | Runtime services for the own generator, `grow.c` for memory that grows, compiled ahead by `tools/host.py` and committed |
 | `src/link.rs`, `src/pe.rs` | Linker and PE writer |
 | `src/driver.rs`, `src/*.c` | The C route through Zig. It is frozen and will be removed |
 | `src/agent.rs`, `src/observe.rs`, `src/diagnose.rs` | `serve`, `diff`, `gentests`, hints |
