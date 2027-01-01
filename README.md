@@ -2,7 +2,7 @@
 
 # Larp 0.6.0
 
-Larp is a small, experimental native language for agents that write programs, check them and repair them. Every operation is one prefix form. The whole language fits on [one page](docs/card.md).
+Larp is a small, experimental native language for agents that write programs, check them and repair them. It has two forms. The [plain form](docs/plain.md) is Python syntax with inferred types, and a model needs only a [two-line card](docs/card.md) for it. In the prefix form every operation is one form, and the whole language fits on [one page](docs/prefix.md).
 
 ```larp
 (dict d 50000) (buf n u64 50000)
@@ -37,7 +37,7 @@ printf 'one\ntwo\n' | out/lf
 
 ## Working with an agent
 
-1. Give the model the [card](docs/card.md). `larp doc NAME` explains one operation, `larp spec` prints the full [contract](docs/spec.json).
+1. Give the model the [card](docs/card.md), or the [page](docs/prefix.md) about the prefix form, which the editing protocol needs. `larp doc NAME` explains one operation, `larp spec` prints the full [contract](docs/spec.json).
 2. Keep one `larp serve` process. `open` takes the program, `apply` changes functions, runs the program and compares results in one request. See [the protocol](docs/guide.md#editing-with-an-agent).
 3. Build the final program with `larp build`.
 

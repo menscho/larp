@@ -1,6 +1,6 @@
 # Working on Larp
 
-Larp is a small native language for AI agents. The compiler is one Rust binary for Windows x64. It must stay small, fast and correct. `docs/card.md` is the language on one page, `docs/language.md` the reference, `bench/RELEASE06.md` the state of 0.6 with its losses.
+Larp is a small native language for AI agents. The compiler is one Rust binary for Windows x64. It must stay small, fast and correct. `docs/card.md` is what a model reads about the plain form, `docs/plain.md` its reference. `docs/prefix.md` is the prefix form on one page, `docs/language.md` its reference, `bench/RELEASE06.md` the state of 0.6 with its losses.
 
 ## Map
 
@@ -8,6 +8,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 | --- | --- |
 | `src/start.rs`, `src/main.rs` | Entry point of larp.exe, library root with the commands |
 | `src/syntax.rs` | Reader, spans, parenthesis hints |
+| `src/plain.rs`, `src/ir/build/plain.rs`, `src/ir/build/plain/*` | The plain form: reader, inference and IR in one, library in `prelude.larp` |
 | `src/types.rs`, `src/records.rs`, `src/program.rs` | Signatures, records, effects, reachability, limits |
 | `src/lower.rs`, `src/lower/*` | The type checker. It also emits C for the old C route |
 | `src/ir.rs` | The register program: `Op`, `Host`, `Module`, and the arithmetic in `bin`, `un`, `cast` |
@@ -20,6 +21,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 | `src/driver.rs`, `src/*.c` | The C route through Zig. It is frozen and will be removed |
 | `src/agent.rs`, `src/observe.rs`, `src/diagnose.rs` | `serve`, `diff`, `gentests`, hints |
 | `tools/reference.py`, `tools/fuzz.py` | Independent model and random programs |
+| `tools/plain.py` | Random programs in the plain form against CPython |
 | `bench/codegen.py` | Score of the own generator against Clang, lower is better |
 | `bench/race.py`, `bench/release06.py`, `bench/agents/` | Peers, edit loop, pilot with a model |
 
@@ -39,6 +41,7 @@ cargo build --release --locked; Copy-Item target/release/larp.exe larp.exe   # a
 cargo test --release --locked
 cargo fmt; cargo clippy --release --all-targets --locked -- -D warnings
 python tools/fuzz.py --backend eval fast --count 5000 --seed N --jobs 4      # use a new N each time
+python tools/plain.py --count 2000 --seed N --jobs 4                         # the plain form against CPython
 python bench/codegen.py steps chacha                                         # some programs, or all
 python tools/host.py                                                         # after a change of the C runtime, needs zig
 ```

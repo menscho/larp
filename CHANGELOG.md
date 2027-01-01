@@ -4,6 +4,7 @@
 
 **Language**
 
+- The plain form: a source in Python syntax compiles to the same native code, with inferred types. `larp doc` prints its card, `larp doc prefix` the page about the prefix form.
 - Functions can call themselves and each other, with their own buffers in every activation. 100,000 active calls are allowed, then `R_STACK`.
 - `(fn most ((a T) (b T)) T ...)` works for every type. A single uppercase letter in a signature is enough.
 - `(list xs T)` grows without moving, with `push`, `pop`, `append`, `resize` and `clear`. A `u8` list collects text. `(dict d)` without a size grows too.

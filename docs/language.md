@@ -1,6 +1,6 @@
 # Larp language reference
 
-Start with the [one-page card](card.md). Read [Using Larp](guide.md) for modules, named types, UTF-8, JSON, application services, workers, advanced UI, agent editing and cross-compilation.
+This is the reference of the prefix form. Start with its [page](prefix.md). The [plain form](plain.md) has its own. Read [Using Larp](guide.md) for modules, named types, UTF-8, JSON, application services, workers, advanced UI, agent editing and cross-compilation.
 
 The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
 

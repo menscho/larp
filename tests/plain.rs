@@ -147,3 +147,13 @@ fn hostile_sources_hit_a_limit() {
     prints(&format!("print(1{})\n", " + 1".repeat(150)), "", "151\n");
     prints(&branches(100), "", "1\n");
 }
+
+#[test]
+fn doc_prints_both_pages() {
+    let page = |args: &[&str]| larp(args, "").stdout;
+    assert_eq!(page(&["doc"]), include_bytes!("../docs/card.md"));
+    assert_eq!(
+        page(&["doc", "prefix"]),
+        include_bytes!("../docs/prefix.md")
+    );
+}

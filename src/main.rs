@@ -410,6 +410,10 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
             print!("{}", include_str!("../docs/card.md"));
             return Ok(0);
         }
+        "doc" if opt.file == "prefix" => {
+            print!("{}", include_str!("../docs/prefix.md"));
+            return Ok(0);
+        }
         "doc" => {
             println!("{}", advisor::doc(&opt.file)?);
             return Ok(0);

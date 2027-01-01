@@ -398,6 +398,10 @@ class Gen:
         self.functions.append((name, params, ret))
 
     def program(self):
+        if self.r.random() < .3:
+            # A limit above 64 bits switches to integers of 128 bits.
+            self.line("LIMIT = 2 ** 63")
+            self.line("print(len('ab') < LIMIT)")
         for _ in range(self.r.randint(0, 3)):
             self.function()
         for _ in range(self.r.randint(3, 9)):
