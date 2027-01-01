@@ -65,6 +65,20 @@ impl<'a> Section<'a> {
 }
 
 impl<'a> Object<'a> {
+    /// Resolve the host's I/O calls before marking reachable sections.
+    pub fn io(&mut self, buffered: bool) {
+        for s in &mut self.symbols {
+            s.name = match (s.name, buffered) {
+                ("io_flush", true) => "io_drain",
+                ("io_flush", false) => "io_idle",
+                ("io_write", true) => "io_line",
+                ("io_put", true) => "io_piece",
+                ("io_write" | "io_put", false) => "io_raw",
+                _ => continue,
+            };
+        }
+    }
+
     /// The generated entry starts with sub rsp, imm8 and never returns.
     pub fn entry(&mut self, end: u32, frame: u8) {
         let start = self.symbols.len() as u32;

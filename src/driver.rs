@@ -115,6 +115,7 @@ pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate
     let m = module(p, opt)?;
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
+        buffered: p.buffered,
         linux: opt.target == "linux-x64",
         popcnt,
     };

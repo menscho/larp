@@ -83,6 +83,10 @@ if __name__ == "__main__":
                 sp.check_output([ROOT / "larp.exe", "build", src, "--fresh", *flags, "-o", exe])
                 if flags == ["--backend", "fast"] and src.stem in ("hello", "scale", "imports", "ratio"):
                     assert exe.stat().st_size == 1536, src
+                if flags == ["--backend", "fast"] and src.stem in ("add", "pipe", "words"):
+                    assert (b"GetConsoleMode" in exe.read_bytes()) == (src.stem != "add"), src
+                    if src.stem == "words":
+                        assert exe.stat().st_size <= 7680
                 functions += verify(exe)
                 count += 1
         print(f"Checked {count} PE images and {functions} unwind ranges")

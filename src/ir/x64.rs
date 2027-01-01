@@ -1019,6 +1019,9 @@ impl Host {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
             }
+            Host::Sort(Ty::U(16)) => "host_sort_u16",
+            Host::Sort(Ty::U(32)) => "host_sort_u32",
+            Host::Sort(Ty::U(64)) => "host_sort_u64",
             Host::Sort(ty) => {
                 extra.extend([u64::from(ty.bits()), kind(ty)]);
                 "host_sort"
@@ -1703,6 +1706,7 @@ impl Gen<'_> {
 /// Options that the generated startup code carries.
 pub struct Config {
     pub max_output: Option<u64>,
+    pub buffered: bool,
     /// Use the population count instruction.
     pub popcnt: bool,
     pub linux: bool,
@@ -1885,7 +1889,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
-    let mut objects = vec![object, Object::parse(host)?];
+    let mut host = Object::parse(host)?;
+    if !config.linux {
+        host.io(config.buffered || config.max_output.is_some());
+    }
+    let mut objects = vec![object, host];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
     }
