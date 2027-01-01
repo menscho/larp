@@ -1202,3 +1202,12 @@ fn validate_keeps_limits_without_emitting_a_report() {
     assert_eq!(replies[2], serde_json::json!({"id":3,"ok":true}));
     assert_eq!(replies[3]["diagnostics"][0]["code"], "E_STORAGE");
 }
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn the_compiler_needs_only_system_libraries() {
+    let image = std::fs::read(env!("CARGO_BIN_EXE_larp")).unwrap();
+    for name in ["VCRUNTIME140.dll", "api-ms-win-crt-runtime-l1-1-0.dll"] {
+        let found = image.windows(name.len()).any(|w| w == name.as_bytes());
+        assert!(!found, "larp.exe asks for {name}");
+    }
+}

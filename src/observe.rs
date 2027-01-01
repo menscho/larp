@@ -270,7 +270,9 @@ fn simpler(ty: Ty, v: u64) -> Vec<u64> {
     match ty {
         Ty::F(_) => {
             let x = f64::from_bits(ir::cast(ty, Ty::F(64), v));
-            for y in [0.0, 1.0, -1.0, x.trunc(), (x / 2.0).trunc()] {
+            // Large values are whole already, and the cast would limit them.
+            let whole = |x: f64| if x.abs() < 1e15 { x as i64 as f64 } else { x };
+            for y in [0.0, 1.0, -1.0, whole(x), whole(x / 2.0)] {
                 if y.to_bits() != x.to_bits() && (x.is_nan() || y.abs() <= x.abs()) {
                     out.push(ir::cast(Ty::F(64), ty, y.to_bits()));
                 }

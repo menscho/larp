@@ -5,9 +5,17 @@ edition = "2024"
 description = "Native compiler for the Larp programming language"
 publish = false
 
+# All tests are in tests/. The own entry point leaves no room for a harness.
+[[bin]]
+name = "larp"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 memchr = "2"
 serde_json = "1.0"
+
+[dev-dependencies]
 tempfile = "3.27"
 
 # Do not keep full debug symbols and incremental state for every test binary.
