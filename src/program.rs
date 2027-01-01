@@ -1,10 +1,10 @@
 use crate::ir;
+use crate::json::{Value, json};
 use crate::lower::{Body, emit_batch, lower};
 use crate::memory::{HashMap, HashSet};
 use crate::storage::Layout;
 use crate::syntax::{Node, Result, Span};
 use crate::types::*;
-use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 #[derive(Default)]
@@ -523,7 +523,11 @@ pub fn compile_inner(
     let wanted = !matches!(goal, Goal::Check | Goal::Validate | Goal::Facts);
     let module = (wanted && !roots.is_empty()).then(|| {
         let level = |i: usize| (state[i].depth, state[i].group);
-        ir::build::build(&functions, &symbols, &records, &live, level, &roots, goal)
+        let target = ir::build::Target {
+            goal,
+            compact: storage_limit.is_some() && (crypto || ui || features & (WINDOWS | JSON) != 0),
+        };
+        ir::build::build(&functions, &symbols, &records, &live, level, &roots, target)
     });
     if brief {
         return Ok(Program {

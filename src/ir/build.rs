@@ -2,6 +2,8 @@
 //! again on purpose: comparing results with the C backend then tests both.
 //! Unknown operations return Unsupported and never a guess.
 use super::*;
+pub mod system;
+mod ui;
 use crate::memory::HashMap;
 use crate::{
     program::Goal,
@@ -111,6 +113,8 @@ pub struct Builder<'a> {
     frame: Option<Reg>,
     framed: bool,
     frames: Vec<(usize, u32, u64)>,
+    /// Recursive functions that a thread enters at the first level.
+    workers: Vec<usize>,
     level: Src,
     ops: Vec<Op>,
     labels: Vec<u32>,
@@ -118,6 +122,9 @@ pub struct Builder<'a> {
     loops: Vec<Loop>,
     active: u32,
     peak: u32,
+    panel: Option<ui::Panel<'a>>,
+    compact: bool,
+    native: bool,
     once: bool,
     index: usize,
 }
@@ -138,6 +145,11 @@ fn short(n: &Node, left: &mut u32) -> bool {
     *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
 }
 
+pub struct Target {
+    pub goal: Goal,
+    pub compact: bool,
+}
+
 pub fn build<'a>(
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
@@ -145,7 +157,7 @@ pub fn build<'a>(
     live: &[bool],
     level: impl Fn(usize) -> (usize, u32),
     roots: &[usize],
-    goal: Goal,
+    Target { goal, compact }: Target,
 ) -> R<Module> {
     let mut b = Builder {
         functions,
@@ -159,6 +171,7 @@ pub fn build<'a>(
         frame: None,
         framed: false,
         frames: Vec::new(),
+        workers: Vec::new(),
         level: Src::K(0),
         ops: Vec::new(),
         labels: Vec::new(),
@@ -166,6 +179,9 @@ pub fn build<'a>(
         loops: Vec::new(),
         active: 0,
         peak: 0,
+        panel: None,
+        compact,
+        native: matches!(goal, Goal::Build | Goal::Test),
         once: false,
         index: 0,
     };
@@ -175,6 +191,10 @@ pub fn build<'a>(
             Some(f) => f?,
             None => Func::default(),
         };
+        b.m.funcs.push(f);
+    }
+    for j in std::mem::take(&mut b.workers) {
+        let f = b.first(j);
         b.m.funcs.push(f);
     }
     if goal != Goal::Probe {
@@ -297,13 +317,15 @@ impl<'a> Builder<'a> {
         self.host(Host::Write, &[Src::K(fd), t.base, t.len], []);
     }
     fn storage(&mut self, bytes: u64, zero: bool, n: &Node) -> R<Src> {
-        let at = self.active.next_multiple_of(16);
+        self.storage_at(self.active.next_multiple_of(16), bytes, zero, n)
+    }
+    fn storage_at(&mut self, at: u32, bytes: u64, zero: bool, n: &Node) -> R<Src> {
         let end = u64::from(at) + bytes;
         if end > 1 << 30 {
             return self.no("storage above 1 GiB", n);
         }
         let fresh = self.once && self.loops.is_empty() && at >= self.peak;
-        self.active = end as u32;
+        self.active = self.active.max(end as u32);
         self.peak = self.peak.max(self.active);
         let d = self.reg(U64);
         if let Some(frame) = self.frame {
@@ -531,6 +553,27 @@ impl<'a> Builder<'a> {
             },
         })
     }
+    /// Enter a recursive function with the parameters of its caller.
+    fn first(&mut self, j: usize) -> Func {
+        let params: Vec<_> = (self.functions[j].params.iter())
+            .flat_map(|p| self.types(p.ty))
+            .collect();
+        let params: Vec<_> = params.into_iter().map(|t| self.reg(t)).collect();
+        let args = params.iter().map(|r| Src::R(*r)).chain([Src::K(0)]);
+        let d = self.fresh(self.functions[j].ret);
+        let v: Vec<_> = d.iter().map(|r| Src::R(*r)).collect();
+        let call = Op::Call {
+            f: j as u32,
+            args: args.collect(),
+            d: d.into(),
+        };
+        Func {
+            ops: vec![call, Op::Ret { v: v.into() }],
+            params,
+            returns: self.types(self.functions[j].ret),
+            group: 0,
+        }
+    }
     /// A function that says it could not be built, when others still can.
     fn stub(&mut self, i: usize) -> Func {
         self.m.traps.push("unsupported@0".into());
@@ -666,8 +709,14 @@ impl<'a> Builder<'a> {
         }
         let mut base = Vec::new();
         for n in &self.pools {
-            base.push(self.m.storage);
-            self.m.storage = (self.m.storage + n).next_multiple_of(16);
+            let start = self.m.storage.next_multiple_of(16);
+            base.push(start);
+            if *n != 0 {
+                self.m.storage = start + n;
+            }
+        }
+        if !self.compact {
+            self.m.storage = self.m.storage.next_multiple_of(16);
         }
         for (i, f) in self.m.funcs.iter_mut().enumerate() {
             let depth = self.depth.get(i).filter(|_| f.group == 0);
@@ -688,6 +737,7 @@ impl<'a> Builder<'a> {
     fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
         self.scopes.push(HashMap::default());
         let saved = self.active;
+        let mut bytes = None;
         let mut last = Val::unit();
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
@@ -725,7 +775,13 @@ impl<'a> Builder<'a> {
                     let (Ok(ty), Some(n)) = (self.records.stored(t), self.constant(count)) else {
                         return self.no("buf", n);
                     };
-                    let base = self.storage(n * self.records.layout(ty).1, true, id)?;
+                    let base = if self.compact && ty == Ty::U(8) {
+                        let plan =
+                            bytes.get_or_insert_with(|| crate::storage::Lifetimes::new(nodes, i));
+                        self.byte_buffer(id, n, plan)?
+                    } else {
+                        self.storage(n * self.records.layout(ty).1, true, id)?
+                    };
                     self.bind(
                         id,
                         Local::Buf(View {
@@ -777,6 +833,9 @@ impl<'a> Builder<'a> {
                 }
                 _ => self.expr(n, if end { want } else { statement(n) })?,
             };
+            if let Some(plan) = &mut bytes {
+                self.expire_bytes(plan, i);
+            }
         }
         if last.live {
             last = self.copy(&last);
@@ -1486,6 +1545,7 @@ impl<'a> Builder<'a> {
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, n);
             }
+            _ if self.native => return self.system(op, args, n),
             _ => return self.no(op, n),
         }
         Ok(Val::unit())
@@ -1655,7 +1715,7 @@ impl<'a> Builder<'a> {
         let at = x.span.start;
         if let (Ty::F(bits), true) = (from, to.integer()) {
             let signed = matches!(to, Ty::I(_));
-            let top = 2f64.powi(i32::from(to.bits()) - i32::from(signed));
+            let top = (1u128 << (to.bits() - u8::from(signed))) as f64;
             let low = if signed { -top } else { 0.0 };
             let k = |f: f64| {
                 Src::K(if bits == 64 {

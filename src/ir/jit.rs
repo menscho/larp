@@ -1,6 +1,9 @@
 //! Run a linked image inside this process. The program ends the process.
 use crate::link::{BASE, Image, RDATA, TEXT};
-use std::ffi::{CString, c_void};
+use std::{
+    ffi::{CStr, CString, c_void},
+    num::NonZero,
+};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -10,10 +13,24 @@ unsafe extern "system" {
     fn GetProcAddress(library: isize, name: *const i8) -> usize;
 }
 
+/// The address of a system function. Searches the system directory only.
+pub fn symbol(dll: &CStr, name: &CStr) -> Option<NonZero<usize>> {
+    let library = unsafe { LoadLibraryExA(dll.as_ptr().cast(), 0, 0x800) };
+    if library == 0 {
+        return None;
+    }
+    NonZero::new(unsafe { GetProcAddress(library, name.as_ptr().cast()) })
+}
+
 /// Returns only when the image cannot be loaded. `command` replaces the
 /// command line that the program sees and must end with a zero.
 pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     debug_assert_eq!(command.last(), Some(&0));
+    // Threads of the program would get the stack of this process.
+    let small = image.stack <= 4 << 20;
+    if !small && image.imports.iter().any(|i| i.1 == "CreateThread") {
+        return None;
+    }
     // Reserve and commit. Untouched pages cost no memory, and all start at zero.
     let base = unsafe { VirtualAlloc(std::ptr::null_mut(), image.size as usize, 0x3000, 4) };
     if base.is_null() {
@@ -37,13 +54,7 @@ pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     }
     for (dll, name, at) in &image.imports {
         let (dll, name) = (CString::new(*dll).ok()?, CString::new(name.as_str()).ok()?);
-        // Search the system directory only.
-        let library = unsafe { LoadLibraryExA(dll.as_ptr().cast(), 0, 0x800) };
-        let f = unsafe { GetProcAddress(library, name.as_ptr().cast()) };
-        if library == 0 || f == 0 {
-            return None;
-        }
-        put(*at, f as u64);
+        put(*at, symbol(&dll, &name)?.get() as u64);
     }
     if let Some(at) = image.find("host_command") {
         put(at, command.as_ptr() as u64);
@@ -63,7 +74,7 @@ pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     // Generated code ends in ExitProcess.
     let entry: extern "C" fn() -> std::convert::Infallible =
         unsafe { std::mem::transmute(base.add(image.entry() as usize)) };
-    if image.stack <= 4 << 20 {
+    if small {
         return Some(entry());
     }
     let deep = std::thread::Builder::new().stack_size(image.stack as usize);

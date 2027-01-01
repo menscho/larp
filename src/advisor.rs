@@ -1,20 +1,24 @@
 use crate::{
     failure,
+    json::{self, Value, json},
     syntax::{self, Form, Node, Result},
 };
-use serde_json::{Value, json};
 
 /// The machine-readable language contract, stored once.
 pub static SPEC: &str = include_str!("../docs/spec.json");
 
+pub fn spec() -> Value {
+    json::parse(SPEC).ok().expect("a valid contract")
+}
+
 pub fn doc(name: &str) -> Result<Value> {
-    let spec: Value = serde_json::from_str(SPEC).unwrap();
+    let spec: Value = spec();
     for section in ["forms", "effects", "report"] {
         if let Some(v) = spec[section].get(name) {
             return Ok(json!({"name":name,"section":section,"usage":v}));
         }
     }
-    for (group, ops) in spec["operators"].as_object().unwrap() {
+    for (group, ops) in spec["operators"].as_object().unwrap().iter() {
         if ops.as_array().is_some_and(|a| a.iter().any(|s| s == name)) || ops.get(name).is_some() {
             return Ok(json!({"name":name,"section":group,"usage":ops.get(name).unwrap_or(ops)}));
         }

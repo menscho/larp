@@ -284,3 +284,19 @@ fn growth_is_reported_and_limited() {
     assert_eq!(check("(list xs u32)", &[])["growing_bytes"], 1 << 30);
     assert!(check("(buf xs u32 9)", &[]).get("growing_bytes").is_none());
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn workers_can_recurse() {
+    let src = "(fn deep ((n u64)) u64
+           (let a (* n 3)) (let b (^ a 5)) (let c (+ b n)) (let d (* c a)) (let e (^ d b))
+           (if (== n 0) 0 (+ (deep (- n 1)) a b c d e)))
+         (print (== (parallel_sum deep 99990 99999 4) (sum i 99990 99999 (deep i))))";
+    let mut f = tempfile::Builder::new().suffix(".larp").tempfile().unwrap();
+    f.write_all(src.as_bytes()).unwrap();
+    let o = larp(
+        &["run", f.path().to_str().unwrap(), "--backend", "fast"],
+        b"",
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "true\n", "{o:?}");
+}

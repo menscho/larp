@@ -208,3 +208,13 @@ uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
 
 __declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
 __declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+
+/* Pure workers can parse and split literals concurrently. Keep their second
+   result on the caller's stack instead of sharing host_more. */
+uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned kind, uint64_t *more) {
+    if (kind == 2) return l_parse_float(p,n,bits == 32,more);
+    return l_parse_int(p,n,bits,kind == 1,more);
+}
+uint64_t host_worker_cut(const uint8_t *p, uint64_t n, unsigned sep, uint64_t i, uint64_t *more) {
+    return (uint64_t)l_cut(p,n,sep,i,more);
+}

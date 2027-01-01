@@ -359,6 +359,10 @@ impl<'a> Machine<'a> {
                 }
                 Op::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
                 Op::Exit { v } => break End::Exit(self.get(*v) as i32),
+                // Stop speculative evaluation before entering a native service.
+                Op::Host {
+                    h: Host::Sys(_), ..
+                } => break End::Fuel,
                 Op::Host { h, args, d } => {
                     let mut a = [0; 4];
                     for (x, s) in a.iter_mut().zip(args.iter()) {
@@ -554,6 +558,7 @@ impl<'a> Machine<'a> {
                 work = a[1];
                 self.put(1, text.as_bytes());
             }
+            Host::Sys(_) => unreachable!(),
             Host::Flush => {}
         }
         (work, r)
