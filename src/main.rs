@@ -52,7 +52,8 @@ const HELP: &str = concat!(
   --jobs N   run up to N tests at once, 1 to 64, four by default
 
   --backend auto|fast|direct   auto embeds the output of a short program without
-                   input, fast never does, direct requires it
+                   input, fast never does, direct requires it. For test, auto
+                   uses the evaluator and fast runs generated, optimized code
   --target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi   build target
   --timeout-ms N   stop a run or test after N milliseconds
   --max-output N   enforce a stdout byte limit on generated programs
@@ -223,6 +224,12 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     }
     if (opt.filter.is_some() || opt.list || opt.jobs.is_some()) && opt.cmd != "test" {
         return Err(invalid("-k, --list and --jobs require test"));
+    }
+    if opt.cmd == "test" && opt.backend == "direct" {
+        return Err(invalid("--backend direct does not run tests"));
+    }
+    if opt.cmd == "test" && opt.backend == "fast" && (opt.filter.is_some() || opt.jobs.is_some()) {
+        return Err(invalid("-k and --jobs need --backend auto"));
     }
     if opt.target != "host" && (opt.cmd != "build" || opt.native) {
         return Err(invalid("cross targets require build without --native"));
@@ -669,12 +676,16 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         );
         return Ok(0);
     }
+    // The evaluator reports every failure and needs no build. With --backend
+    // fast the tests run as generated, optimized code instead, which is much
+    // faster for compute-heavy tests but stops at the first failure.
     if goal == program::Goal::Test
+        && opt.backend == "auto"
         && let Some(status) = check_tests(&p, opt, src, sources)
     {
         return Ok(status);
     }
-    if goal == program::Goal::Test && opt.filter.is_some() {
+    if goal == program::Goal::Test && opt.filter.is_some() && opt.backend == "auto" {
         return Err(failure(
             "E_TEST",
             "-k runs only tests that the evaluator can run; remove -k to run every test",
@@ -733,17 +744,25 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
     let failed = if success { None } else { names.lines().last() };
     let msg = String::from_utf8_lossy(&out.stderr);
     let at = trap_at(&out.stderr, src, sources);
-    let mut data = json!({"ok":success,"file":opt.file,"passed":passed,"total":p.tests.len(),
-        "failed":failed,"runtime_error":msg.trim(),"tests":p.tests,"version":env!("CARGO_PKG_VERSION")});
-    if let Some(at) = &at {
-        for key in [
-            "code", "file", "module", "start", "line", "column", "text", "hint",
-        ] {
-            if !at[key].is_null() {
-                data[key] = at[key].clone();
+    let failures = match failed {
+        None => json!([]),
+        Some(name) => {
+            let mut row = json!({"test":name,"error":msg.trim()});
+            if let Some(at) = &at {
+                for key in [
+                    "code", "file", "module", "start", "line", "column", "text", "hint",
+                ] {
+                    if !at[key].is_null() {
+                        row[key] = at[key].clone();
+                    }
+                }
             }
+            json!([row])
         }
-    }
+    };
+    let data = json!({"ok":success,"file":opt.file,"passed":passed,"total":p.tests.len(),
+        "failed":failed,"runtime_error":msg.trim(),"failures":failures,"tests":p.tests,
+        "version":env!("CARGO_PKG_VERSION")});
     if opt.json {
         println!("{data}");
     } else {

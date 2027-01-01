@@ -1345,6 +1345,43 @@ fn tests_filter_and_list_by_name() {
 }
 
 #[test]
+fn test_can_run_generated_code() {
+    let ok = "(test one (== (sum i 1 101 i) 5050)) (test two (== 2 2))";
+    let out = invoke(&["test", "-", "--backend", "fast", "--json"], ok.as_bytes());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["passed"], 2);
+    assert_eq!(v["failures"], serde_json::json!([]));
+
+    let bad = "(test ok (== 1 1)) (test bad (== (/ 1 0) 1))";
+    let out = invoke(
+        &["test", "-", "--backend", "fast", "--json"],
+        bad.as_bytes(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["failed"], "bad");
+    assert_eq!(v["failures"][0]["test"], "bad");
+    assert_eq!(v["failures"][0]["code"], "R_ZERO");
+    assert!(
+        v["failures"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("division")
+    );
+
+    let no = invoke(
+        &["test", "-", "--backend", "fast", "-k", "x"],
+        b"(test a true)",
+    );
+    assert!(!no.status.success());
+}
+
+#[test]
 fn serve_lists_definitions_with_signatures() {
     let lines = "{\"id\":1,\"op\":\"open\",\"source\":\"(fn f ((a u64)) u64 (+ a 1)) (test t (== (f 1) 2))\",\"reply\":\"brief\"}\n{\"id\":2,\"op\":\"list\"}\n";
     let o = invoke(&["serve"], lines.as_bytes());

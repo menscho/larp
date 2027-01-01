@@ -381,7 +381,7 @@
     "larp check FILE [--json] [--max-bytes N] [--max-storage N]",
     "larp run FILE [--timeout-ms N] [--max-output N] [-- ARG...]",
     "larp eval FILE [-- ARG...]",
-    "larp test FILE [--json] [-k TEXT | --list] [--jobs N]",
+    "larp test FILE [--json] [-k TEXT | --list] [--jobs N] [--backend auto|fast]",
     "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi]",
     "larp doc [NAME]",
     "larp spec",
