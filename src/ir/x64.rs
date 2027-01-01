@@ -198,6 +198,7 @@ fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) -> Vec<u8> {
                     rename(b);
                 }
                 Op::Load { i, .. } => rename(i),
+                Op::Set { .. } => {}
                 _ => break,
             }
             if pure(op).is_some_and(|r| r == src || r == d) {
@@ -1988,6 +1989,13 @@ impl Gen<'_> {
                 friend[local(x)].push(local(y));
                 friend[local(y)].push(local(x));
             }
+            if let Op::Host { args, .. } = op {
+                for (s, r) in args.iter().zip(INT_ARGS).skip(2).take(2) {
+                    if let Src::R(x) = s {
+                        wish[local(*x)].get_or_insert(Loc::R(r));
+                    }
+                }
+            }
             let Op::Call { args, f, .. } = op else {
                 continue;
             };
@@ -2399,6 +2407,36 @@ impl Gen<'_> {
                 self.set_bit(base, i);
                 continue;
             }
+            // An immediate rotate can take its input directly from the
+            // preceding ALU operation. The two original shifts are dead.
+            if k + 3 < n
+                && rotate[k + 3]
+                && !dead[k + 3]
+                && dead[k + 1]
+                && dead[k + 2]
+                && !heads[k + 1..=k + 3].contains(&true)
+                && let Op::Bin {
+                    op: op @ (Bin::Xor | Bin::Add | Bin::Sub),
+                    ty,
+                    d,
+                    a,
+                    b,
+                } = ops[k]
+                && let Op::Bin {
+                    a: Src::R(x),
+                    d: out,
+                    b: Src::K(n),
+                    ..
+                } = ops[k + 3]
+                && d == x
+                && uses[self.local[d as usize] as usize] == 18
+                && let Loc::R(t) = self.at(out)
+            {
+                self.bin(op, ty, out, a, b);
+                self.a.shift(ty.bits() == 64, Shift::Rol, t, Some(n as u8));
+                skip = k + 4;
+                continue;
+            }
             // BSF already sets ZF exactly when ctz(x) reaches the width.
             if !heads[k + 1]
                 && let Op::Un {
@@ -2417,11 +2455,36 @@ impl Gen<'_> {
                 && r == d
             {
                 let x = self.operand(a, RCX);
-                let out = self.out(d);
-                self.a.scan(0xbc, out, x);
-                self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
-                self.done(d, out);
-                skip = k + 2;
+                if !heads[k + 2]
+                    && !dead[k + 2]
+                    && !rotate[k + 2]
+                    && let Op::Bin {
+                        op: Bin::Shr,
+                        ty: Ty::U(64),
+                        d: out,
+                        a: v,
+                        b: Src::R(by),
+                    } = ops[k + 2]
+                    && by == d
+                    && v == a
+                    && v != Src::R(d)
+                {
+                    // The variable shift consumes CL directly.
+                    self.a.scan(0xbc, RCX, x);
+                    self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
+                    self.done(d, RCX);
+                    let t = self.out(out);
+                    self.load(t, self.src(a));
+                    self.a.shift(true, Shift::Shr, t, None);
+                    self.done(out, t);
+                    skip = k + 3;
+                } else {
+                    let out = self.out(d);
+                    self.a.scan(0xbc, out, x);
+                    self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
+                    self.done(d, out);
+                    skip = k + 2;
+                }
                 continue;
             }
             if !heads[k + 1]
@@ -2748,7 +2811,10 @@ impl Gen<'_> {
                     d,
                 } if packed == args.first().copied() && packed.is_some() => {
                     let Src::K(n) = args[1] else { unreachable!() };
-                    self.host(Host::Zero, &[args[0], Src::K(n / 8)], d);
+                    // The image already supplies zero bits on first entry.
+                    if k != 1 || incoming[0] != 0 || incoming[1] != 0 {
+                        self.host(Host::Zero, &[args[0], Src::K(n / 8)], d);
+                    }
                 }
                 Op::Host {
                     h: Host::Count8,
@@ -3048,6 +3114,49 @@ mod tests {
                 args: Box::new([K(1), R(3), K(1)]),
                 d: Box::new([]),
             },
+            // Scan the clear bits independently, including full words.
+            Op::Set { d: 2, s: K(0) },
+            Op::Load {
+                ty: Ty::Bool,
+                d: 4,
+                base: R(0),
+                i: R(2),
+            },
+            Op::Branch {
+                op: Bin::Ne,
+                ty: Ty::Bool,
+                a: R(4),
+                b: K(0),
+                when: true,
+                to: 13,
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: u,
+                d: 3,
+                a: R(3),
+                b: K(1),
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: u,
+                d: 2,
+                a: R(2),
+                b: K(1),
+            },
+            Op::Branch {
+                op: Bin::Lt,
+                ty: u,
+                a: R(2),
+                b: K(8192),
+                when: true,
+                to: 10,
+            },
+            Op::Host {
+                h: Host::PutU,
+                args: Box::new([K(1), R(3), K(1)]),
+                d: Box::new([]),
+            },
             Op::Bin {
                 op: Bin::Add,
                 ty: u,
@@ -3075,7 +3184,7 @@ mod tests {
         let m = Module {
             funcs: vec![f],
             storage: 8192,
-            regs: vec![u; 4],
+            regs: vec![u, u, u, u, Ty::Bool],
             ..Module::default()
         };
         let config = Config {
@@ -3090,7 +3199,7 @@ mod tests {
         let run = std::process::Command::new(exe).output().unwrap();
         assert!(run.status.success());
         let want: String = (1..91)
-            .map(|s: usize| format!("{}\n", (8192 - s * s).div_ceil(s)))
+            .map(|s: usize| format!("{}\n8192\n", (8192 - s * s).div_ceil(s)))
             .collect();
         assert_eq!(run.stdout, want.as_bytes());
     }
