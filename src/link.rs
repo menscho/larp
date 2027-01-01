@@ -251,6 +251,7 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
     /// Address space for the stack. Windows commits it page by page.
@@ -429,6 +430,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -445,6 +447,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         imports: table,
         absolute,
         directories,
+        #[cfg(all(windows, target_arch = "x86_64"))]
         names,
         size: end,
         stack: 1 << 20,
@@ -656,9 +659,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

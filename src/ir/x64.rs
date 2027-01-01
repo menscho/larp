@@ -967,16 +967,19 @@ impl Gen<'_> {
             Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
         }
     }
+}
 
-    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+impl Host {
+    /// The runtime function and the constants that follow its arguments. A
+    /// worker passes a place for the second result as the last argument.
+    pub(super) fn abi(self, worker: bool) -> (&'static str, Vec<u64>) {
         let kind = |ty: Ty| match ty {
             Ty::I(_) => 1,
             Ty::F(_) => 2,
             _ => 0,
         };
-        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
         let mut extra = Vec::new();
-        let name = match h {
+        let name = match self {
             Host::Write => "host_write",
             Host::PutU => "host_put_u",
             Host::PutI => "host_put_i",
@@ -997,11 +1000,11 @@ impl Gen<'_> {
             }
             Host::Line => "host_line",
             Host::Word => "host_word",
-            Host::Parse(ty) if private => {
+            Host::Parse(ty) if worker => {
                 extra.extend([ty.bits().into(), kind(ty)]);
                 "host_worker_parse"
             }
-            Host::Cut if private => "host_worker_cut",
+            Host::Cut if worker => "host_worker_cut",
             Host::Parse(ty) => {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
@@ -1034,6 +1037,14 @@ impl Gen<'_> {
             Host::Flush => "host_flush",
             Host::Sys(s) => s.symbol(),
         };
+        (name, extra)
+    }
+}
+
+impl Gen<'_> {
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
+        let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
             .iter()
             .map(|s| self.src(*s))
@@ -1705,6 +1716,7 @@ pub struct Config {
     pub max_output: Option<u64>,
     /// Use the population count instruction.
     pub popcnt: bool,
+    pub linux: bool,
 }
 
 /// None when one frame is too large, or when the linker declines.
@@ -1763,6 +1775,17 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         let f = g.symbol("host_start");
         g.a.call_symbol(f);
     }
+    // Linux gives eight megabytes, so a recursive program brings its stack.
+    let deep = config.linux && m.funcs.iter().any(|f| f.group != 0);
+    let pages = deep.then(|| {
+        g.a.imm(RCX, 1);
+        g.a.code.len() - 4
+    });
+    if deep {
+        let f = g.symbol("host_stack");
+        g.a.call_symbol(f);
+        g.a.load(RSP, Rm::Reg(RAX));
+    }
     if m.arena() != 0 {
         g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
         g.a.imm(RDX, m.arena());
@@ -1808,6 +1831,9 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     // Services need a part of the stack too, and a worker can need the most.
     let most = (0..m.funcs.len()).map(|f| g.depth(f)).max()?;
     let stack = (most + (256 << 10)).next_multiple_of(1 << 16);
+    if let Some(at) = pages {
+        g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
+    }
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
     }
@@ -1886,16 +1912,21 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
+    let (host, entry) = if config.linux {
+        (&include_bytes!("linux.obj")[..], "linux_start")
+    } else {
+        (HOST, "start")
+    };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
-    let mut objects = vec![object, Object::parse(HOST)?];
+    let mut objects = vec![object, Object::parse(host)?];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
     }
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
-    let mut image = link::link(&objects, "start")?;
+    let mut image = link::link(&objects, entry)?;
     image.stack = stack.max(image.stack);
     Some(image)
 }

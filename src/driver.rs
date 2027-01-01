@@ -5,12 +5,7 @@ use crate::{
     syntax::{Error, Result},
     temp::{Temp, sweep},
 };
-use std::{
-    env, fs,
-    io::{self, Write},
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{env, fs, io, path::Path, process::Command};
 
 pub fn io_error(e: io::Error) -> Error {
     failure("E_IO", e.to_string())
@@ -36,6 +31,7 @@ fn zig_path() -> std::ffi::OsString {
 /// the linker cover only plain console programs. None selects the full driver.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
+    use std::{io::Write, process::Stdio};
     let mut child = Command::new(zig)
         .args([
             "clang",
@@ -88,8 +84,7 @@ fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
 
 /// Machine code from the built-in generator. It covers console programs, and
 /// trades some speed of the result for a build without external tools.
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::link::Image> {
+fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Module> {
     let no = |why: String| failure("E_BACKEND", format!("fast does not support {why}"));
     let m = match &p.module {
         Some(Ok(m)) => m,
@@ -113,11 +108,18 @@ pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::
     {
         return Err(no(format!("{} bytes of storage", m.storage)));
     }
+    Ok(m)
+}
+
+pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate::link::Image> {
+    let m = module(p, opt)?;
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
-        popcnt: here && std::arch::is_x86_feature_detected!("popcnt"),
+        linux: opt.target == "linux-x64",
+        popcnt,
     };
-    crate::ir::x64::compile(m, &config).ok_or_else(|| no("this much stack".into()))
+    crate::ir::x64::compile(m, &config)
+        .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
 }
 
 pub fn build(
@@ -242,29 +244,35 @@ pub fn build(
             "direct requires a closed Windows x64 constant-output program",
         ));
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    let fast = if fast && windows && !direct {
-        match generate(p, opt, false) {
-            Err(e) if opt.backend == "fast" || p.modern.is_some() => return Err(e),
-            image => image.ok(),
-        }
-    } else {
-        None
-    };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     if fast && opt.backend == "fast" {
         return Err(failure("E_BACKEND", "fast requires Windows x64"));
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let fast: Option<()> = None;
+    let linux = opt.target == "linux-x64" && opt.backend == "auto";
+    let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
+        let m = module(p, opt).ok().filter(|m| !m.grows());
+        m.map(|m| crate::ir::wasm::compile(m, opt.max_output))
+    } else if linux || fast && windows && !direct {
+        match generate(p, opt, false) {
+            Err(e) if opt.backend == "fast" || p.modern.is_some() => return Err(e),
+            image => image.ok().map(|image| {
+                if linux {
+                    crate::elf::file(&image)
+                } else {
+                    image.file(p.gui)
+                }
+            }),
+        }
+    } else {
+        None
+    };
     if let Some(what) = p.modern
         && fast.is_none()
         && !direct
     {
-        let text = format!("only the fast backend supports {what}");
+        let text = format!("{what} need the fast backend for Windows or Linux on x64");
         return Err(failure("E_BACKEND", text));
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
     let kind = if direct {
         "direct"
     } else if fast.is_some() {
@@ -287,30 +295,40 @@ pub fn build(
     fs::create_dir_all(dir).map_err(io_error)?;
     sweep(dir);
     #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        // A custom or native build, and anything beyond console services,
-        // takes the full driver.
+    let image = {
         let plain = windows && !native && !p.ui && p.features & WINDOWS == 0;
-        let image = if direct {
+        if direct {
             let (payload, status) = p.constant.as_ref().unwrap();
             Some(crate::direct::image(payload, *status))
-        } else if let Some(image) = fast {
-            Some(image.file(p.gui))
-        } else if plain && env::var_os("LARP_ZIG").is_none() && env::var_os("ZIG_LIB_DIR").is_none()
+        } else if fast.is_none()
+            && plain
+            && env::var_os("LARP_ZIG").is_none()
+            && env::var_os("ZIG_LIB_DIR").is_none()
         {
             compile(p, Path::new(cc.get_program()), small)
         } else {
-            None
-        };
-        if let Some(image) = image {
-            Temp::file(dir, &image)
-                .and_then(|t| t.persist(dest))
-                .map_err(io_error)?;
-            if let Some(index) = cache {
-                index.remember(&image);
-            }
-            return Ok((image.len() as u64, false, kind));
+            fast
         }
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let image = fast;
+    if let Some(image) = image {
+        let tmp = Temp::file(dir, &image).map_err(io_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Grant execute only where the umask allowed read access.
+            let mut perms = fs::metadata(tmp.path()).map_err(io_error)?.permissions();
+            let mode = perms.mode();
+            perms.set_mode(mode | ((mode & 0o444) >> 2));
+            fs::set_permissions(tmp.path(), perms).map_err(io_error)?;
+        }
+        tmp.persist(dest).map_err(io_error)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(index) = cache {
+            index.remember(&image);
+        }
+        return Ok((image.len() as u64, false, kind));
     }
     // Compile beside the destination, then atomically replace it only on success.
     let tmp = Temp::folder(dir).map_err(io_error)?;

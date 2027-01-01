@@ -175,6 +175,8 @@ A parameter `(xs (list T))` takes the list itself, so the function can change it
 
 Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Trees and graphs are lists whose elements refer to each other by position.
 
+Recursion, lists and dicts without a size work on Windows and Linux x64. WASI has neither the address space nor the stack for them and returns `E_BACKEND`.
+
 ```larp
 (struct Node (value i64) (left u64) (right u64))
 (fn insert ((t (list Node)) (v i64)) void

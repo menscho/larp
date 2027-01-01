@@ -16,10 +16,10 @@ macro_rules! services {
 }
 
 services! {
-    JsonValid => "win_json_valid",
-    JsonGet => "win_json_get",
-    JsonQuote => "win_json_quote",
-    JsonUnquote => "win_json_unquote",
+    JsonValid => "host_json_valid",
+    JsonGet => "host_json_get",
+    JsonQuote => "host_json_quote",
+    JsonUnquote => "host_json_unquote",
     Get => "win_get",
     Sql => "win_sql",
     KeyLoad => "win_key_load",
