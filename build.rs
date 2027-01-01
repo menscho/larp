@@ -27,7 +27,6 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/larp.ico");
-    println!("cargo:rerun-if-changed=assets/ui.manifest");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     // macOS runs a temporary signed executable.
@@ -43,10 +42,6 @@ fn main() {
     }
     let dest = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut res = Vec::new();
-    resource(&mut res, 0, 0, &[]);
-    resource(&mut res, 24, 1, include_bytes!("assets/ui.manifest"));
-    fs::write(dest.join("ui.res"), &res).unwrap();
-    res.clear();
     resource(&mut res, 0, 0, &[]);
     let ico = include_bytes!("assets/larp.ico");
     assert_eq!(&ico[..4], &[0, 0, 1, 0]);

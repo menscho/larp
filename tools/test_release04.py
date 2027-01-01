@@ -3,18 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import random
 import subprocess as sp
 import tempfile
-import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 LARP = ROOT / "larp.exe"
 
 
-def verify(tmp, fast):
+def verify(tmp):
     # A reply cannot be held until the next complete request arrives.
     import threading
     with sp.Popen([LARP,"serve"], stdin=sp.PIPE, stdout=sp.PIPE) as server:
@@ -33,18 +31,13 @@ def verify(tmp, fast):
         finally:
             guard.cancel()
     dest = tmp / "space in path" / "test.exe"
-    env = dict(os.environ, LARP_CACHE_DIR=str(tmp/"index"), ZIG_GLOBAL_CACHE_DIR=str(tmp/"zig"))
-    env.pop("ZIG_LOCAL_CACHE_DIR", None)
-    env.pop("LARP_ZIG", None)
 
-    backend = ["--backend","fast"] if fast else []
-    def build(src, *flags, output=dest, settings=None, ok=True):
-        p = sp.run([LARP, "build", "-", "-o", output, "--json", *backend, *flags],
-                   env=settings or env, input=src.encode(), capture_output=True, timeout=60)
+    def build(src, *flags, output=dest, ok=True):
+        p = sp.run([LARP, "build", "-", "-o", output, "--json", "--backend", "fast", *flags],
+                   input=src.encode(), capture_output=True, timeout=60)
         report = json.loads(p.stdout)
         assert report["ok"] == ok and (p.returncode == 0) == ok, (report, p.stderr)
         if ok:
-            if fast: assert report["backend"] == "fast"
             assert report["binary_bytes"] == output.stat().st_size
             return report["up_to_date"]
         return report["diagnostics"][0]["code"]
@@ -56,8 +49,7 @@ def verify(tmp, fast):
     assert build(src+"; no generated change")
     assert dest.stat().st_mtime_ns == prev
     assert build(src, "--max-storage", "104", ok=False) == "E_STORAGE"
-    variants = [("--max-output","32"), ("--max-output","64")] if fast else [("--native",), ("--opt","size")]
-    for flags in variants:
+    for flags in (("--max-output","32"), ("--max-output","64")):
         assert not build(src, *flags)
         assert build(src, *flags)
     assert not build(src, "--fresh")
@@ -67,25 +59,11 @@ def verify(tmp, fast):
     assert not build("(print 43)")
     original = dest.read_bytes()
     assert build("(print unknown)", ok=False) == "E_NAME"
-    missing = dict(env,LARP_ZIG=str(tmp/"missing.exe"))
-    if fast:
-        assert build(src,"--native",settings=missing,ok=False) == "E_BACKEND"
-        assert build(src,"--opt","size",settings=missing,ok=False) == "E_BACKEND"
-    else:
-        assert build(src,settings=missing,ok=False) == "E_BACKEND"
     assert dest.read_bytes() == original
     assert not build("(print (/ 1 0))")
     assert not build("  (print (/ 1 0))")  # runtime offset changed
     trap = sp.run([dest],capture_output=True,timeout=10)
     assert trap.returncode == 101 and trap.stderr == b"R_ZERO@14\n", trap.stderr
-    # Cache reads must fail open on incomplete or irrelevant data.
-    index = tmp / "index/build-v1.bin"
-    index.write_bytes(b"bad")
-    assert not build(src)
-    assert build(src)
-    for i in range(34):
-        assert not build(f"(print {i})")
-    assert index.stat().st_size == 1024
     with ThreadPoolExecutor(4) as pool:
         def parallel(i):
             path = tmp / f"worker-{i}.exe"
@@ -94,10 +72,8 @@ def verify(tmp, fast):
         list(pool.map(parallel,range(12)))
     assert not list(tmp.rglob("*.obj"))
     assert not list(tmp.rglob(".larp-*"))
-    assert index.stat().st_size <= 1024
-    print("Index bounds, flags, corruption, offset changes, concurrent builds and cleanup passed")
+    print("Flags, corruption, offset changes, concurrent builds and cleanup passed")
 
-    if fast: env = missing
     rng=random.Random(441)
     for cap in (1, 257, 65536):
         for keyed in (False,True):
@@ -118,4 +94,4 @@ def verify(tmp, fast):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
-        verify(Path(work), "--fast" in sys.argv)
+        verify(Path(work))

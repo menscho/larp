@@ -1,4 +1,4 @@
-"""Differential checks for closed expressions: evaluated, generated and through C."""
+"""Differential checks for closed expressions: evaluated, generated and stored."""
 import json
 import os
 from pathlib import Path
@@ -17,17 +17,15 @@ def integer(depth):
     y=str(rng.randrange(1,64)) if op in ("/","%","<<",">>") else integer(depth-1)
     return f"({op} {integer(depth-1)} {y})"
 def compare(src,expected_backend):
-    if os.name!="nt":
-        expected_backend="fast"
     p=sp.run([LARP,"eval","-"],input=src.encode(),capture_output=True,timeout=10)
     results=[(p.returncode,p.stdout,p.stderr)]
-    for mode in ("cc","auto","fast"):
+    for mode in ("auto","fast"):
         report=json.loads(sp.check_output([LARP,"build","-","-o",exe,"--fresh","--backend",mode,"--json"],
             input=src.encode(),timeout=60))
         assert report["backend"]==(expected_backend if mode=="auto" else mode)
         p=sp.run([exe],capture_output=True,timeout=10)
         results.append((p.returncode,p.stdout,p.stderr))
-    assert results[0]==results[1]==results[2]==results[3],(src[:160],*(str(r)[:200] for r in results))
+    assert results[0]==results[1]==results[2],(src[:160],*(str(r)[:200] for r in results))
 with tempfile.TemporaryDirectory() as work:
     exe=Path(work)/"number.exe"
     compare("".join(f"(print {integer(3)})" for _ in range(256)),"direct")
@@ -44,5 +42,5 @@ with tempfile.TemporaryDirectory() as work:
                     forms.append(f"(print ({op} (if false ({ty} 0) {value}) 2))")
         compare("".join(forms),"direct")
     for trap in ("(/ 1 0)","(<< 1 64)","(% 2 0)"):
-        compare(f"(print 42)(print {trap})","cc")
+        compare(f"(print 42)(print {trap})","fast")
 print("Checked 256 random expressions, range reductions, 64 KiB output, 160 typed branches and trap locations")

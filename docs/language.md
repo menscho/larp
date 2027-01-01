@@ -12,7 +12,7 @@ The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON str
 (print (sum x (ints) (sq x)))
 ```
 
-Types, functions and tests may stand anywhere at the top level. The remaining statements run in order as the body of an implicit `main` with inferred effects and exit status zero. Their variables are not visible in functions. Each statement must return `void`, or be a `copy` or `slot` whose result is not needed. Use an explicit `main` instead when you need a custom exit status or effect limit. A file may use only one entry style.
+Types, functions and tests may stand anywhere at the top level. The remaining statements run in order as the body of an implicit `main` with inferred effects and exit status zero. Their variables are not visible in functions. Each statement must return `void`, or be a `copy`, `slot`, `push` or `pop` whose result is not needed. `(let _ x)` drops any other result. Use an explicit `main` instead when you need a custom exit status or effect limit. A file may use only one entry style.
 
 ## Functions and effects
 
@@ -23,7 +23,29 @@ Types, functions and tests may stand anywhere at the top level. The remaining st
 (test answer (== (twice 21) 42))
 ```
 
-A parameter is a pair of name and type. Each body evaluates in order and returns its last form. All earlier forms must produce `void` or, like `copy` and `slot`, have a purpose besides their result. A call may refer to a function declared later. The entry point is `main` with no parameters and an `i32` result. Libraries can be checked or tested without an entry point. The entry point cannot be called. Direct and indirect recursion are rejected.
+A parameter is a pair of name and type. Each body evaluates in order and returns its last form. All earlier forms must produce `void` or, like `copy` and `slot`, have a purpose besides their result. A call may refer to a function declared later. The entry point is `main` with no parameters and an `i32` result. Libraries can be checked or tested without an entry point. The entry point cannot be called.
+
+Functions can call themselves and each other. Every activation has its own variables and buffers, which start at zero.
+
+```larp
+(fn fact ((n u64)) u64 (if (< n 2) 1 (* n (fact (- n 1)))))
+```
+
+At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. The executable reserves addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
+
+One uppercase letter that is no declared type stands for any type in a signature.
+
+```larp
+(fn most ((a T) (b T)) T (if (> a b) a b))
+(fn insert ((xs (list T)) (i u64) (x T)) void
+  (var k (len xs))
+  (push xs x)
+  (while (> k i) (put xs k (get xs (- k 1))) (-= k 1))
+  (put xs i x))
+(print (most 3 4) " " (most 2.5 1.5))
+```
+
+Each call decides the types from its arguments, in order. Bare numbers come last, so `(most 3 x)` uses the type of `x`. If all are bare, the first one counts as `u64`, `i64` or `f64` as usual. Inside the function the letter is a type name like any other, as in `(T 0)`, `(buf b T 9)` or `(list xs T)`. The result can only use a letter that a parameter uses too. The compiler makes and checks one copy for every combination of types in use, reports it as `most:f64` and adds the types to its errors. It does not check a generic function that nothing calls. A program can have 1,024 copies. Worker functions cannot be generic.
 
 The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault` and `task` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
 
@@ -38,13 +60,14 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 (print total)
 ```
 
-`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
+`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. The name `_` binds nothing and can repeat, as in `(for _ 0 3 ...)`. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
 
 | Form | Rule |
 | --- | --- |
 | `(if condition yes no)` | Condition is bool. Branches have the same type. A branch that ends with `return`, `exit`, `break` or `continue` fits any type, and a literal beside a statement does nothing |
 | `(if condition action)` | Action returns void |
 | `(cond (c1 body...) (c2 body...) (else body...))` | The first true clause. Without `else` it returns void |
+| `(match x (case body...) ((case case) body...) (else body...))` | Compare `x`, evaluated once, with variants, integers, characters or bools. Without `else`, the cases must cover every variant |
 | `(for i start end body...)` | Evaluate u64 bounds once and visit start up to but excluding end |
 | `(for x b body...)` | Visit the elements of a buffer or view in order |
 | `(for x (ints i64) body...)` | Visit decimal values from stdin |
@@ -71,13 +94,7 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 
 Ranges evaluate both bounds once. A mapped sum binds its item exactly as `for` does and adds one number per iteration. Unsigned results add modulo 2⁶⁴ in `u64`, signed ones in `i64` and floats in `f64`. Use `do` for multiple steps. `continue` skips the current contribution and `break` returns the accumulated value. Empty sums return zero.
 
-Buffer sums take a name or slice. Unsigned elements and Boolean true counts produce `u64`. Signed sums wrap at `i64` width. Floating-point inputs accumulate in order in `f64`. In speed builds, byte sums can use SSE2, AVX2 or AVX-512BW as allowed by the target. The compiler also recognizes `(for i 0 (len b) (+= n (u64 (get b i))))` over `u8` with a mutable `u64` total. The report counts these sites in `byte_sum_ops`.
-
-### Independent sums
-
-The speed backend recognizes some loops of the form `(for i lo hi (set total (+ total (f i))))`, the equivalent `+=` update and `(sum i lo hi (f i))`. The accumulator and the input and result of `f` must be `u64`. A candidate function has a short setup, a single `while` loop and a final scalar binding. The compiler excludes calls, I/O, buffers, nested loops, `do` blocks and explicit loop exits from this optimization.
-
-The generated program can advance five independent calls at a time on one thread. A group contributes to the sum only after all its calls finish. If a runtime check fails, the program retries the group in order, preserving the original error location. Remaining iterations run one at a time. `--opt size` uses the ordinary loop throughout. The JSON field `batch_ops` counts eligible sites in reachable functions. The [Collatz example](../bench/steps_fast.larp) demonstrates the pattern.
+Buffer sums take a name or slice. Unsigned elements and Boolean true counts produce `u64`. Signed sums wrap at `i64` width. Floating-point inputs accumulate in order in `f64`.
 
 ## Numbers
 
@@ -92,6 +109,20 @@ The integer types are `u8`, `u16`, `u32`, `u64` and their signed `i` counterpart
 | Booleans | `and` `or`, unary `not` |
 | Two or more operands | `+` `-` `*` `&` `\|` `^` `min` `max` `and` `or` |
 | Any integer | `popcnt`, `clz` and `ctz` return a `u64` count |
+
+Where a value of an enum is expected, the name of a variant is enough: `add` instead of `(variant Kind add)`. This holds on the right of `==`, for arguments, fields, elements and cases. A binding of that name wins. `print` and `append` show a variant by its name.
+
+```larp
+(enum Kind num add mul)
+(fn apply ((k Kind) (a i64) (b i64)) i64
+  (match k
+    (num a)
+    (add (+ a b))
+    (mul (* a b))))
+(print (apply add 2 3) " " (if (> (arg_count) 0) "some" "no") " arguments")
+```
+
+`if`, `cond` and `match` can select a text or view wherever one is read. Each choice is then a single form, and at most one of them can be a buffer instead of a text, a list or a view of one.
 
 `popcnt` counts set bits. `clz` and `ctz` count leading and trailing zero bits. All three use the exact width of the argument, including for signed values. On zero both zero-count operations return that width. For example, `(clz (u8 1))` returns 7 and `(popcnt (i8 -1))` returns 8.
 
@@ -116,19 +147,17 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
   (and (== (get bytes 1) 1) (== (get bytes 3) 0)))
 ```
 
-`(buf name T count)` declares a zero-initialized, fixed-size array of scalars. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
+`(buf name T count)` declares a zero-initialized, fixed-size array of scalars or named values. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
 
 `(len b)` yields a `u64` length. `(get b i)` reads a scalar. `(put b i x)` writes one, after checking the index and then evaluating `x`. `(+= (get b i) x)` and the other updates change an element in place. They evaluate `b` and `i` once, check the index, read the old value and then evaluate `x`. The index is `u64` and must be less than the length. A slice `(slice b start end)` borrows the half-open range satisfying `0 <= start <= end <= len`. Checks known to fail for literal indices on fixed buffers are diagnosed during checking. Other accesses are guarded at runtime. Zero-length slices are valid.
 
 A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutation. A writable argument must be the sole reference to its underlying buffer for that call. This conservative rule applies even to disjoint slices of one buffer. Borrowed buffers cannot be stored, copied as scalar values or returned. Use a name or an inline slice wherever a buffer operand is required.
 
-`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero. The compiler counts Boolean bits directly and can use hardware vector instructions for byte buffers with `--native`. It also recognizes simple full-range byte counts such as `(for i 0 (len b) (set n (+ n (u64 (== (get b i) 10)))))`. A check report includes the logical number of packed Boolean slots and the number of byte count operations as `packed_bool_elements` and `byte_count_ops`.
+`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero.
 
-Two loop patterns can operate on packed flags. A `for` loop starting with `(if (get flags i) (continue))` or its negation can skip consecutive rejected elements. It rereads flags after each body execution so later mutations remain visible. A loop such as `(while (< j end) (put flags j true) (set j (+ j step)))` can fill regularly spaced flags using a repeating 64-bit mask for small strides or eight independent byte writes for larger strides. The compiler retains ordinary checked operations for the remaining elements. Both optimizations preserve the original loop counter.
+`--max-bytes` limits growing memory and the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
 
-`--max-bytes` limits the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 and 2,147,483,647 bytes of declared buffers.
-
-`buffer_bytes` includes private stream scratch. `storage_bytes` reports the static payload after reuse, and `reused_bytes` is the difference. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Each pool uses one physical element type. Packed flags share the `u8` pool. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude alignment and other process memory.
+`buffer_bytes` includes private stream scratch. `storage_bytes` is what the program reserves after reuse. Every buffer starts at a multiple of 16 bytes, and a `bool` takes one byte. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude other process memory.
 
 ```larp
 (buf b u8 1024) (put b 0 7)
@@ -136,6 +165,54 @@ Two loop patterns can operate on packed flags. A `for` loop starting with `(if (
 ```
 
 This program passes `--max-storage 1024`. The same program fails `--max-bytes 1024` because the declarations total 2048 bytes.
+
+## Growing memory
+
+```larp
+(fn squares ((xs (list u64)) (n u64)) void (for i 0 n (push xs (* i i))))
+(list xs u64)
+(squares xs 1000)
+(print (len xs) " " (sum xs) " " (pop xs))
+(list out u8)
+(append out "x = " (get xs 3) ", half " (fixed 0.5 2))
+(print out)
+```
+
+`(list name T)` declares an empty list. Its elements never move, because the program reserves the addresses at the start and the system supplies memory for the parts in use. There is no heap, no garbage collector and nothing to free. Memory that a list has used stays with it until the program ends.
+
+| Form | Meaning |
+| --- | --- |
+| `(push xs v)` | Evaluate `v`, add it at the end and return its position. The position can be ignored |
+| `(pop xs)` | Remove and return the last element, which can be ignored. `R_BOUNDS` if the list is empty |
+| `(append xs item...)` | Add all items, after evaluating them. A `u8` list takes everything that `print` takes, without a line feed. Other lists take buffers and views of their type |
+| `(resize xs n)` | Set the length. New elements are zero |
+| `(clear xs)` | Set the length to zero |
+
+Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
+
+A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where every activation has its own. `(list name T limit)` sets the largest number of elements instead, up to 1 TiB. Exceeding the limit traps with `R_LIST` at the whole form.
+
+A parameter `(xs (list T))` takes the list itself, so the function can change its length. A parameter `(d dict)` takes a dict. Both count as writable, so no other argument of the call can refer to the same one.
+
+Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Shorter, `(get ns i f)` and `(put ns i f v)` name the field directly, also through several levels and as a place for `set` and `+=`. Trees and graphs are lists whose elements refer to each other by position.
+
+Recursion, lists and dicts without a size work on Windows and Linux x64. WASI has neither the address space nor the stack for them and returns `E_BACKEND`.
+
+```larp
+(struct Node (value i64) (left u64) (right u64))
+(fn insert ((t (list Node)) (v i64)) void
+  (let new (push t (new Node v 0 0)))
+  (if (== new 0) (return))
+  (var i 0)
+  (while true
+    (let less (< v (get t i value)))
+    (let next (if less (get t i left) (get t i right)))
+    (if (!= next 0) (do (set i next) (continue)))
+    (if less (put t i left new) (put t i right new))
+    (return)))
+```
+
+`growing_bytes` in the report is the most that lists, growing dicts and recursive calls can add to `storage_bytes`. `--max-storage` counts both. `--max-bytes` counts it too. Programs with these features run in the evaluator and with the fast backend.
 
 ## Keys
 
@@ -146,7 +223,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-`(dict name keys bytes)` declares an empty table of at most `keys` distinct keys with at most `bytes` in total. Both are positive integer literals. The byte count defaults to 16 per key. A dict follows the scope, lifetime and budget rules of a buffer. It cannot be passed to a function.
+`(dict name keys bytes)` declares an empty table of at most `keys` distinct keys with at most `bytes` in total. Both are positive integer literals. The byte count defaults to 16 per key. A dict follows the scope, lifetime and budget rules of a buffer. `(dict name)` without sizes grows up to 67 million keys with 1 GiB in total. Functions that call themselves need a size or a dict as a parameter.
 
 Each key gets the next position, beginning at 0. Values live in ordinary buffers at the same position, so one dict can serve any number of columns of any type, and a loop over positions visits keys in the order of their first use.
 
@@ -159,7 +236,7 @@ Each key gets the next position, beginning at 0. Values live in ordinary buffers
 
 A key is a text, a `u8` view or an integer. An integer counts as its 64-bit value in eight little-endian bytes, so `(i8 -1)` and `-1` are the same key and `1` differs from `"1"`. Keys cannot be removed. The hash has no secret seed. An attacker who controls the keys can make lookups slow, never wrong.
 
-To list keys by value, sort numbers that hold both parts: `(put order i (| (<< (get n i) 32) i))`.
+To list keys by value, sort a list of positions: `(sort order x y (> (get n x) (get n y)))`.
 
 ## Counting, searching and transforming
 
@@ -183,6 +260,8 @@ To list keys by value, sort numbers that hold both parts: `(put order i (| (<< (
 `map` replaces each element of a writable buffer or slice with an expression of the same type. `filter` moves selected values to the beginning in order and returns the length of the compacted prefix. Use that prefix, since the tail can still contain old data. The original buffer length stays fixed. Both visit in index order, snapshot the current element and evaluate the expression once per visited item. Explicit mutations inside an expression can affect later iterations. `continue` skips a contribution or write. `break` stops the operation and retains the partial result. The [streaming filter](../examples/filter.larp) illustrates processing more than one read.
 
 `(sort b)` orders a buffer or slice of any scalar type in place, ascending. NaN comes last and −0 before +0.
+
+`(sort b x y condition)` orders any elements so that `x` goes before `y` if the condition is true, as in `(sort ps x y (> (field x cost) (field y cost)))`. Elements that go neither before nor after each other keep their order. It needs memory of the same size for the time of the sort. For a buffer of fixed length that counts as storage, otherwise as 1 GiB of `growing_bytes`, and more elements trap with `R_LIST`. `(text_lt a b)` compares two texts by their bytes, so `(sort order x y (text_lt (key d x) (key d y)))` sorts the positions of a dict by key.
 
 ## Parsing text
 
@@ -302,6 +381,6 @@ The loop requires the `in` effect and a writable `u8` buffer or slice. Its body 
 
 `check` reports up to ten errors, at most one per function, each with a stable code and half-open byte offsets in the original UTF-8 file. An error in an imported file names that file. `usage` shows the form that was expected, `similar` a likely name and `fix` a replacement that the compiler has checked. Lines and byte columns start at one. File, CLI and project-wide errors may have the zero-length span `[0,0)`. Status is 0 for successful compiler commands, 1 for compilation or test failure and 2 for invalid command syntax. `run` forwards the child status.
 
-Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
+Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_STACK`, `R_LIST`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
 
 The [JSON contract](spec.json) documents the line protocol. `serve` accepts one request per line up to 26 MiB, replies in order and recovers after invalid input. `open` and `apply` edit one document, `run` evaluates a program, `validate` gives a pass/fail response, `check` adds resource and function reports and `compact` canonical source. See [Editing with an agent](guide.md#editing-with-an-agent). The server starts no processes, opens no files and runs programs only in its evaluator, with limits on steps, output and storage.

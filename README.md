@@ -10,7 +10,7 @@ Larp is a small, experimental native language for agents that write programs, ch
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-This counts every word on standard input. All memory has a fixed size that the compiler reports before the program runs. There is no heap, garbage collector, recursion or undefined behavior. A failed check stops the program with a code and a source position.
+This counts every word on standard input. The compiler reports the memory of a program before it runs, and the most it can grow to. There is no heap, garbage collector or undefined behavior. A failed check stops the program with a code and a source position.
 
 ## Try it
 
@@ -33,7 +33,7 @@ target/release/larp build examples/lf.larp -o out/lf
 printf 'one\ntwo\n' | out/lf
 ```
 
-`run`, `eval`, `test`, `check` and `build --backend fast` work without any other tool for the portable core. Linux x64 builds use the built-in generator by default. For the C backend and the full Linux test suite, use `CC=clang`. Optimized Windows builds and macOS cross-builds need [Zig](https://ziglang.org/download/) 0.16. Set `LARP_ZIG` to the path of `zig.exe` if it is outside `PATH`. A finished program needs neither Larp nor Zig.
+The compiler is one file and needs no other tool, neither a C compiler nor a linker. A finished program needs nothing but the operating system.
 
 ## Working with an agent
 
@@ -74,6 +74,16 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | Source | Demonstrates |
 | --- | --- |
 | [words](examples/words.larp) | The most frequent words, with a dict and a sort |
+| [calc](examples/calc.larp) | Expressions as trees, with recursion and a simplifier |
+| [lisp](examples/lisp.larp) | A small interpreter with functions |
+| [grep](examples/grep.larp) | Patterns that compile to a program, in linear time |
+| [route](examples/route.larp) | The shortest route, with a generic priority queue |
+| [maze](examples/maze.larp) | Breadth-first search on a grid of any size |
+| [sudoku](examples/sudoku.larp) | Backtracking that finds more than one solution |
+| [huffman](examples/huffman.larp) | Codes from a heap of trees, with a round trip |
+| [bignum](examples/bignum.larp) | Exact numbers of any size |
+| [index](examples/index.larp) | The words of a text with their lines |
+| [report](examples/report.larp) | Quoted CSV fields, groups and a sort by a condition |
 | [stats](examples/stats.larp) | Mean and deviation of decimal numbers with checked parsing |
 | [dashboard](examples/dashboard.larp) | Timed CPU and RAM readings with native meters |
 | [studio](examples/studio.larp) | Native views, vector drawing and background computation |
@@ -101,30 +111,23 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | [copy](examples/copy.larp) | Binary stdin and stdout including NULs |
 | [scale](examples/scale.larp) | Exclusive writes, shared reads and floating-point reduction |
 | [sieve](examples/sieve.larp) | Fixed storage, nested loops and counting primes |
-| [odd-only sieve](bench/sieve_fast.larp) | Packed flags and bulk counting in 1 MiB |
+| [odd-only sieve](bench/sieve_fast.larp) | Marks only odd numbers |
 | [Collatz](bench/steps_fast.larp) | Skipping consecutive divisions using `ctz` |
 
 ## Limits
 
 - Larp is experimental. Version 0.6 changes some results of 0.5, see the [changes](CHANGELOG.md).
-- All capacities are literals in the source. There are no strings that grow, no recursion, no closures, no generic types and no packages.
-- A dict cannot shrink, cannot be passed to a function and has no secret hash seed.
-- The fast backend runs on Windows x64 and Linux x64. Its code is slower than optimized code.
-- Linux and WASI programs have been run. macOS programs have only been built.
+- There are no closures, no generic types and no packages. Memory of a list returns to the system only when the program ends.
+- A dict cannot shrink and has no secret hash seed.
+- Native programs run on Windows x64 and Linux x64 only. WebAssembly programs cannot use recursion or growing memory yet.
 - Encryption uses Windows CNG. Larp's bindings have had no independent security review.
 - Byte budgets cover buffers. Code, stacks, graphics objects and system libraries come on top.
 
-The Rust frontend checks names, types, borrows and effects. From there a program goes to the evaluator, to the built-in x64 generator or through C11 to Clang. See the [language reference](docs/language.md), the [guide](docs/guide.md) and the [benchmarks](bench/README.md).
-
-## Build reuse
-
-On Windows x64, `build` still parses and checks the source, enforces both budgets and emits the reachable C translation. It can skip Zig and linking if the current output matches a previously observed build. A single index at `%LOCALAPPDATA%\Larp\build-v1.bin` stores up to 32 SHA-256 digests, at most 1,024 bytes. Set `LARP_CACHE_DIR` to an absolute directory to relocate it. The index contains no source text or executables. Deleting it only causes future rebuilds.
-
-The match covers generated C including runtime offsets, compiler version, driver and Zig paths, their sizes and modification times, flags, native CPU identification for `--native`, and actual file contents. A custom `LARP_ZIG`, selected toolchain overrides, missing index or output, or an output larger than 16 MiB skips reuse. Use `--fresh` after in-place toolchain or library changes that may preserve file metadata, and for release builds from an untrusted build directory. This is a local performance feature. It provides no signature or provenance guarantee. Run and test never execute the indexed output.
+The Rust frontend checks names, types, borrows and effects. From there a program goes to the evaluator or to the built-in generator for x64 and WebAssembly. See the [language reference](docs/language.md), the [guide](docs/guide.md) and the [benchmarks](bench/README.md).
 
 ## Development
 
-Rebuild and check everything with Rust, the MSVC build tools, the Windows SDK, Python and Zig.
+Rebuild and check everything with Rust, the MSVC build tools, the Windows SDK and Python.
 
 ```powershell
 .\tools\build.ps1 -Test
@@ -132,7 +135,6 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 python tools/host.py --check
 python tools/fuzz.py --backend eval fast --count 20000
-python tools/fuzz.py --backend cc size native --count 300
 python tools/test_edits.py
 python tools/test_diff.py
 python tools/test_direct.py
@@ -145,7 +147,7 @@ python tools/test_targets.py
 python tools/agent.py
 ```
 
-`tools/fuzz.py` compares random programs with [an independent model](tools/reference.py) of the language. `python tools/host.py` rebuilds the runtime object of the fast backend after a change to the C runtime. `python tools/test_aes.py` needs the Python `cryptography` package, `tools/test_targets.py` uses WSL and Node. `tools/build.ps1 -Small` also makes a smaller and slower compiler.
+`tools/fuzz.py` compares random programs with [an independent model](tools/reference.py) of the language. `python tools/host.py` compiles the C sources of the runtime into the objects that the compiler links. That and the comparison with Clang in `bench/codegen.py` are the only steps that need [Zig](https://ziglang.org/download/) 0.16. `python tools/test_aes.py` needs the Python `cryptography` package, `tools/test_targets.py` uses WSL and Node. `tools/build.ps1 -Small` also makes a smaller and slower compiler.
 
 The [VS Code extension](editors/vscode) has highlighting, the language icon and snippets. Install `out/larp-language.vsix` with “Extensions → Install from VSIX”. Repackage it from `editors/vscode` with `npx --yes @vscode/vsce@3 package --no-dependencies --skip-license --allow-missing-repository --out ../../out/larp-language.vsix`. Then run `python tools/package.py` and `python tools/test_package.py` for the release archives.
 

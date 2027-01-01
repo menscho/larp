@@ -24,15 +24,12 @@ files = [root / name for name in (
     ".gitignore", ".vscode/tasks.json", "out/larp-language.vsix",
 )]
 # Build the shipped applications directly from the packaged sources.
-for stem, suffix, mode in [("counter", "", "speed"), ("fingerprint", "", "speed"),
-                           ("dashboard", "", "speed"), ("studio", "", "speed"),
-                           ("fingerprint", "-small", "size")]:
-    app = root / "out" / f"{stem}{suffix}.exe"
-    subprocess.run([compiler, "build", root / "examples" / f"{stem}.larp", "--opt", mode,
-                    "--fresh", "-o", app], check=True)
+for stem in ("counter", "fingerprint", "dashboard", "studio"):
+    app = root / "out" / f"{stem}.exe"
+    subprocess.run([compiler, "build", root / "examples" / f"{stem}.larp", "-o", app], check=True)
     files.append(app)
 
-for folder in ("assets", "src", "src/lower", "src/ir", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools", "editors/vscode"):
+for folder in ("assets", "src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools", "editors/vscode"):
     files.extend(f for f in (root / folder).iterdir() if f.is_file() and f.suffix not in (".pyc", ".pdb"))
 
 cli = root / "out" / f"larp-{version}-cli-windows-x64.zip"

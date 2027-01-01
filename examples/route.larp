@@ -1,0 +1,87 @@
+; Find the cheapest route with Dijkstra's algorithm and a generic heap.
+; Input lines are "from to cost", arguments are the start and the goal.
+(struct Edge (to u64) (cost u64) (next u64))
+(struct Item (cost u64) (node u64))
+(result Cost u64)
+
+(fn swap ((xs (rw T)) (i u64) (j u64)) void
+  (let x (get xs i))
+  (put xs i (get xs j))
+  (put xs j x))
+
+(fn enter ((heap (list Item)) (x Item)) void
+  (var i (push heap x))
+  (while (and (> i 0) (< (field x cost) (get heap (/ (- i 1) 2) cost)))
+    (swap heap i (/ (- i 1) 2))
+    (set i (/ (- i 1) 2))))
+
+(fn leave ((heap (list Item))) Item
+  (let top (get heap 0))
+  (swap heap 0 (- (len heap) 1))
+  (pop heap)
+  (var i 0)
+  (while true
+    (var least i)
+    (for c (+ (* 2 i) 1) (min (+ (* 2 i) 3) (len heap))
+      (if (< (get heap c cost) (get heap least cost)) (set least c)))
+    (if (== least i) (return top))
+    (swap heap i least)
+    (set i least)))
+
+; Each node has a chain of edges that starts at first[node] and ends at none.
+(fn connect ((edges (list Edge)) (first (list u64)) (from u64) (to u64) (cost u64)) void
+  (while (<= (len first) from) (push first 0xffffffffffffffff))
+  (put first from (push edges (new Edge to cost (get first from)))))
+
+(fn usage ((text (ro u8))) void
+  (eprint text)
+  (eprint "use: route FROM TO < EDGES")
+  (exit 2))
+
+(let none 0xffffffffffffffff)
+(dict names)
+(list first u64)
+(list edges Edge)
+(if (!= (arg_count) 2) (usage "expected two arguments"))
+(for line (lines)
+  (let cost (parse Cost (word line 2)))
+  (if (not (is_ok cost)) (usage line))
+  (let a (slot names (word line 0)))
+  (let b (slot names (word line 1)))
+  (connect edges first a b (unwrap cost))
+  (connect edges first b a (unwrap cost)))
+(let start (find names (arg 0)))
+(let goal (find names (arg 1)))
+(if (== (max start goal) (len names)) (usage "unknown place"))
+
+(list best u64)
+(list from u64)
+(for _ 0 (len names) (push best none) (push from none))
+(list heap Item)
+(put best start 0)
+(enter heap (new Item 0 start))
+(while (> (len heap) 0)
+  (let x (leave heap))
+  (let node (field x node))
+  (if (== node goal) (break))
+  (if (> (field x cost) (get best node)) (continue))
+  (var e (get first node))
+  (while (!= e none)
+    (let edge (get edges e))
+    (let cost (+ (field x cost) (field edge cost)))
+    (if (< cost (get best (field edge to)))
+      (do
+        (put best (field edge to) cost)
+        (put from (field edge to) node)
+        (enter heap (new Item cost (field edge to)))))
+    (set e (field edge next))))
+
+(if (== (get best goal) none) (do (print "no route") (exit 1)))
+(list path u64)
+(var at goal)
+(while (!= at none) (push path at) (set at (get from at)))
+(list out u8)
+(while (> (len path) 0)
+  (append out (key names (pop path)) (if (> (len path) 0) " - " ": ")))
+(append out (get best goal))
+(print out)

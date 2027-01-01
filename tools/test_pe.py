@@ -1,7 +1,6 @@
 """Verify Windows x64 file sections, directory RVAs and unwind ranges."""
 from pathlib import Path
 import struct
-import sys
 import subprocess as sp
 import tempfile
 
@@ -50,12 +49,7 @@ def verify(path):
         assert n and n % stride == 0
         return offset(rva, n), n // stride
 
-    # Only LLD adds a debug directory. The built-in linker needs none.
-    debug, entries = directory(6, 28) if any(unpack("II", header + 160)) else (0, 0)
-    for i in range(entries):
-        n, rva, file_offset = unpack("3I", debug + 28 * i + 16)
-        if n:
-            assert offset(rva, n) == file_offset
+    assert unpack("II", header + 160) == (0, 0)
     at, functions = directory(3, 12)
     previous_end = code
     for i in range(functions):
@@ -76,10 +70,7 @@ if __name__ == "__main__":
             if src.name == "library.larp":
                 # Standalone library has no entry point. imports.larp links it.
                 continue
-            modes = [[], ["--native"], ["--opt", "size"]]
-            if "--fast" in sys.argv:
-                modes.append(["--backend", "fast"])
-            for flags in modes:
+            for flags in ([], ["--native"], ["--backend", "fast"]):
                 sp.check_output([ROOT / "larp.exe", "build", src, "--fresh", *flags, "-o", exe])
                 if not flags and src.stem in ("hello", "scale", "imports", "ratio"):
                     assert exe.stat().st_size == 1536, src

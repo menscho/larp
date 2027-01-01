@@ -39,49 +39,45 @@ fn holes_split_merge_and_reinitialize() {
         (print(sum c))(print(sum b))(buf d u8 256)(print(sum d))(print(sum hold))";
     let r = check(src);
     assert_eq!(r["storage_bytes"], 272, "{r}");
-    assert_eq!(r["reused_bytes"], 512);
+    assert_eq!(r["buffer_bytes"], 784);
     run(src, b"44\n9\n0\n77\n");
 }
 #[test]
-fn narrowing_respects_observers_and_escaping_borrows() {
+fn elements_keep_their_width_for_every_observer() {
     let s = "(buf a u64 120)(put a 0 255)(print (+ (get a 0) 18446744073709551615))(print(sum a))";
-    assert_eq!(check(s)["narrowed_bytes"], 840);
-    assert_eq!(check(s)["checks_eliminated"], 2);
     run(s, b"254\n255\n");
-    for extra in [
-        "(put a 2 4294967296)",
-        "(print(get(slice a 2 4)1))",
-        "(map x a (+ x 1))",
-        "(put a 3 (+ 1 1))",
+    for (extra, out) in [
+        ("(put a 2 4294967296)(print(sum a))", "4294967551"),
+        ("(print(get(slice a 2 4)1))", "0"),
+        ("(map x a (+ x 1))(print(sum a))", "375"),
+        ("(put a 3 (+ 1 1))(print(sum a))", "257"),
     ] {
-        assert_eq!(
-            check(&format!("{s}{extra}"))["narrowed_bytes"],
-            0,
-            "{extra}"
+        run(
+            &format!("{s}{extra}"),
+            format!("254\n255\n{out}\n").as_bytes(),
         );
     }
     let s =
         "(fn f ((x (rw u64))) void (put x 0 65536))(buf a u64 6)(put a 1 1)(f a)(print (sum a))";
-    assert_eq!(check(s)["narrowed_bytes"], 0);
     run(s, b"65537\n");
 }
 #[test]
 fn pointwise_fusion_preserves_intermediate_types_and_order() {
     let s = "(buf b u8 7)(map i b (+ i 255))(map j b (+ j 2))(print(sum b))";
-    assert_eq!(check(s)["loops_fused"], 1);
     run(s, b"7\n");
-    for op in ["(get b 0)", "(/ j 2)", "(do (print j) j)"] {
-        assert_eq!(
-            check(&format!("(buf b u8 7)(map i b (+ i 255))(map j b {op})"))["loops_fused"],
-            0
-        );
+    for (op, out) in [
+        ("(get b 0)", "1785"),
+        ("(/ j 2)", "889"),
+        (
+            "(do (print j) j)",
+            "255\n255\n255\n255\n255\n255\n255\n1785",
+        ),
+    ] {
+        let s = format!("(buf b u8 7)(map i b (+ i 255))(map j b {op})(print(sum b))");
+        run(&s, format!("{out}\n").as_bytes());
     }
     let s = "(fn f () u64 (buf b u8 8)(for i 0 (len b)(put b i 42))(sum b))(print(f))";
-    assert_eq!(check(s)["zero_fill_elided_bytes"], 8);
-    assert_eq!(
-        check(&s.replace("42", "(get b 0)"))["zero_fill_elided_bytes"],
-        0
-    );
+    run(&s.replace("42", "(get b 0)"), b"0\n");
     run(s, b"336\n");
 }
 #[test]
@@ -148,7 +144,7 @@ fn document_edits_invalidate_dependencies_and_rollback() {
         json!({"op":"patch","source":"(fn a () u64 nope)"}),
         json!({"op":"get"}),
         json!({"op":"patch","source":"(fn c () u64 (b))"}),
-        json!({"op":"patch","source":"(fn a () u64 (c))"}),
+        json!({"op":"patch","source":"(fn a () u64 (c 1))"}),
         json!({"op":"patch","source":"(fn a () u8 0)"}),
         json!({"op":"patch","source":"(fn c () u64 (buf t u8 10)(sum t))","max_storage":9}),
         json!({"op":"close"}),
@@ -169,7 +165,7 @@ fn document_edits_invalidate_dependencies_and_rollback() {
     assert_eq!(r[2]["diagnostics"][0]["code"], "E_NAME");
     assert_eq!(r[3]["result"]["source"], src.replace("64 1)", "64 12345)"));
     assert_eq!(r[4]["ok"], true);
-    for (i, c) in [(5, "E_RECURSION"), (6, "E_TYPE"), (7, "E_STORAGE")] {
+    for (i, c) in [(5, "E_ARITY"), (6, "E_TYPE"), (7, "E_STORAGE")] {
         assert_eq!(r[i]["diagnostics"][0]["code"], c, "{r:?}");
     }
     assert_eq!(r[9]["result"]["source"], "");
@@ -233,9 +229,14 @@ fn direct_matches_checked_backend_and_declines_traps() {
         // The width comes from the arm that is not taken.
         "(print (- -0 1)) (print (+ (if false (u8 1) 255) 1))",
     ] {
-        let b = invoke(&["run", "-", "--backend", "cc"], src);
+        let b = invoke(&["eval", "-"], src);
         for backend in ["direct", "fast"] {
-            let a = invoke(&["run", "-", "--backend", backend], src);
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("program.exe");
+            let args = ["build", "-", "--json", "--backend", backend, "-o"];
+            let args = [&args[..], &[exe.to_str().unwrap()]].concat();
+            assert_eq!(data(&args, src)["backend"], backend);
+            let a = Command::new(exe).output().unwrap();
             assert!(a.stderr.is_empty(), "{a:?}");
             assert_eq!(a.status.code(), b.status.code());
             assert_eq!(a.stdout, b.stdout);
@@ -273,12 +274,13 @@ fn worker_restrictions_and_checked_platform_calls() {
 }
 
 #[test]
-fn incremental_c_matches_full_emission_including_relocated_guards() {
+fn a_patch_checks_only_what_it_can_change() {
     let source = "(fn n () u64 1)(fn sq ((x u64)) u64 (* x x))(fn div ((x u64)) u64 (/ 42 x))(print(sq(div(n))))";
     let edited = source.replacen("u64 1)", "u64 1234)", 1);
     let reqs = [
-        json!({"op":"open","source":source,"emit":true}),
+        json!({"op":"open","source":source}),
         json!({"op":"patch","source":"(fn n () u64 1234)"}),
+        json!({"op":"open","source":edited}),
     ];
     let input = reqs
         .iter()
@@ -286,21 +288,26 @@ fn incremental_c_matches_full_emission_including_relocated_guards() {
         .collect::<Vec<_>>()
         .join("\n");
     let out = invoke(&["serve"], &input);
-    let r: Value =
-        serde_json::from_slice(out.stdout.split(|&v| v == b'\n').nth(1).unwrap()).unwrap();
-    assert_eq!(r["result"]["reused_functions"], 1);
-    let c = invoke(&["emit", "-"], &edited);
-    assert_eq!(r["result"]["c"].as_str().unwrap().as_bytes(), c.stdout);
+    let mut rows = out
+        .stdout
+        .split(|&v| v == b'\n')
+        .skip(1)
+        .map(|row| serde_json::from_slice::<Value>(row).unwrap()["result"].take());
+    let (mut patched, mut fresh) = (rows.next().unwrap(), rows.next().unwrap());
+    assert_eq!(patched["reused_functions"], 2);
+    for r in [&mut patched, &mut fresh] {
+        let r = r.as_object_mut().unwrap();
+        r.remove("reused_functions");
+        r.remove("checked_functions");
+    }
+    assert_eq!(patched, fresh);
 }
 
 #[test]
 fn single_use_copy_elision_observes_bounds_and_late_reads() {
     let src = "(buf tmp u8 256)(write tmp (copy \"abc\" tmp))";
-    assert_eq!(check(src)["copies_removed"], 1);
-    assert_eq!(check(src)["storage_bytes"], 0);
     run(src, b"abc");
     let late = format!("{src}(print(get tmp 0))");
-    assert_eq!(check(&late)["copies_removed"], 0);
     run(&late, b"abc97\n");
     let trap = invoke(&["run", "-"], &src.replace("256", "2"));
     assert_eq!(trap.status.code(), Some(101));

@@ -1637,8 +1637,7 @@ pub struct Config {
 fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
     Gen::new(m, popcnt, &MACHINE)
 }
-/// None when the program needs more stack than a default thread offers, or
-/// when the linker declines.
+/// None when one frame is too large, or when the linker declines.
 pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut g = generator(m, config.popcnt);
     g.regs.vector = !config.mac;
@@ -1675,6 +1674,23 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         let f = g.symbol("host_start");
         g.a.call_symbol(f);
     }
+    // Linux gives eight megabytes, so a recursive program brings its stack.
+    let deep = config.linux && m.funcs.iter().any(|f| f.group != 0);
+    let pages = deep.then(|| {
+        g.a.imm(RCX, 1);
+        g.a.code.len() - 4
+    });
+    if deep {
+        let f = g.symbol("host_stack");
+        g.a.call_symbol(f);
+        g.a.load(RSP, Rm::Reg(RAX));
+    }
+    if m.arena() != 0 {
+        g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
+        g.a.imm(RDX, m.arena());
+        let f = g.symbol("host_arena");
+        g.a.call_symbol(f);
+    }
     let at = g.a.call();
     g.calls.push((at, m.entry));
     g.a.extend(RCX, Rm::Reg(RAX), 32, false);
@@ -1686,8 +1702,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order(m) {
         g.function(i)?;
     }
-    if g.regs.stack.iter().any(|&size| size > 700 << 10) {
-        return None;
+    // Services need a part of the stack too, and a worker can need the most.
+    let most = (0..m.funcs.len()).map(|f| g.regs.depth(m, f)).max()?;
+    let stack = (most + (256 << 10)).next_multiple_of(1 << 16);
+    if let Some(at) = pages {
+        g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
     }
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
@@ -1748,7 +1767,9 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
-    link::link(&objects, entry, config.linux)
+    let mut image = link::link(&objects, entry, config.linux)?;
+    image.stack = stack.max(image.stack);
+    Some(image)
 }
 
 #[cfg(test)]

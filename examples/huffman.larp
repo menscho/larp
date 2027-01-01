@@ -1,0 +1,89 @@
+; Huffman codes for the bytes of stdin: the table, the sizes and a check that
+; decoding gives the text back.
+(struct Tree (count u64) (byte u8) (left u64) (right u64))
+(struct Code (bits u64) (size u64))
+
+; A heap of node numbers, the rarest on top. Ties keep the older node first.
+(fn before ((trees (ro Tree)) (a u64) (b u64)) bool
+  (let x (get trees a count))
+  (let y (get trees b count))
+  (or (< x y) (and (== x y) (< a b))))
+
+(fn add ((heap (list u64)) (trees (ro Tree)) (node u64)) void
+  (var i (push heap node))
+  (while (and (> i 0) (before trees node (get heap (/ (- i 1) 2))))
+    (put heap i (get heap (/ (- i 1) 2)))
+    (set i (/ (- i 1) 2)))
+  (put heap i node))
+
+(fn take ((heap (list u64)) (trees (ro Tree))) u64
+  (let top (get heap 0))
+  (let last (pop heap))
+  (if (== (len heap) 0) (return top))
+  (var i 0)
+  (while (< (+ (* i 2) 1) (len heap))
+    (var child (+ (* i 2) 1))
+    (if (and (< (+ child 1) (len heap)) (before trees (get heap (+ child 1)) (get heap child)))
+      (+= child 1))
+    (if (not (before trees (get heap child) last)) (break))
+    (put heap i (get heap child))
+    (set i child))
+  (put heap i last)
+  top)
+
+; Leaves are their own children.
+(fn walk ((trees (ro Tree)) (node u64) (bits u64) (size u64) (codes (rw Code))) void
+  (let t (get trees node))
+  (if (== (field t left) node)
+    (put codes (u64 (field t byte)) (new Code bits (max size 1)))
+    (do
+      (walk trees (field t left) (* bits 2) (+ size 1) codes)
+      (walk trees (field t right) (+ (* bits 2) 1) (+ size 1) codes))))
+
+(list text u8)
+(for c (chunks) (append text c))
+(if (== (len text) 0) (do (print "no input") (exit 0)))
+
+(buf counts u64 256)
+(for c text (+= (get counts (u64 c)) 1))
+(list trees Tree)
+(list heap u64)
+(for i 0 256
+  (if (> (get counts i) 0)
+    (do
+      (let leaf (push trees (new Tree (get counts i) (u8 i) (len trees) (len trees))))
+      (add heap trees leaf))))
+(while (> (len heap) 1)
+  (let a (take heap trees))
+  (let b (take heap trees))
+  (let both (+ (get trees a count) (get trees b count)))
+  (let parent (push trees (new Tree both 0 a b)))
+  (add heap trees parent))
+(let root (get heap 0))
+(buf codes Code 256)
+(walk trees root 0 0 codes)
+
+(list packed bool)
+(for c text
+  (let code (get codes (u64 c)))
+  (for i 0 (field code size)
+    (push packed (== (& (>> (field code bits) (- (field code size) i 1)) 1) 1))))
+
+(list back u8)
+(var node root)
+(for bit packed
+  (set node (if bit (get trees node right) (get trees node left)))
+  (if (== (get trees node left) node) (do (push back (get trees node byte)) (set node root))))
+(assert (text_eq text back))
+
+(list order u64)
+(for i 0 256 (if (> (get counts i) 0) (push order i)))
+(sort order a b (> (get counts a) (get counts b)))
+(list bits u8)
+(for i order
+  (let code (get codes i))
+  (clear bits)
+  (for k 0 (field code size)
+    (push bits (+ '0' (u8 (& (>> (field code bits) (- (field code size) k 1)) 1)))))
+  (print i " " (get counts i) " " bits))
+(print (len text) " bytes, " (/ (+ (len packed) 7) 8) " packed")

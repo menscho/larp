@@ -11,8 +11,6 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      CC: clang
     steps:
       - uses: actions/checkout@v4
       - name: Compiler
@@ -31,13 +29,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      # Only on the path: LARP_ZIG would select the C route for everything.
-      - name: Zig for the C route
-        shell: pwsh
-        run: |
-          python -m pip install --quiet ziglang==0.16.0
-          $zig = python -c "import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).parent)"
-          Add-Content $env:GITHUB_PATH $zig
       - name: Compiler
         run: |
           rustc --version
@@ -48,15 +39,18 @@ jobs:
       - name: Tests
         run: cargo test --release --locked
       - name: Random programs against the model
-        run: |
-          python tools/fuzz.py --backend eval fast --count 6000 --seed ${{ github.run_number }}000000 --jobs 4
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tools/fuzz.py --backend cc --count 60 --seed ${{ github.run_number }}500000 --jobs 4
+        run: python tools/fuzz.py --backend eval fast --count 9000 --seed ${{ github.run_number }}000000 --jobs 4
       - name: Tools
         run: |
           python tools/test_diff.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/test_direct.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/test_edits.py --kills 10
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/test_streams.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/test_pe.py
   arm64:
     strategy:
       fail-fast: false
@@ -65,7 +59,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      CC: clang
       CARGO_BUILD_JOBS: 4
       RUST_TEST_THREADS: 4
     steps:

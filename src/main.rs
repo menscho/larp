@@ -1,23 +1,18 @@
 //! The compiler. `start.rs` is the program around it.
 mod advisor;
 mod agent;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod build_cache;
+mod check;
 mod diagnose;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod direct;
 mod driver;
 mod elf;
+mod expand;
 mod ir;
 mod json;
 mod link;
-mod lower;
 mod macho;
 mod memory;
 mod modules;
 mod observe;
-#[cfg(windows)]
-mod pe;
 mod program;
 mod records;
 mod storage;
@@ -49,22 +44,20 @@ const HELP: &str = concat!(
   larp serve                            JSON Lines checks on stdin and stdout
   larp check FILE [--json]              validate types, effects and buffers
   larp compact FILE                     print canonical compact source
-  larp emit FILE                        emit a C11 translation unit to stdout
   larp build FILE [-o EXE] [--json]     build a native executable
   larp run FILE [-- ARG...]             run at once with inherited stdio and status
   larp eval FILE [-- ARG...]            run in the portable evaluator
   larp test FILE [--json]               run embedded tests and report every failure
 
-  --backend auto|fast|direct|cc    fast generates x64 code without a C toolchain,
-                   direct embeds the output of closed programs, cc optimizes
-  --target host|linux-x64|linux-arm64|macos-arm64|macos-x64|wasm32-wasi   build target
+  --backend auto|fast|direct   auto embeds the output of a short program without
+                   input, fast never does, direct requires it
+  --target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi   build target
   --timeout-ms N   stop a run or test after N milliseconds
   --max-output N   enforce a stdout byte limit on generated programs
   --max-bytes N    reject more than N bytes of declared, reachable buffers
   --max-storage N  cap buffer storage after reuse of disjoint lifetimes
-  --fresh          build without reading or updating the build index
-  --opt speed|size select native optimization (default speed)
-  --native         optimize for the current host CPU
+  --fresh          write the output even if it would not change
+  --native         use all instructions of this computer's CPU
   FILE may be - for source from stdin. Builds default to out/<name>."#
 );
 
@@ -80,11 +73,8 @@ struct Options {
     storage: Option<u64>,
     native: bool,
     fresh: bool,
-    small: bool,
     target: String,
     backend: String,
-    /// An explicit request for the optimizer.
-    tuned: bool,
     /// Arguments for the program after `--`.
     args: Vec<String>,
     timeout: Option<u64>,
@@ -114,42 +104,24 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
                 return Ok(opt);
             }
             "--json" => opt.json = true,
-            "--native" => (opt.native, opt.tuned) = (true, true),
+            "--native" => opt.native = true,
             "--fresh" => opt.fresh = true,
             "--target" => {
                 opt.target = it
                     .next()
-                    .filter(|v| {
-                        matches!(
-                            v.as_str(),
-                            "host"
-                                | "linux-x64"
-                                | "linux-arm64"
-                                | "macos-arm64"
-                                | "macos-x64"
-                                | "wasm32-wasi"
-                        )
-                    })
+                    .filter(|v| v == "host" || driver::TARGETS.contains(&v.as_str()))
                     .ok_or_else(|| invalid("unknown target"))?;
             }
             "--backend" => {
                 opt.backend = it
                     .next()
-                    .filter(|v| matches!(v.as_str(), "auto" | "fast" | "direct" | "cc"))
-                    .ok_or_else(|| invalid("expected auto, fast, direct or cc"))?
+                    .filter(|v| matches!(v.as_str(), "auto" | "fast" | "direct"))
+                    .ok_or_else(|| invalid("expected auto, fast or direct"))?
             }
             "--" => {
                 opt.args.extend(it.by_ref());
                 if !matches!(opt.cmd.as_str(), "run" | "eval") {
                     return Err(invalid("program arguments require run or eval"));
-                }
-            }
-            "--opt" => {
-                opt.tuned = true;
-                opt.small = match it.next().as_deref() {
-                    Some("size") => true,
-                    Some("speed") => false,
-                    _ => return Err(invalid("--opt needs size or speed")),
                 }
             }
             "-o" => opt.output = Some(it.next().ok_or_else(|| invalid("-o needs a path"))?.into()),
@@ -193,7 +165,6 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             | "build"
             | "run"
             | "eval"
-            | "emit"
             | "compact"
             | "test"
     ) {
@@ -215,20 +186,17 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     if opt.cmd != "build" && opt.output.is_some() {
         return Err(invalid("-o requires build"));
     }
-    if opt.cmd != "build" && opt.fresh {
-        return Err(invalid("--fresh requires build"));
+    if opt.cmd != "build" && (opt.fresh || opt.native) {
+        return Err(invalid("--fresh and --native require build"));
     }
-    if opt.json && matches!(opt.cmd.as_str(), "run" | "emit" | "compact") {
+    if opt.json && matches!(opt.cmd.as_str(), "run" | "compact") {
         return Err(invalid("--json supports check, build, test and spec"));
     }
     if opt.timeout.is_some() && !matches!(opt.cmd.as_str(), "run" | "test") {
         return Err(invalid("--timeout-ms requires run or test"));
     }
-    let ours = matches!(opt.backend.as_str(), "fast" | "direct");
-    if opt.target != "host" && (opt.cmd != "build" || opt.native || ours) {
-        return Err(invalid(
-            "cross targets require build without --native, fast or direct",
-        ));
+    if opt.target != "host" && (opt.cmd != "build" || opt.native) {
+        return Err(invalid("cross targets require build without --native"));
     }
     Ok(opt)
 }
@@ -266,16 +234,7 @@ fn evaluate(p: program::Program, args: &[String]) -> Result<i32> {
             "expected top-level statements or (fn main () i32 ...)",
         ));
     }
-    let m = p.module.unwrap().map_err(|u| {
-        let at = Span {
-            start: u.at,
-            end: u.at,
-        };
-        at.err(
-            "E_EVAL",
-            format!("the evaluator does not support '{}', use larp run", u.op),
-        )
-    })?;
+    let m = p.module.unwrap().map_err(|u| u.error("E_EVAL"))?;
     // A program that reads nothing must not wait for the end of a terminal.
     let mut input = Vec::new();
     if m.reads() {
@@ -443,16 +402,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         "eval" => program::Goal::Run(false),
         _ => program::Goal::Build,
     };
-    let mut p = program::compile(&nodes, goal, opt.budget, opt.storage)?;
-    if let Some(n) = opt.max_output {
-        p.c.insert_str(0, &format!("#define L_MAX_OUTPUT {n}ULL\n"));
-        if p.constant
-            .as_ref()
-            .is_some_and(|(out, _)| out.len() as u64 > n)
-        {
-            p.constant = None;
-        }
-    }
+    let p = program::compile(&nodes, goal, opt.budget, opt.storage)?;
     if opt.cmd == "compact" {
         println!("{}", syntax::compact(&nodes));
         return Ok(0);
@@ -499,10 +449,6 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
                 "expected top-level statements or (fn main () i32 ...)",
             ));
         }
-        "emit" => {
-            print!("{}", p.c);
-            return Ok(0);
-        }
         _ => {}
     }
     if opt.cmd == "build" {
@@ -538,8 +484,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
                 "refusing to overwrite source or compiler",
             ));
         }
-        let fast = opt.backend == "fast";
-        let (bytes, reused, backend) = driver::build(&p, &dest, opt, !opt.fresh, fast)?;
+        let (bytes, reused, backend) = driver::build(&p, &dest, opt)?;
         let mut data = p.report;
         data["target"] = json!(opt.target);
         data["backend"] = json!(backend);
@@ -554,38 +499,21 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         );
         return Ok(0);
     }
-    let quick = opt.backend == "fast"
-        || (opt.backend == "auto"
-            && !opt.tuned
-            && (!cfg!(windows) || env::var_os("LARP_ZIG").is_none()));
     if goal == program::Goal::Test
-        && quick
         && let Some(status) = check_tests(&p, opt)
     {
         return Ok(status);
     }
+    // A window needs the manifest in the resources of a file.
     #[cfg(larp_jit)]
-    // A window needs the generated image's common-controls manifest.
-    if goal != program::Goal::Test && quick && !p.ui {
-        #[cfg(target_arch = "x86_64")]
-        let popcnt = std::arch::is_x86_feature_detected!("popcnt");
-        #[cfg(target_arch = "aarch64")]
-        let popcnt = false;
-        match driver::generate(&p, opt, popcnt) {
-            Ok(image) => {
-                launch(&image, opt);
-            }
-            Err(e) if opt.backend == "fast" => return Err(e),
-            Err(_) => {}
-        }
+    if goal != program::Goal::Test && !p.ui {
+        launch(&driver::generate(&p, opt)?, opt);
     }
     let tmp = temp::Temp::folder(&env::temp_dir()).map_err(driver::io_error)?;
     let dest = tmp
         .path()
         .join(format!("program{}", env::consts::EXE_SUFFIX));
-    driver::build(&p, &dest, opt, false, quick)?;
-    drop(p.c);
-    drop(p.report);
+    driver::build(&p, &dest, opt)?;
     let mut cmd = Command::new(dest);
     cmd.args(&opt.args);
     if goal == program::Goal::Test {

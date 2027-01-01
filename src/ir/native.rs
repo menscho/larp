@@ -1,6 +1,6 @@
 //! Shared allocation and calling convention.
 //! Callees normally precede callers so we know which registers a call
-//! changes. Allocate disjoint live segments together, with saves around
+//! changes. Calls inside a cycle assume the worst. Allocate disjoint live segments together, with saves around
 //! cold calls when that keeps a hot value out of the frame.
 use super::build::system::Sys;
 use super::*;
@@ -47,7 +47,9 @@ pub(super) struct Registers {
     pub vector: bool,
     pub(super) machine: &'static Machine,
     pub(super) changes: Vec<u32>,
-    pub(super) stack: Vec<u32>,
+    pub(super) stack: Vec<u64>,
+    // Largest frame and deepest outside call of each recursive group.
+    groups: HashMap<u32, (u64, u64)>,
     pub(super) area: u32,
     pub(super) threaded: bool,
     // The current function.
@@ -121,18 +123,6 @@ fn reads(op: &Op, mut f: impl FnMut(Reg)) {
         Op::Ret { v } => v.iter().for_each(one),
         Op::Exit { v } => one(v),
         Op::Jump { .. } | Op::Addr { .. } | Op::Trap { .. } => {}
-    }
-}
-fn writes(op: &Op, mut f: impl FnMut(Reg)) {
-    match op {
-        Op::Set { d, .. }
-        | Op::Un { d, .. }
-        | Op::Cast { d, .. }
-        | Op::Bin { d, .. }
-        | Op::Load { d, .. }
-        | Op::Addr { d, .. } => f(*d),
-        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
-        _ => {}
     }
 }
 /// Operations that matter only through their single result.
@@ -367,9 +357,17 @@ impl Host {
             Host::Zero => "host_zero",
             Host::Copy => "host_copy",
             Host::Equal => "host_equal",
+            Host::Less => "host_less",
             Host::Dict => "host_dict",
             Host::Slot => "host_slot",
             Host::Key => "host_key",
+            Host::Table => "host_table",
+            Host::SlotAny => "host_slot_any",
+            Host::KeyAny => "host_key_any",
+            Host::Show(Ty::F(32)) => "host_show_f32",
+            Host::Show(Ty::Bool) => "host_show_b",
+            Host::Show(ty) => ["host_show_u", "host_show_i", "host_show_f64"][kind(ty) as usize],
+            Host::ShowFixed => "host_show_fixed",
             Host::Cut => "host_cut",
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
@@ -413,6 +411,7 @@ impl<'a, A: Default> Generator<'a, A> {
                 vector: machine.x64,
                 changes: vec![machine.changes; m.funcs.len()],
                 stack: vec![0; m.funcs.len()],
+                groups: HashMap::default(),
                 area: 0,
                 threaded: m
                     .funcs
@@ -475,6 +474,12 @@ impl Registers {
             self.area = self.area.max(a);
         }
         places
+    }
+
+    /// Stack below a call, once everything that it reaches is compiled.
+    pub fn depth(&self, m: &Module, f: usize) -> u64 {
+        let group = self.groups.get(&m.funcs[f].group);
+        group.map_or(self.stack[f], |g| NEST * g.0 + g.1)
     }
 
     pub fn plan(&mut self, m: &Module, index: usize) -> Option<Plan> {
@@ -965,12 +970,20 @@ impl Registers {
             changes |= m;
         }
         for op in &ops {
-            if let Op::Call { f, .. } = op {
-                below = below.max(self.stack[*f as usize]);
+            if let Op::Call { f: to, .. } = op
+                && (f.group == 0 || m.funcs[*to as usize].group != f.group)
+            {
+                below = below.max(self.depth(m, *to as usize));
             }
         }
         self.changes[index] = changes;
-        self.stack[index] = below + self.frame + 8;
+        let frame = u64::from(self.frame) + 8;
+        if f.group == 0 {
+            self.stack[index] = below + frame;
+        } else {
+            let g = self.groups.entry(f.group).or_default();
+            *g = (g.0.max(frame), g.1.max(below));
+        }
         self.locs = locs;
 
         // A parameter that only unreachable code reads has no claim to its

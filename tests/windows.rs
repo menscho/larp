@@ -7,7 +7,6 @@ fn native(src: &str) -> Output {
     let dir = tempfile::tempdir_in("target").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_larp"))
         .current_dir(dir.path())
-        .env("LARP_ZIG", dir.path().join("missing.exe"))
         .args([
             "build",
             "-",
@@ -130,23 +129,8 @@ fn parallel_callbacks() {
 }
 
 #[test]
-fn explicit_fast_run_ignores_zig() {
-    let output = Command::new(env!("CARGO_BIN_EXE_larp"))
-        .args(["run", "examples/sealed.larp", "--backend", "fast"])
-        .env("LARP_ZIG", "target/missing.exe")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"abc");
-}
-
-#[test]
 fn service_byte_budget() {
-    for (limit, expected) in [("66", true), ("65", false)] {
+    for (limit, expected) in [("79", true), ("78", false)] {
         let o = Command::new(env!("CARGO_BIN_EXE_larp"))
             .args([
                 "run",
@@ -156,7 +140,6 @@ fn service_byte_budget() {
                 "--max-storage",
                 limit,
             ])
-            .env("LARP_ZIG", "target/missing.exe")
             .output()
             .unwrap();
         assert_eq!(

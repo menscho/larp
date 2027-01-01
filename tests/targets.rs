@@ -4,7 +4,6 @@ fn build(target: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("app");
     let out = Command::new(env!("CARGO_BIN_EXE_larp"))
-        .env("LARP_ZIG", dir.path().join("missing"))
         .args([
             "build",
             "examples/lf.larp",
@@ -90,8 +89,6 @@ fn linux_host_builds_elf_and_runs_without_a_file() {
     let missing = dir.path().join("missing");
     let out = Command::new(env!("CARGO_BIN_EXE_larp"))
         .env("TMPDIR", &missing)
-        .env("CC", &missing)
-        .env("LARP_ZIG", &missing)
         .args(["run", "examples/hello.larp"])
         .output()
         .unwrap();

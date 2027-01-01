@@ -1,5 +1,4 @@
-//! Forms added in 0.6, each through the evaluator, the built-in generator and
-//! the C backend, plus the editing protocol.
+//! Forms added in 0.6, through the evaluator, the generator and the editing protocol.
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -26,10 +25,13 @@ impl Program {
     }
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
-        let mut modes = vec![vec!["eval", path], vec!["run", path, "--backend", "cc"]];
+        let mut modes = vec![vec!["eval", path]];
         if cfg!(any(
             larp_jit,
-            all(target_os = "macos", target_arch = "aarch64")
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
         )) {
             modes.push(vec!["run", path, "--backend", "fast"]);
         }
@@ -700,7 +702,7 @@ fn limits_persist_and_unknown_fields_fail() {
         json!({"op":"open","source":"(fn f () u64 1) (print (f))","max_storage":64}),
         json!({"op":"apply","edits":[{"put":"(fn f () u64 (buf b u8 9000) (len b))"}]}),
         json!({"op":"check","source":"(print 1)","max_byte":0}),
-        json!({"op":"apply","edits":[{"put":"(fn f () u64 (g)) (fn g () u64 (f))"}]}),
+        json!({"op":"apply","edits":[{"put":"(fn f () u64 (g)) (fn g () u64 (f 1))"}]}),
         json!({"op":"apply","edits":[{"drop":"f"}]}),
         json!({"op":"apply","edits":[{"put":"(fn f () u64 2)"},{"drop":"f"}]}),
         json!({"op":"get"}),
@@ -715,7 +717,7 @@ fn limits_persist_and_unknown_fields_fail() {
             "-",
             "E_STORAGE",
             "E_REQUEST",
-            "E_RECURSION",
+            "E_ARITY",
             "E_FN",
             "E_REQUEST"
         ]

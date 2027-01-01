@@ -1,6 +1,7 @@
+use crate::records::Records;
 use crate::syntax::{Form, Node, Result, Span, character};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     U(u8),
     I(u8),
@@ -8,6 +9,8 @@ pub enum Ty {
     Bool,
     Unit,
     Named(u16),
+    /// The letter for a type in the signature of a generic function.
+    Any(u8),
 }
 pub const U64: Ty = Ty::U(64);
 pub const I32: Ty = Ty::I(32);
@@ -32,6 +35,14 @@ impl Ty {
         })
     }
 
+    /// The name in the source of a scalar type.
+    pub fn word(self) -> Option<&'static str> {
+        let all = [
+            "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool",
+        ];
+        all.into_iter().find(|s| Self::parse(s) == Some(self))
+    }
+
     pub fn at(n: &Node) -> Result<Self> {
         Self::parse(n.atom()?).ok_or_else(|| n.span.err("E_TYPE", "unknown scalar type"))
     }
@@ -43,25 +54,6 @@ impl Ty {
         }
     }
 
-    pub fn c(self) -> std::borrow::Cow<'static, str> {
-        match self {
-            Self::U(8) => "uint8_t",
-            Self::U(16) => "uint16_t",
-            Self::U(32) => "uint32_t",
-            Self::U(64) => "uint64_t",
-            Self::I(8) => "int8_t",
-            Self::I(16) => "int16_t",
-            Self::I(32) => "int32_t",
-            Self::I(64) => "int64_t",
-            Self::F(32) => "float",
-            Self::F(64) => "double",
-            Self::Bool => "_Bool",
-            Self::Unit => "void",
-            Self::Named(k) => return format!("T{k}").into(),
-            _ => unreachable!("invalid scalar width"),
-        }
-        .into()
-    }
     pub fn bits(self) -> u8 {
         match self {
             Self::U(n) | Self::I(n) | Self::F(n) => n,
@@ -95,6 +87,7 @@ impl std::fmt::Display for Ty {
             Self::Bool => out.write_str("bool"),
             Self::Unit => out.write_str("void"),
             Self::Named(k) => write!(out, "type#{k}"),
+            Self::Any(c) => write!(out, "{}", *c as char),
         }
     }
 }
@@ -104,29 +97,14 @@ pub enum Mode {
     Value,
     Read,
     Write,
+    List,
+    Dict,
 }
 
 pub struct Param<'a> {
     pub name: &'a str,
     pub ty: Ty,
     pub mode: Mode,
-}
-
-impl Param<'_> {
-    pub fn c(&self, i: usize) -> String {
-        let c = self.ty.c();
-        match self.mode {
-            Mode::Value => format!("{c} p{i}"),
-            Mode::Read if self.ty == Ty::Bool => {
-                format!("const uint8_t *p{i}, uint64_t n{i}, uint64_t bit{i}")
-            }
-            Mode::Write if self.ty == Ty::Bool => {
-                format!("uint8_t *restrict p{i}, uint64_t n{i}, uint64_t bit{i}")
-            }
-            Mode::Read => format!("const {c} *p{i}, uint64_t n{i}"),
-            Mode::Write => format!("{c} *restrict p{i}, uint64_t n{i}"),
-        }
-    }
 }
 
 pub const INPUT: u16 = 1;
@@ -149,17 +127,11 @@ const EFFECTS: [(u16, &str); 9] = [
     (TASK, "task"),
     (ARGS, "args"),
 ];
-pub const TEXT: u32 = 1;
-pub const JSON: u32 = 2;
-pub const FILES: u32 = 4;
-pub const HTTP: u32 = 8;
-pub const SQL: u32 = 16;
-pub const PACK: u32 = 32;
-pub const KEYS: u32 = 64;
-pub const THREADS: u32 = 128;
-pub const DESKTOP: u32 = 256;
-pub const GPU: u32 = 512;
-pub const WINDOWS: u32 = FILES | HTTP | SQL | PACK | KEYS | THREADS | DESKTOP | GPU;
+/// What a program needs from its target besides effects. `SYSTEM` stands for
+/// services that only Windows has.
+pub const THREADS: u8 = 1;
+pub const CRYPTO: u8 = 2;
+pub const SYSTEM: u8 = 4;
 
 pub fn effects(bits: u16) -> Vec<&'static str> {
     let used = EFFECTS.into_iter().filter(|(bit, _)| bits & bit != 0);
@@ -182,15 +154,48 @@ pub fn update(op: &str) -> Option<&str> {
     .then_some(base)
 }
 
+/// The body of a function. An instance of a generic one has its own.
+pub enum Code<'a> {
+    Source(&'a [Node<'a>]),
+    Own(Box<[Node<'a>]>),
+}
+impl<'a> std::ops::Deref for Code<'a> {
+    type Target = [Node<'a>];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Source(body) => body,
+            Self::Own(body) => body,
+        }
+    }
+}
+
+/// The type behind each letter of a generic function.
+pub type Binds = Vec<(u8, Ty)>;
+
+/// Copy a form with types in place of the letters.
+fn bound<'a>(n: &Node<'a>, binds: &Binds, records: &'a Records) -> Node<'a> {
+    let form = match &n.form {
+        Form::Atom(s) => {
+            let hit = binds.iter().find(|b| s.as_bytes() == [b.0]);
+            Form::Atom(hit.map_or(s, |b| records.word(b.1)))
+        }
+        Form::Text(s) => Form::Text(s.clone()),
+        Form::List(v) => Form::List(v.iter().map(|n| bound(n, binds, records)).collect()),
+    };
+    Node { form, span: n.span }
+}
+
 pub struct Function<'a> {
     pub name: &'a str,
     pub span: Span,
     pub params: Vec<Param<'a>>,
     pub ret: Ty,
     pub allow: Option<u16>,
-    pub body: &'a [Node<'a>],
+    pub body: Code<'a>,
     pub test: bool,
     pub script: bool,
+    /// What this instance of a generic function stands for.
+    pub binds: Binds,
 }
 
 /// Names that no function or type can take.
@@ -221,7 +226,7 @@ pub const SOFT: &[&str] = &[
 ];
 
 impl<'a> Function<'a> {
-    pub fn parse(node: &'a Node, types: &crate::records::Records) -> Result<Self> {
+    pub fn parse(node: &'a Node, types: &Records) -> Result<Self> {
         let (head, args) = node.call()?;
         if let ("test", [id, body @ ..]) = (head, args) {
             if body.is_empty() {
@@ -235,9 +240,10 @@ impl<'a> Function<'a> {
                 params: vec![],
                 ret: Ty::Bool,
                 allow: Some(0),
-                body,
+                body: Code::Source(body),
                 test: true,
                 script: false,
+                binds: vec![],
             });
         }
         let ("fn", [id, arguments, output, mut_body @ ..]) = (head, args) else {
@@ -251,6 +257,11 @@ impl<'a> Function<'a> {
             let text = format!("'{name}' is built in, choose another function name");
             return Err(id.span.err("E_NAME", text));
         }
+        let letter = |n: &Node| match n.atom().ok()?.as_bytes() {
+            [c @ b'A'..=b'Z'] if types.at(n).is_err() => Some(Ty::Any(*c)),
+            _ => None,
+        };
+        let stored = |n| letter(n).map_or_else(|| types.stored(n), Ok);
         let mut params = Vec::<Param>::new();
         for p in arguments.list()? {
             let [arg, t] = p.list()? else {
@@ -265,12 +276,18 @@ impl<'a> Function<'a> {
             }
             let (ty, mode) = match &t.form {
                 Form::List(v) => match v.as_ref() {
-                    [m, ty] if m.is("ro") => (Ty::scalar(ty)?, Mode::Read),
-                    [m, ty] if m.is("rw") => (Ty::scalar(ty)?, Mode::Write),
-                    _ => return Err(t.span.err("E_PARAM", "expected (ro T) or (rw T)")),
+                    [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
+                    [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),
+                    [m, ty] if m.is("list") => (stored(ty)?, Mode::List),
+                    _ => {
+                        return Err(t
+                            .span
+                            .err("E_PARAM", "expected (ro T), (rw T), (list T) or dict"));
+                    }
                 },
+                _ if t.is("dict") => (Ty::U(8), Mode::Dict),
                 _ => {
-                    let ty = types.at(t)?;
+                    let ty = letter(t).map_or_else(|| types.at(t), Ok)?;
                     if ty == Ty::Unit {
                         return Err(t.span.err("E_TYPE", "void parameter"));
                     }
@@ -279,7 +296,11 @@ impl<'a> Function<'a> {
             };
             params.push(Param { name: a, ty, mode });
         }
-        let ret = types.at(output)?;
+        let ret = letter(output).map_or_else(|| types.at(output), Ok)?;
+        if matches!(ret, Ty::Any(_)) && params.iter().all(|p| p.ty != ret) {
+            let text = format!("a parameter must use {ret} too, or the type is unknown");
+            return Err(output.span.err("E_TYPE", text));
+        }
         if name == "main" && (!params.is_empty() || ret != I32) {
             return Err(node
                 .span
@@ -317,25 +338,41 @@ impl<'a> Function<'a> {
             params,
             ret,
             allow,
-            body,
+            body: Code::Source(body),
             test: false,
             script: false,
+            binds: vec![],
         })
     }
 
-    pub fn prototype(&self, index: usize) -> String {
-        let args = if self.params.is_empty() {
-            "void".into()
-        } else {
-            self.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| p.c(i))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        format!("static {} f{index}({args})", self.ret.c())
+    pub fn generic(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.ty, Ty::Any(_)))
     }
+    /// The same function for chosen types.
+    pub fn instance(&self, binds: &Binds, records: &'a Records) -> Self {
+        let params = self.params.iter().map(|p| Param {
+            ty: resolve(p.ty, binds),
+            ..*p
+        });
+        Self {
+            params: params.collect(),
+            ret: resolve(self.ret, binds),
+            body: Code::Own(self.body.iter().map(|n| bound(n, binds, records)).collect()),
+            binds: binds.clone(),
+            ..*self
+        }
+    }
+    /// The name, with the types of an instance behind it.
+    pub fn label(&self, records: &Records) -> String {
+        let types = self.binds.iter().map(|b| format!(":{}", records.name(b.1)));
+        self.name.to_owned() + &types.collect::<String>()
+    }
+}
+
+/// What a type in a generic signature stands for, or itself.
+pub fn resolve(ty: Ty, binds: &Binds) -> Ty {
+    let hit = binds.iter().find(|b| ty == Ty::Any(b.0));
+    hit.map_or(ty, |b| b.1)
 }
 
 pub fn int_literal(raw: &str) -> Option<i128> {
@@ -401,22 +438,10 @@ pub fn number(raw: &str, expected: Option<Ty>, span: Span) -> Result<(Ty, u64)> 
     Ok((ty, n as u64))
 }
 
-// Only validated and re-encoded numbers enter the generated C.
-pub fn literal(raw: &str, expected: Option<Ty>, span: Span, emit: bool) -> Result<(Ty, String)> {
-    let (ty, bits) = number(raw, expected, span)?;
-    let text = match ty {
-        _ if !emit => String::new(),
-        Ty::F(32) => format!("{:e}f", f32::from_bits(bits as u32)),
-        Ty::F(_) => format!("{:e}", f64::from_bits(bits)),
-        _ => format!("(({}){bits}ULL)", ty.c()),
-    };
-    Ok((ty, text))
-}
-
 /// What a statement before the last one is asked for. The result of an
 /// operation with a purpose of its own can be ignored, others are mistakes.
 pub fn statement(n: &Node) -> Option<Ty> {
-    let heads = ["copy", "slot", "if", "do", "cond"];
+    let heads = ["copy", "slot", "push", "pop", "if", "do", "cond"];
     n.call()
         .is_ok_and(|(op, _)| heads.contains(&op))
         .then_some(Ty::Unit)
@@ -435,6 +460,7 @@ pub fn leaves(n: &Node, own: &impl Fn(&str) -> bool) -> bool {
     match (op, args) {
         ("return" | "exit" | "break" | "continue", _) => !own(op),
         ("assert", [x]) => x.is("false"),
+        (crate::expand::COVERED, _) => true,
         ("do", [.., last]) => leaves(last, own),
         ("if", [_, a, b]) => leaves(a, own) && leaves(b, own),
         ("cond", clauses) if !own(op) => {
@@ -443,6 +469,21 @@ pub fn leaves(n: &Node, own: &impl Fn(&str) -> bool) -> bool {
         }
         ("while", [test, body @ ..]) => test.is("true") && !body.iter().any(breaks),
         _ => false,
+    }
+}
+/// What a form can evaluate to, if it only selects between single forms.
+pub fn choices<'a>(n: &'a Node<'a>) -> Option<Vec<&'a Node<'a>>> {
+    match n.call().ok()? {
+        ("if", [_, a, b]) => Some(vec![a, b]),
+        ("cond", clauses) if closed(clauses) => {
+            let last = |c: &'a Node<'a>| match c.list().ok()? {
+                [_, x] => Some(x),
+                _ => None,
+            };
+            clauses.iter().map(last).collect()
+        }
+        ("do", [keep, x]) if crate::expand::kept(keep) => choices(x),
+        _ => None,
     }
 }
 /// Whether one clause always applies.

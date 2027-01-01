@@ -53,6 +53,13 @@ unsafe extern "C" {
 
 /// Returns only when the image cannot be loaded.
 pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
+    // Threads of the program would get the stack of this process.
+    #[cfg(windows)]
+    let small = image.stack <= 4 << 20;
+    #[cfg(windows)]
+    if !small && image.imports.iter().any(|i| i.1 == "CreateThread") {
+        return None;
+    }
     // Anonymous read/write pages start at zero. Seal code before entering it.
     #[cfg(windows)]
     let base = unsafe { VirtualAlloc(std::ptr::null_mut(), image.size as usize, 0x3000, 4) };
@@ -132,6 +139,13 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
     // Both x64 runtimes use the Win64 calling convention and exit the process.
     #[cfg(target_arch = "x86_64")]
     let entry: extern "win64" fn() -> ! = unsafe { std::mem::transmute(base.add(start as usize)) };
+    // A Linux program brings the stack for its recursion.
+    #[cfg(windows)]
+    if !small {
+        let deep = std::thread::Builder::new().stack_size(image.stack as usize);
+        let run = deep.spawn(move || -> std::convert::Infallible { entry() });
+        return run.ok()?.join().ok();
+    }
     #[cfg(target_arch = "x86_64")]
     entry();
     #[cfg(target_arch = "aarch64")]

@@ -19,7 +19,7 @@ The compiler keeps the existing prefix syntax. Type declarations come first, fol
 (if (is_ok r) (print (unwrap r)) (print (error r)))
 ```
 
-Structs are immutable values with up to 64 scalar fields. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type. Result types carry either a scalar or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Struct fields, result payloads and buffer elements currently take primitive scalars. Use read-only or writable parameters for bulk data.
+Structs are values with up to 64 fields, each a scalar or an earlier named type. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type, and `match` selects by them. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
 
 A source file can begin with `(import "library.larp")`. Resolution is relative to each importing file. Canonical files stay under the entry directory, load once and share one namespace. There are limits of 32 levels including the entry file, 256 files and 4 MiB combined. Cycles, missing files and imported top-level actions fail. Use trusted source directories. Commands taking stdin and the JSON Lines server accept self-contained programs only. `larp compact examples/imports.larp` emits the combined program. A diagnostic inside an imported file names that file, its line and its column. Runtime positions after import expansion refer to the combined UTF-8 bytes.
 
@@ -119,17 +119,11 @@ On the command line, `larp eval FILE` runs a program in the evaluator, and `larp
 
 ## Compilation and resource controls
 
-Larp has three ways to produce machine code.
+Larp makes machine code without any other tool. It has its own register allocation, instruction encoder and linker, and its executables carry only the parts of the runtime that they use. `run` and `build` generate the same code for every operation of the language. `run` executes it in the compiler's process and uses all instructions of the computer. `build --native` does that for a file, otherwise the result runs on every x64 processor. `larp test` uses the evaluator where it can.
 
-| Backend | Used by | Needs Zig |
-| --- | --- | --- |
-| Built-in x64 generator | `run` and `build --backend fast` on Windows and Linux x64, default `build` on Linux x64 | No |
-| Optimizer, C11 through Clang | Optimized builds and programs that the generator does not cover | On Windows |
-| Direct writer | Windows x64 `build` for closed programs with constant output | No |
+A build can store the output and exit status of a program that reads nothing. The evaluator gets 200,000 steps, 1 MiB of storage and 64 KiB of output for that. Input, external services, stderr, traps or exceeded limits keep the ordinary code. `--backend fast` always generates code, so that tests reach the generator, and `--backend direct` fails if the output cannot be stored. The linker writes separate code and read-only sections with [PE metadata](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) and an [x64 unwind record](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) for the entry point.
 
-The generator turns a typed program into x64 code in the compiler's process. It checks the same errors, prints the same bytes and traps at the same positions as the optimizer, and its code is slower. It covers the portable core. Windows services, UI, encryption and workers go to the optimizer. `larp test` uses the evaluator where it can.
-
-On Windows x64, automatic builds can embed the output and exit status of a closed program. `--backend fast` always generates code, so that tests reach the generator. After type and effect checking the evaluator gets 200,000 steps, 1 MiB of storage and 64 KiB of output. Input, external services, stderr, traps or exceeded limits keep the ordinary code path. `--backend direct` requires eligibility. `--backend cc` forces the optimizer. The built-in linker writes separate code and read-only sections with [PE metadata](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) and an [x64 unwind record](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) for the entry point. The general Windows backend needs a full Zig distribution, including its Windows headers.
+A build leaves the output file alone if it already has the right bytes. `--fresh` writes it anyway.
 
 ```powershell
 .\larp.exe optimize examples/ratio.larp --json
@@ -138,12 +132,11 @@ On Windows x64, automatic builds can embed the output and exit status of a close
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. The compiler writes static Linux ELF files, ad-hoc signed Apple silicon executables and WASI modules directly. On Linux ARM64, `run` executes in anonymous memory. On Apple silicon it runs a temporary signed file. The `macos-x64` target uses Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. ARM64, macOS and WASI programs cannot use recursion or growing memory yet. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
 
-On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits. For `--backend cc`, `--native`, `--opt` and the full test suite, set `CC=clang`. GCC can reject the AVX-512 decimal scanner with `--native`.
+On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits.
 
-- `--max-bytes` limits reachable declarations before reuse and narrowing. `--max-storage` limits planned buffer payload including optional stdout staging. Use `static_bytes` for this combined estimate. System-managed allocations, stack, thread resources, alignment, code and metadata are outside both limits.
-- Consecutive safe element-wise maps can share a pass. Literal stores can narrow unsigned storage. A complete constant overwrite can avoid zeroing. A private copy immediately written to stdout can use the original bytes. All transformations have conservative eligibility rules.
+- `--max-bytes` limits reachable declarations before reuse. `--max-storage` limits planned buffer payload including optional stdout staging. Use `static_bytes` for this combined estimate. System-managed allocations, stack, thread resources, alignment, code and metadata are outside both limits.
 - Repeated redirected output uses 8 KiB when the storage limit permits. Consoles stay immediate. Input, traps, normal termination and `(flush)` drain stdout. Use `flush` at interactive pipe boundaries. Desktop and worker programs use direct writes. `--max-output` limits stdout bytes and traps with `R_OUTPUT` before a write that exceeds the limit.
 - `--timeout-ms` applies to the child execution of `run` or `test` after compilation. A timeout ends the child and reports `E_TIMEOUT`. These settings provide resource controls. Run untrusted programs in a separately isolated environment.
 

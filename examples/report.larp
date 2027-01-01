@@ -1,0 +1,83 @@
+; Group a CSV file by one column and add up another:
+; larp run report.larp -- KEY VALUE < data.csv
+; Fields can be quoted and contain commas, "" stands for a quote.
+(struct Group (rows u64) (sum f64) (low f64) (high f64))
+(struct Span (from u64) (to u64))
+(result Number f64)
+
+; Split a line into `text` and one span per field.
+(fn split ((line (ro u8)) (text (list u8)) (fields (list Span))) void
+  (clear text)
+  (clear fields)
+  (var quoted false)
+  (var from 0)
+  (var i 0)
+  (while (< i (len line))
+    (let c (get line i))
+    (+= i 1)
+    (cond
+      ((== c '"')
+        (if (and quoted (< i (len line)) (== (get line i) '"'))
+          (do (push text c) (+= i 1))
+          (set quoted (not quoted))))
+      ((and (== c ',') (not quoted))
+        (push fields (new Span from (len text)))
+        (set from (len text)))
+      (else (push text c))))
+  (push fields (new Span from (len text))))
+
+(fn column ((text (ro u8)) (fields (ro Span)) (name (ro u8))) u64
+  (for i 0 (len fields)
+    (if (text_eq (slice text (get fields i from) (get fields i to)) name) (return i)))
+  (eprint "no column " name)
+  (exit 2))
+
+(fn pad ((out (list u8)) (width u64)) void (while (< (len out) width) (push out ' ')))
+
+(if (!= (arg_count) 2) (do (eprint "usage: report KEY VALUE < data.csv") (exit 2)))
+(list text u8)
+(list fields Span)
+(dict names)
+(list groups Group)
+(var key_at 0)
+(var value_at 0)
+(var width 5)
+(var row 0)
+(for line (lines)
+  (split line text fields)
+  (+= row 1)
+  (if (== row 1)
+    (do
+      (set key_at (column text fields (arg 0)))
+      (set value_at (column text fields (arg 1)))
+      (continue)))
+  (if (<= (len fields) (max key_at value_at)) (do (eprint "line " row " is short") (continue)))
+  (let value (get fields value_at))
+  (let r (parse Number (slice text (field value from) (field value to))))
+  (if (not (is_ok r)) (do (eprint "line " row " has no number") (continue)))
+  (let v (unwrap r))
+  (let key (get fields key_at))
+  (let name (slice text (field key from) (field key to)))
+  (set width (max width (len name)))
+  (let g (slot names name))
+  (if (== g (len groups)) (push groups (new Group 0 0.0 v v)))
+  (+= (get groups g rows) 1)
+  (+= (get groups g sum) v)
+  (put groups g low (min (get groups g low) v))
+  (put groups g high (max (get groups g high) v)))
+
+(list order u64)
+(for g 0 (len groups) (push order g))
+(sort order a b (> (get groups a sum) (get groups b sum)))
+(list out u8)
+(append out "group")
+(pad out width)
+(print out "  rows  sum  mean  low  high")
+(for g order
+  (let x (get groups g))
+  (clear out)
+  (append out (key names g))
+  (pad out width)
+  (print out "  " (field x rows) "  " (fixed (field x sum) 2) "  "
+    (fixed (/ (field x sum) (f64 (field x rows))) 2) "  "
+    (fixed (field x low) 2) "  " (fixed (field x high) 2)))

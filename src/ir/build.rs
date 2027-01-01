@@ -1,6 +1,5 @@
-//! Translate checked source into the register form. Types are derived here
-//! again on purpose: comparing results with the C backend then tests both.
-//! Unknown operations return Unsupported and never a guess.
+//! Translate checked source into the register form. What a target does not
+//! have returns Unsupported and never a guess.
 use super::*;
 pub mod system;
 mod ui;
@@ -8,12 +7,22 @@ use crate::memory::HashMap;
 use crate::{
     program::Goal,
     records::{Records, Shape},
+    storage::{ALIGN, Lifetimes},
     syntax::{Form, Node},
 };
 
 pub struct Unsupported {
     pub op: String,
     pub at: u32,
+}
+impl Unsupported {
+    pub fn error(&self, code: &'static str) -> crate::syntax::Error {
+        let at = crate::syntax::Span {
+            start: self.at,
+            end: self.at,
+        };
+        at.err(code, format!("no support for {} here", self.op))
+    }
 }
 type R<T> = std::result::Result<T, Unsupported>;
 
@@ -54,8 +63,34 @@ struct View {
 enum Local {
     Val(Val, bool),
     Buf(View),
-    /// The address of a dict.
-    Dict(Src),
+    List(List),
+    /// The address of a dict, and whether it can be one that grows.
+    Dict(Src, bool),
+}
+
+/// Elements that never move, and the address of their number and its limit.
+#[derive(Clone, Copy)]
+struct List {
+    ty: Ty,
+    base: Src,
+    head: Src,
+}
+
+/// A variable, an element or a field of one.
+enum Place {
+    Regs(Vec<Reg>),
+    Memory(Src, u64),
+}
+
+/// Stands for the storage offset of the address of growing memory.
+const WORD: u32 = u32::MAX;
+
+/// Something to print or append.
+enum Item {
+    Text(Vec<u8>),
+    View(View),
+    Value(Val),
+    Fixed(Src, u64),
 }
 
 struct Loop {
@@ -72,15 +107,28 @@ struct Each {
     range: Option<(Reg, Src, u32)>,
 }
 
+/// The instance of a generic function behind a caller and a position.
+pub type Picks = HashMap<(usize, u32), usize>;
+
 pub struct Builder<'a> {
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
+    picks: &'a Picks,
     records: &'a Records,
     m: Module,
     params: Vec<Option<Vec<Reg>>>,
     // The deepest call below each function decides which storage it can share.
     depth: Vec<u32>,
     pools: Vec<u32>,
+    /// Functions that can call each other keep storage for every activation.
+    groups: Vec<u32>,
+    /// What the function adds to every offset in its storage, once needed.
+    frame: Option<Reg>,
+    framed: bool,
+    frames: Vec<(usize, u32, u64)>,
+    /// Recursive functions that a thread enters at the first level.
+    workers: Vec<usize>,
+    level: Src,
     ops: Vec<Op>,
     labels: Vec<u32>,
     scopes: Vec<HashMap<&'a str, Local>>,
@@ -88,11 +136,15 @@ pub struct Builder<'a> {
     active: u32,
     peak: u32,
     panel: Option<ui::Panel<'a>>,
-    compact: bool,
     native: bool,
     once: bool,
     index: usize,
 }
+
+/// Instructions that find the storage of one activation.
+const PROLOGUE: usize = 5;
+/// The most bytes of fixed storage.
+const LIMIT: u64 = 1 << 30;
 
 fn writes(n: &Node) -> bool {
     let Form::List(items) = &n.form else {
@@ -107,28 +159,30 @@ fn short(n: &Node, left: &mut u32) -> bool {
     *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
 }
 
-pub struct Target {
-    pub goal: Goal,
-    pub compact: bool,
-}
-
 pub fn build<'a>(
     functions: &'a [Function<'a>],
-    symbols: &'a HashMap<&'a str, usize>,
+    (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
     records: &'a Records,
     live: &[bool],
-    depth: impl Fn(usize) -> usize,
+    level: impl Fn(usize) -> (usize, u32),
     roots: &[usize],
-    Target { goal, compact }: Target,
+    goal: Goal,
 ) -> R<Module> {
     let mut b = Builder {
         functions,
         symbols,
+        picks,
         records,
         m: Module::default(),
         params: vec![None; functions.len()],
-        depth: (0..functions.len()).map(|i| depth(i) as u32).collect(),
+        depth: (0..functions.len()).map(|i| level(i).0 as u32).collect(),
         pools: Vec::new(),
+        groups: (0..functions.len()).map(|i| level(i).1).collect(),
+        frame: None,
+        framed: false,
+        frames: Vec::new(),
+        workers: Vec::new(),
+        level: Src::K(0),
         ops: Vec::new(),
         labels: Vec::new(),
         scopes: Vec::new(),
@@ -136,8 +190,7 @@ pub fn build<'a>(
         active: 0,
         peak: 0,
         panel: None,
-        compact,
-        native: matches!(goal, Goal::Build | Goal::Test),
+        native: !matches!(goal, Goal::Run(_) | Goal::Probe),
         once: false,
         index: 0,
     };
@@ -149,14 +202,16 @@ pub fn build<'a>(
         };
         b.m.funcs.push(f);
     }
-    if goal == Goal::Build
-        && let [main] = roots
-    {
-        b.m.entry = *main as u32;
-    } else if goal != Goal::Probe {
-        b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
+    for j in std::mem::take(&mut b.workers) {
+        let f = b.first(j);
+        b.m.funcs.push(f);
     }
-    b.place();
+    match (goal, roots) {
+        (Goal::Build, [main]) => b.m.entry = *main as u32,
+        (Goal::Test | Goal::Run(_), _) => b.entry(roots, goal != Goal::Run(false)),
+        _ => {}
+    }
+    b.settle()?;
     Ok(b.m)
 }
 
@@ -273,18 +328,46 @@ impl<'a> Builder<'a> {
         self.host(Host::Write, &[Src::K(fd), t.base, t.len], []);
     }
     fn storage(&mut self, bytes: u64, zero: bool, n: &Node) -> R<Src> {
-        self.storage_at(self.active.next_multiple_of(16), bytes, zero, n)
+        self.storage_at(self.active.next_multiple_of(ALIGN), bytes, zero, n)
+    }
+    /// Storage that a later buffer of the same sequence may take over.
+    fn planned(
+        &mut self,
+        plan: Option<&mut Lifetimes>,
+        bytes: u64,
+        zero: bool,
+        id: &Node,
+    ) -> R<Src> {
+        match (plan, id.atom()) {
+            (Some(plan), Ok(name)) if bytes <= LIMIT => {
+                let at = plan.allocate(name, bytes as u32, self.active);
+                self.storage_at(at, bytes, zero, id)
+            }
+            _ => self.storage(bytes, zero, id),
+        }
     }
     fn storage_at(&mut self, at: u32, bytes: u64, zero: bool, n: &Node) -> R<Src> {
         let end = u64::from(at) + bytes;
-        if end > 1 << 30 {
-            return self.no("storage above 1 GiB", n);
+        if end > LIMIT {
+            return self.no("more than 1 GiB of storage", n);
         }
         let fresh = self.once && self.loops.is_empty() && at >= self.peak;
         self.active = self.active.max(end as u32);
         self.peak = self.peak.max(self.active);
         let d = self.reg(U64);
-        self.ops.push(Op::Addr { d, at, data: false });
+        if let Some(frame) = self.frame {
+            self.framed = true;
+            let (a, b) = (Src::R(frame), Src::K(at.into()));
+            self.ops.push(Op::Bin {
+                op: Bin::Add,
+                ty: U64,
+                d,
+                a,
+                b,
+            });
+        } else {
+            self.ops.push(Op::Addr { d, at, data: false });
+        }
         if zero && !fresh {
             self.host(Host::Zero, &[Src::R(d), Src::K(bytes)], []);
         }
@@ -293,12 +376,37 @@ impl<'a> Builder<'a> {
 
     // Values.
     fn types(&self, t: Ty) -> Vec<Ty> {
-        match self.records.shape(t) {
-            Some(Shape::Struct(fields)) => fields.iter().map(|f| f.1).collect(),
-            Some(Shape::Enum(_)) => vec![Ty::U(8)],
-            Some(Shape::Result(inner)) => vec![Ty::Bool, *inner, U64],
-            None => vec![t],
+        self.records.layout(t).0.into_iter().map(|p| p.0).collect()
+    }
+    /// Read a value from the element `k` after `base`.
+    fn take(&mut self, ty: Ty, base: Src, k: Src) -> Val {
+        if !matches!(ty, Ty::Named(_)) {
+            return Val::new(ty, self.load(ty, base, k));
         }
+        let at = self.element(ty, base, k);
+        self.fetch(ty, at, 0)
+    }
+    fn give(&mut self, ty: Ty, base: Src, k: Src, v: &Val) {
+        if !matches!(ty, Ty::Named(_)) {
+            return self.store(ty, base, k, v.one);
+        }
+        let at = self.element(ty, base, k);
+        self.keep(at, 0, v);
+    }
+    fn fetch(&mut self, ty: Ty, base: Src, from: u64) -> Val {
+        let parts: Vec<_> = (self.records.layout(ty).0.iter())
+            .map(|(t, at)| self.load(*t, base, Src::K((from + at) / size(*t))))
+            .collect();
+        self.value(ty, &parts)
+    }
+    fn keep(&mut self, base: Src, from: u64, v: &Val) {
+        for ((t, at), s) in self.records.layout(v.ty).0.iter().zip(v.parts()) {
+            self.store(*t, base, Src::K((from + at) / size(*t)), s);
+        }
+    }
+    fn element(&mut self, ty: Ty, base: Src, k: Src) -> Src {
+        let skip = self.bin(Bin::Mul, U64, k, Src::K(self.records.layout(ty).1));
+        self.bin(Bin::Add, U64, base, skip)
     }
     fn value(&self, ty: Ty, parts: &[Src]) -> Val {
         Val {
@@ -357,14 +465,47 @@ impl<'a> Builder<'a> {
         }
         let mut regs = Vec::new();
         for p in &self.functions[i].params {
-            if p.mode == Mode::Value {
-                regs.extend(self.fresh(p.ty));
-            } else {
-                regs.extend([self.reg(U64), self.reg(U64)]);
+            match p.mode {
+                Mode::Value => regs.extend(self.fresh(p.ty)),
+                Mode::Dict => regs.push(self.reg(U64)),
+                _ => regs.extend([self.reg(U64), self.reg(U64)]),
             }
+        }
+        if self.groups[i] != 0 {
+            regs.push(self.reg(U64));
         }
         self.params[i] = Some(regs.clone());
         regs
+    }
+    /// Where this activation keeps its storage. `settle` fills in the sizes.
+    fn prologue(&mut self) {
+        let [word, base, skip, first, frame] = [U64; 5].map(|t| self.reg(t));
+        self.ops.push(Op::Addr {
+            d: word,
+            at: 0,
+            data: false,
+        });
+        self.ops.push(Op::Load {
+            ty: U64,
+            d: base,
+            base: Src::R(word),
+            i: Src::K(0),
+        });
+        for (op, d, a, b) in [
+            (Bin::Mul, skip, self.level, Src::K(0)),
+            (Bin::Add, first, Src::R(base), Src::K(0)),
+            (Bin::Add, frame, Src::R(first), Src::R(skip)),
+        ] {
+            self.ops.push(Op::Bin {
+                op,
+                ty: U64,
+                d,
+                a,
+                b,
+            });
+        }
+        self.frame = Some(frame);
+        self.framed = false;
     }
     fn function(&mut self, i: usize) -> R<Func> {
         let f = &self.functions[i];
@@ -372,16 +513,26 @@ impl<'a> Builder<'a> {
         let mut scope = HashMap::default();
         let mut at = params.iter().map(|r| Src::R(*r));
         for p in &f.params {
-            let local = if p.mode == Mode::Value {
-                let n = self.types(p.ty).len();
-                let parts: Vec<_> = at.by_ref().take(n).collect();
-                Local::Val(self.value(p.ty, &parts), false)
-            } else {
-                Local::Buf(View {
-                    ty: p.ty,
-                    base: at.next().unwrap(),
-                    len: at.next().unwrap(),
-                })
+            let n = match p.mode {
+                Mode::Value => self.types(p.ty).len(),
+                Mode::Dict => 1,
+                _ => 2,
+            };
+            let parts: Vec<_> = at.by_ref().take(n).collect();
+            let (ty, base) = (p.ty, parts[0]);
+            let local = match p.mode {
+                Mode::Value => Local::Val(self.value(ty, &parts), false),
+                Mode::Dict => Local::Dict(base, true),
+                Mode::List => Local::List(List {
+                    ty,
+                    base,
+                    head: parts[1],
+                }),
+                _ => Local::Buf(View {
+                    ty,
+                    base,
+                    len: parts[1],
+                }),
             };
             scope.insert(p.name, local);
         }
@@ -389,22 +540,37 @@ impl<'a> Builder<'a> {
         self.once = !f.test && f.name == "main";
         self.index = i;
         (self.active, self.peak) = (0, 0);
+        self.frame = None;
+        let group = self.groups[i];
+        if group != 0 {
+            self.level = Src::R(*params.last().unwrap());
+            self.prologue();
+        }
         let ret = if f.script { Ty::Unit } else { f.ret };
-        let v = self.sequence(f.body, Some(ret))?;
+        let v = self.sequence(&f.body, Some(ret))?;
         let v = if f.script {
             vec![Src::K(0)]
         } else {
             self.returned(&v)
         };
         self.ops.push(Op::Ret { v: v.into() });
-        let depth = self.depth[i] as usize;
-        if self.pools.len() <= depth {
-            self.pools.resize(depth + 1, 0);
+        if group == 0 {
+            let depth = self.depth[i] as usize;
+            if self.pools.len() <= depth {
+                self.pools.resize(depth + 1, 0);
+            }
+            self.pools[depth] = self.pools[depth].max(self.peak);
+        } else if self.framed {
+            let n = u64::from(self.peak.next_multiple_of(ALIGN));
+            self.frames.push((i, group, n));
+        } else {
+            self.ops.drain(..PROLOGUE);
+            self.labels.iter_mut().for_each(|l| *l -= PROLOGUE as u32);
         }
-        self.pools[depth] = self.pools[depth].max(self.peak);
         Ok(Func {
             ops: self.finish(),
             params,
+            group,
             returns: if f.script {
                 vec![I32]
             } else if f.ret == Ty::Unit {
@@ -413,6 +579,27 @@ impl<'a> Builder<'a> {
                 self.types(f.ret)
             },
         })
+    }
+    /// Enter a recursive function with the parameters of its caller.
+    fn first(&mut self, j: usize) -> Func {
+        let params: Vec<_> = (self.functions[j].params.iter())
+            .flat_map(|p| self.types(p.ty))
+            .collect();
+        let params: Vec<_> = params.into_iter().map(|t| self.reg(t)).collect();
+        let args = params.iter().map(|r| Src::R(*r)).chain([Src::K(0)]);
+        let d = self.fresh(self.functions[j].ret);
+        let v: Vec<_> = d.iter().map(|r| Src::R(*r)).collect();
+        let call = Op::Call {
+            f: j as u32,
+            args: args.collect(),
+            d: d.into(),
+        };
+        Func {
+            ops: vec![call, Op::Ret { v: v.into() }],
+            params,
+            returns: self.types(self.functions[j].ret),
+            group: 0,
+        }
     }
     /// A function that says it could not be built, when others still can.
     fn stub(&mut self, i: usize) -> Func {
@@ -425,6 +612,7 @@ impl<'a> Builder<'a> {
         Func {
             ops: vec![Op::Trap { trap }],
             params: self.signature(i),
+            group: self.groups[i],
             returns: Vec::new(),
         }
     }
@@ -479,43 +667,112 @@ impl<'a> Builder<'a> {
         self.m.funcs.push(Func {
             ops,
             params: Vec::new(),
+            group: 0,
             returns: vec![I32],
         });
     }
+    /// Reserve equal regions of growing memory.
+    fn area(&mut self, size: u64, count: u64, n: u32) -> R<u64> {
+        let shift = size.max(4096).next_power_of_two().ilog2();
+        let start = self.m.arena().next_multiple_of(1 << shift.min(16));
+        let area = Area {
+            start,
+            shift,
+            count,
+        };
+        if area.end() > ARENA {
+            return Err(Unsupported {
+                op: "more than 64 TiB of address space".into(),
+                at: n,
+            });
+        }
+        self.m.areas.push(area);
+        Ok(start)
+    }
+    /// The address of regions, one after the other, that this declaration
+    /// has to itself. In a recursive function every level has its own.
+    fn grown(&mut self, sizes: &[u64], n: &Node) -> R<Src> {
+        let recursive = self.groups[self.index] != 0;
+        let count = if recursive { NEST } else { 1 };
+        let mut start = u64::MAX;
+        for size in sizes {
+            start = self.area(*size, count, n.span.start)?.min(start);
+        }
+        let word = self.reg(U64);
+        self.ops.push(Op::Addr {
+            d: word,
+            at: WORD,
+            data: false,
+        });
+        let base = self.load(U64, Src::R(word), Src::K(0));
+        let base = self.bin(Bin::Add, U64, base, Src::K(start));
+        if !recursive {
+            return Ok(base);
+        }
+        let skip = self.bin(Bin::Mul, U64, self.level, Src::K(region(sizes[0])));
+        Ok(self.bin(Bin::Add, U64, base, skip))
+    }
     /// Functions at the same depth cannot call each other and share storage.
-    fn place(&mut self) {
+    fn settle(&mut self) -> R<()> {
+        let frames = std::mem::take(&mut self.frames);
+        let mut groups: Vec<u32> = frames.iter().map(|f| f.1).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let mine = frames.iter().filter(|f| f.1 == group);
+            let size = mine.clone().map(|f| f.2).max().unwrap();
+            let start = self.area(size * NEST, 1, 0)?;
+            for (i, ..) in mine {
+                for (k, v) in [(2, size), (3, start)] {
+                    let Op::Bin { b, .. } = &mut self.m.funcs[*i].ops[k] else {
+                        unreachable!()
+                    };
+                    *b = Src::K(v);
+                }
+            }
+        }
+        if !self.m.areas.is_empty() {
+            self.m.storage = 8;
+        }
         let mut base = Vec::new();
         for n in &self.pools {
-            let start = self.m.storage.next_multiple_of(16);
+            let start = self.m.storage.next_multiple_of(ALIGN);
             base.push(start);
             if *n != 0 {
                 self.m.storage = start + n;
             }
         }
-        if !self.compact {
-            self.m.storage = self.m.storage.next_multiple_of(16);
+        if u64::from(self.m.storage) > LIMIT {
+            return Err(Unsupported {
+                op: "more than 1 GiB of storage".into(),
+                at: 0,
+            });
         }
         for (i, f) in self.m.funcs.iter_mut().enumerate() {
-            let shift = self.depth.get(i).and_then(|d| base.get(*d as usize));
+            let depth = self.depth.get(i).filter(|_| f.group == 0);
+            let shift = depth.and_then(|d| base.get(*d as usize)).unwrap_or(&0);
             for op in &mut f.ops {
-                if let (
-                    Op::Addr {
-                        at, data: false, ..
-                    },
-                    Some(base),
-                ) = (op, shift)
+                if let Op::Addr {
+                    at, data: false, ..
+                } = op
                 {
-                    *at += base;
+                    *at = if *at == WORD { 0 } else { *at + shift };
                 }
             }
         }
+        Ok(())
     }
 
     // Statements.
     fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
         self.scopes.push(HashMap::default());
         let saved = self.active;
-        let mut bytes = None;
+        // Only a second buffer can use what the first one leaves.
+        let fixed = |n: &Node| matches!(n.call(), Ok(("buf", _) | ("dict", [_, _, ..])));
+        let first = nodes.iter().position(fixed);
+        let mut plan = first
+            .filter(|i| nodes[i + 1..].iter().any(fixed))
+            .map(|i| Lifetimes::new(nodes, i));
         let mut last = Val::unit();
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
@@ -550,16 +807,11 @@ impl<'a> Builder<'a> {
                     Val::unit()
                 }
                 Ok(("buf", [id, t, count])) => {
-                    let (Ok(ty), Some(n)) = (Ty::scalar(t), self.constant(count)) else {
+                    let (Ok(ty), Some(n)) = (self.records.stored(t), self.constant(count)) else {
                         return self.no("buf", n);
                     };
-                    let base = if self.compact && ty == Ty::U(8) {
-                        let plan =
-                            bytes.get_or_insert_with(|| crate::storage::Lifetimes::new(nodes, i));
-                        self.byte_buffer(id, n, plan)?
-                    } else {
-                        self.storage(n * size(ty), true, id)?
-                    };
+                    let bytes = n * self.records.layout(ty).1;
+                    let base = self.planned(plan.as_mut(), bytes, true, id)?;
                     self.bind(
                         id,
                         Local::Buf(View {
@@ -568,6 +820,29 @@ impl<'a> Builder<'a> {
                             len: Src::K(n),
                         }),
                     )?;
+                    Val::unit()
+                }
+                Ok(("list", [id, t, rest @ ..])) if !self.user("list") => {
+                    let Ok(ty) = self.records.stored(t) else {
+                        return self.no("list", n);
+                    };
+                    let size = self.records.layout(ty).1;
+                    let most = match rest {
+                        [limit] => self.constant(limit).unwrap_or(0),
+                        _ if self.groups[self.index] != 0 => LOCAL / size,
+                        _ => GROWTH / size,
+                    };
+                    let base = self.grown(&[most * size], n)?;
+                    let head = self.storage(16, false, id)?;
+                    self.store(U64, head, Src::K(0), Src::K(0));
+                    self.store(U64, head, Src::K(1), Src::K(most));
+                    self.bind(id, Local::List(List { ty, base, head }))?;
+                    Val::unit()
+                }
+                Ok(("dict", [id])) if !self.user("dict") => {
+                    let d = self.grown(&TABLE, n)?;
+                    self.host(Host::Table, &[d], []);
+                    self.bind(id, Local::Dict(d, true))?;
                     Val::unit()
                 }
                 Ok(("dict", [id, keys, rest @ ..])) if !self.user("dict") => {
@@ -580,16 +855,16 @@ impl<'a> Builder<'a> {
                         return self.no("dict", n);
                     };
                     let (words, mask) = dict(keys, bytes);
-                    let d = self.storage(8 * words, false, id)?;
+                    let d = self.planned(plan.as_mut(), 8 * words, false, id)?;
                     let sizes = [d, Src::K(keys), Src::K(bytes), Src::K(mask)];
                     self.host(Host::Dict, &sizes, []);
-                    self.bind(id, Local::Dict(d))?;
+                    self.bind(id, Local::Dict(d, false))?;
                     Val::unit()
                 }
                 _ => self.expr(n, if end { want } else { statement(n) })?,
             };
-            if let Some(plan) = &mut bytes {
-                self.expire_bytes(plan, i);
+            if let Some(plan) = &mut plan {
+                self.active = plan.expire(i, self.active);
             }
         }
         if last.live {
@@ -629,8 +904,7 @@ impl<'a> Builder<'a> {
             self.guard(Bin::Le, U64, lo, hi, "R_BOUNDS", n.span.start);
             self.guard(Bin::Le, U64, hi, b.len, "R_BOUNDS", n.span.start);
             let len = self.bin(Bin::Sub, U64, hi, lo);
-            let skip = self.bin(Bin::Mul, U64, lo, Src::K(size(b.ty)));
-            let base = self.bin(Bin::Add, U64, b.base, skip);
+            let base = self.element(b.ty, b.base, lo);
             return Ok(View {
                 ty: b.ty,
                 base,
@@ -661,45 +935,198 @@ impl<'a> Builder<'a> {
         if let Ok(("key", [d, i])) = n.call()
             && !self.user("key")
         {
-            let d = self.dict(d)?;
+            let (d, any) = self.dict(d)?;
             let k = self.word(i)?;
             let len = self.load(U64, d, Src::K(0));
             self.guard(Bin::Lt, U64, k, len, "R_BOUNDS", i.span.start);
-            let [base, len] = self.host(Host::Key, &[d, k], [U64, U64]);
+            let h = if any { Host::KeyAny } else { Host::Key };
+            let [base, len] = self.host(h, &[d, k], [U64, U64]);
             return Ok(View {
                 ty: Ty::U(8),
                 base,
                 len,
             });
         }
+        if choices(n).is_some() {
+            let to = [self.reg(U64), self.reg(U64)];
+            let end = self.label();
+            self.scopes.push(HashMap::default());
+            let ty = self.choose(n, to, end)?;
+            self.scopes.pop();
+            self.mark(end);
+            return Ok(View {
+                ty,
+                base: Src::R(to[0]),
+                len: Src::R(to[1]),
+            });
+        }
         match n.name().ok().and_then(|s| self.lookup(s)) {
             Some(Local::Buf(v)) => Ok(*v),
+            Some(&Local::List(List { ty, base, head })) => {
+                let len = self.load(U64, head, Src::K(0));
+                Ok(View { ty, base, len })
+            }
             _ => self.no("buffer", n),
         }
+    }
+    /// Put the view that a condition selects into two registers.
+    fn choose(&mut self, n: &'a Node<'a>, to: [Reg; 2], end: u32) -> R<Ty> {
+        let pairs: Vec<(Option<&'a Node<'a>>, &'a Node<'a>)> = match n.call() {
+            Ok(("do", [keep, x])) => {
+                let Ok((_, [id, init])) = keep.call() else {
+                    return self.no("do", n);
+                };
+                let v = self.expr(init, None)?;
+                let v = self.copy(&v);
+                self.bind(id, Local::Val(v, false))?;
+                return self.choose(x, to, end);
+            }
+            Ok(("if", [test, a, b])) => vec![(Some(test), a), (None, b)],
+            Ok((_, clauses)) => (clauses.iter())
+                .filter_map(|c| c.list().ok())
+                .map(|c| ((!c[0].is("else")).then_some(&c[0]), &c[1]))
+                .collect(),
+            _ => return self.no("buffer", n),
+        };
+        let mut ty = Ty::U(8);
+        for (test, x) in pairs {
+            let next = self.label();
+            if let Some(test) = test {
+                self.when(test, false, next)?;
+            }
+            if self.leaves(x) {
+                self.expr(x, Some(Ty::Unit))?;
+            } else {
+                let b = self.buffer(x)?;
+                ty = b.ty;
+                self.set(to[0], b.base);
+                self.set(to[1], b.len);
+            }
+            self.jump(end);
+            self.mark(next);
+        }
+        Ok(ty)
+    }
+    fn list(&self, n: &Node) -> R<List> {
+        match n.name().ok().and_then(|s| self.lookup(s)) {
+            Some(Local::List(l)) => Ok(*l),
+            _ => self.no("list", n),
+        }
+    }
+    /// Operations that change the length of a list.
+    fn resizing(&mut self, op: &str, args: &'a [Node<'a>], n: &Node) -> R<Val> {
+        let at = n.span.start;
+        let l = self.list(&args[0])?;
+        match (op, &args[1..]) {
+            ("push", [x]) => {
+                let v = self.typed(x, l.ty)?;
+                let len = self.room(l, Src::K(1), at);
+                self.give(l.ty, l.base, len, &v);
+                return Ok(Val::new(U64, len));
+            }
+            ("pop", []) => {
+                let len = self.load(U64, l.head, Src::K(0));
+                self.guard(Bin::Ne, U64, len, Src::K(0), "R_BOUNDS", at);
+                let last = self.bin(Bin::Sub, U64, len, Src::K(1));
+                self.store(U64, l.head, Src::K(0), last);
+                return Ok(self.take(l.ty, l.base, last));
+            }
+            ("clear", []) => self.store(U64, l.head, Src::K(0), Src::K(0)),
+            ("resize", [count]) => {
+                let count = self.word(count)?;
+                let most = self.load(U64, l.head, Src::K(1));
+                self.guard(Bin::Le, U64, count, most, "R_LIST", at);
+                let len = self.load(U64, l.head, Src::K(0));
+                let done = self.label();
+                self.branch(Bin::Gt, U64, count, len, false, done);
+                let more = self.bin(Bin::Sub, U64, count, len);
+                let bytes = self.element(l.ty, Src::K(0), more);
+                let to = self.element(l.ty, l.base, len);
+                self.host(Host::Zero, &[to, bytes], []);
+                self.mark(done);
+                self.store(U64, l.head, Src::K(0), count);
+            }
+            ("append", items) => self.append(l, items, at)?,
+            _ => return self.no(op, n),
+        }
+        Ok(Val::unit())
+    }
+    /// Make a list longer and return its old length.
+    fn room(&mut self, l: List, more: Src, at: u32) -> Src {
+        let len = self.load(U64, l.head, Src::K(0));
+        let most = self.load(U64, l.head, Src::K(1));
+        let new = self.bin(Bin::Add, U64, len, more);
+        self.guard(Bin::Le, U64, new, most, "R_LIST", at);
+        self.store(U64, l.head, Src::K(0), new);
+        len
+    }
+    fn append(&mut self, l: List, items: &'a [Node<'a>], at: u32) -> R<()> {
+        let mut views = Vec::new();
+        if l.ty == Ty::U(8) {
+            views = self.items(items)?;
+        } else {
+            for x in items {
+                views.push(Item::View(self.buffer(x)?));
+            }
+        }
+        let saved = self.active;
+        let mut scratch = None;
+        for (item, x) in views.into_iter().zip(items) {
+            let b = match item {
+                Item::Text(s) => self.text(&s),
+                Item::View(b) => b,
+                Item::Value(..) | Item::Fixed(..) => {
+                    let base = match scratch {
+                        Some(base) => base,
+                        None => self.storage(SHOWN, false, x)?,
+                    };
+                    scratch = Some(base);
+                    let [len] = match item {
+                        Item::Fixed(v, digits) => {
+                            self.host(Host::ShowFixed, &[base, v, Src::K(digits)], [U64])
+                        }
+                        Item::Value(v) => self.host(Host::Show(v.ty), &[base, v.one], [U64]),
+                        _ => unreachable!(),
+                    };
+                    let ty = l.ty;
+                    View { ty, base, len }
+                }
+            };
+            let len = self.room(l, b.len, at);
+            let to = self.element(l.ty, l.base, len);
+            let bytes = self.element(l.ty, Src::K(0), b.len);
+            self.host(Host::Copy, &[b.base, bytes, to], []);
+        }
+        self.active = saved;
+        Ok(())
     }
 
     fn is_view(&self, n: &Node) -> bool {
         match (&n.form, n.call()) {
             (Form::Text(_), _) => true,
-            (Form::Atom(s), _) => matches!(self.lookup(s), Some(Local::Buf(_))),
+            (Form::Atom(s), _) => {
+                matches!(self.lookup(s), Some(Local::Buf(_) | Local::List(_)))
+            }
             (_, Ok((op, _))) => {
-                op == "slice" || matches!(op, "arg" | "key" | "word" | "part") && !self.user(op)
+                op == "slice"
+                    || matches!(op, "arg" | "key" | "word" | "part") && !self.user(op)
+                    || choices(n).is_some_and(|v| v.iter().any(|n| self.is_view(n)))
             }
             _ => false,
         }
     }
-    fn as_dict(&self, n: &Node) -> Option<Src> {
+    fn as_dict(&self, n: &Node) -> Option<(Src, bool)> {
         match self.lookup(n.atom().ok()?)? {
-            Local::Dict(d) => Some(*d),
+            Local::Dict(d, any) => Some((*d, *any)),
             _ => None,
         }
     }
-    fn dict(&self, n: &Node) -> R<Src> {
+    fn dict(&self, n: &Node) -> R<(Src, bool)> {
         self.as_dict(n).map_or_else(|| self.no("dict", n), Ok)
     }
     /// A key is a view of bytes, or an integer as eight bytes.
     fn slot(&mut self, d: &'a Node<'a>, key: &'a Node<'a>, add: bool) -> R<Val> {
-        let d = self.dict(d)?;
+        let (d, any) = self.dict(d)?;
         let key = if self.is_view(key) {
             self.buffer(key)?
         } else {
@@ -713,7 +1140,8 @@ impl<'a> Builder<'a> {
             }
         };
         let args = [d, key.base, key.len, Src::K(add.into())];
-        let [at] = self.host(Host::Slot, &args, [U64]);
+        let h = if any { Host::SlotAny } else { Host::Slot };
+        let [at] = self.host(h, &args, [U64]);
         Ok(Val::new(U64, at))
     }
 
@@ -780,17 +1208,22 @@ impl<'a> Builder<'a> {
                     v.live = *mutable;
                     Ok(v)
                 }
-                _ => self.no(*s, n),
+                _ => match want.and_then(|t| Some((t, self.records.tag(t, s)?))) {
+                    Some((ty, i)) => Ok(Val::new(ty, Src::K(i as u64))),
+                    None => self.no(*s, n),
+                },
             };
         }
         let Ok((op, args)) = n.call() else {
             return self.no("form", n);
         };
         if let Some(&j) = self.symbols.get(op) {
-            return self.call(j, args);
+            let at = n.span.start;
+            let j = self.picks.get(&(self.index, at)).copied().unwrap_or(j);
+            return self.call(j, args, at);
         }
         match want {
-            Some(Ty::Unit) if matches!(op, "copy" | "slot") => {
+            Some(Ty::Unit) if matches!(op, "copy" | "slot" | "push" | "pop") => {
                 self.expr(n, None)?;
                 return Ok(Val::unit());
             }
@@ -900,6 +1333,8 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 self.host(Host::Sort(b.ty), &[b.base, b.len], []);
             }
+            ("sort", [a, x, y, less]) => self.arrange(a, [x, y], less, n)?,
+            (crate::expand::COVERED, _) => {}
             ("arg_count", []) => {
                 let [n] = self.host(Host::ArgCount, &[], [U64]);
                 return Ok(Val::new(U64, n));
@@ -922,7 +1357,34 @@ impl<'a> Builder<'a> {
                     }
                     None => self.typed(x, b.ty)?,
                 };
-                self.store(b.ty, b.base, k, v.one);
+                self.give(b.ty, b.base, k, &v);
+            }
+            (_, [place, x])
+                if (op == "set" || update(op).is_some())
+                    && matches!(place.call(), Ok(("field", [_, _]))) =>
+            {
+                let (ty, to) = self.place(place, std::slice::from_ref(x))?;
+                let v = match update(op).and_then(Bin::parse) {
+                    Some(op) => {
+                        let old = match &to {
+                            Place::Regs(r) => {
+                                let mut old = Val::new(ty, Src::R(r[0]));
+                                old.live = true;
+                                old
+                            }
+                            Place::Memory(base, at) => self.fetch(ty, *base, *at),
+                        };
+                        self.combine(op, old, x)?
+                    }
+                    None => self.typed(x, ty)?,
+                };
+                match to {
+                    Place::Regs(r) => self.assign(&r, &v),
+                    Place::Memory(base, at) => self.keep(base, at, &v),
+                }
+            }
+            ("push" | "pop" | "clear" | "resize" | "append", [_, ..]) => {
+                return self.resizing(op, args, n);
             }
             ("slot" | "find", [d, key]) if !self.user(op) => {
                 let v = self.slot(d, key, op == "slot")?;
@@ -1013,7 +1475,7 @@ impl<'a> Builder<'a> {
                 let v = match &e.local {
                     Local::Val(v, _) => v.clone(),
                     Local::Buf(b) => self.total(*b)?,
-                    Local::Dict(_) => return self.no("dict", a),
+                    _ => return self.no("sum", a),
                 };
                 self.add(total, v.one);
                 self.close(e);
@@ -1066,7 +1528,7 @@ impl<'a> Builder<'a> {
             ("map" | "filter", [id, source, body]) => {
                 return self.transform(op == "filter", id, source, body);
             }
-            ("len", [a]) if let Some(d) = self.as_dict(a) => {
+            ("len", [a]) if let Some((d, _)) = self.as_dict(a) => {
                 return Ok(Val::new(U64, self.load(U64, d, Src::K(0))));
             }
             ("len", [a]) => {
@@ -1077,16 +1539,15 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 let k = self.word(i)?;
                 self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
-                let v = self.load(b.ty, b.base, k);
-                return Ok(Val::new(b.ty, v));
+                return Ok(self.take(b.ty, b.base, k));
             }
             ("put", [a, i, x]) => {
                 let b = self.buffer(a)?;
                 let k = self.typed(i, U64)?;
                 let k = self.pin(k, std::slice::from_ref(x)).one;
                 self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
-                let v = self.typed(x, b.ty)?.one;
-                self.store(b.ty, b.base, k, v);
+                let v = self.typed(x, b.ty)?;
+                self.give(b.ty, b.base, k, &v);
             }
             ("count_eq" | "find_eq", [a, x]) => {
                 let b = self.buffer(a)?;
@@ -1157,9 +1618,14 @@ impl<'a> Builder<'a> {
                 self.host(Host::Copy, &[a.base, a.len, b.base], []);
                 return Ok(Val::new(U64, a.len));
             }
-            ("text_eq", [a, x]) => {
+            ("text_eq" | "text_lt", [a, x]) => {
                 let (a, b) = (self.buffer(a)?, self.buffer(x)?);
-                let [same] = self.host(Host::Equal, &[a.base, a.len, b.base, b.len], [Ty::Bool]);
+                let h = if op == "text_eq" {
+                    Host::Equal
+                } else {
+                    Host::Less
+                };
+                let [same] = self.host(h, &[a.base, a.len, b.base, b.len], [Ty::Bool]);
                 return Ok(Val::new(Ty::Bool, same));
             }
             ("utf8_len" | "utf8_valid", [a]) => {
@@ -1378,20 +1844,36 @@ impl<'a> Builder<'a> {
         Src::R(d)
     }
 
-    fn call(&mut self, j: usize, args: &'a [Node<'a>]) -> R<Val> {
+    fn call(&mut self, j: usize, args: &'a [Node<'a>], at: u32) -> R<Val> {
         let f = &self.functions[j];
         let mut out = Vec::new();
         for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
-            if p.mode == Mode::Value {
-                let v = self.typed(a, p.ty)?;
-                let v = self.pin(v, &args[i + 1..]);
-                out.extend(v.parts());
-            } else {
-                let b = self.buffer(a)?;
-                out.extend([b.base, b.len]);
+            match p.mode {
+                Mode::Value => {
+                    let v = self.typed(a, p.ty)?;
+                    let v = self.pin(v, &args[i + 1..]);
+                    out.extend(v.parts());
+                }
+                Mode::Dict => out.push(self.dict(a)?.0),
+                Mode::List => {
+                    let l = self.list(a)?;
+                    out.extend([l.base, l.head]);
+                }
+                _ => {
+                    let b = self.buffer(a)?;
+                    out.extend([b.base, b.len]);
+                }
             }
         }
         self.signature(j);
+        let group = self.groups[j];
+        if group != 0 && group == self.groups[self.index] {
+            let last = Src::K(NEST - 1);
+            self.guard(Bin::Ne, U64, self.level, last, "R_STACK", at);
+            out.push(self.bin(Bin::Add, U64, self.level, Src::K(1)));
+        } else if group != 0 {
+            out.push(Src::K(0));
+        }
         let d = self.fresh(f.ret);
         self.ops.push(Op::Call {
             f: j as u32,
@@ -1469,7 +1951,8 @@ impl<'a> Builder<'a> {
                 };
                 let text = matches!(op, "lines" | "words");
                 let (limit, cap) = (cap, room(op, cap));
-                let p = self.storage(cap, false, n)?;
+                // The system cannot fill pages that were never touched.
+                let p = self.storage(cap, self.frame.is_some(), n)?;
                 if op == "ints" {
                     return self.digits(p, Src::K(cap), ty, n);
                 }
@@ -1518,8 +2001,8 @@ impl<'a> Builder<'a> {
                 let Local::Val(i, _) = &e.local else {
                     unreachable!()
                 };
-                let v = self.load(b.ty, b.base, i.one);
-                e.local = Local::Val(Val::new(b.ty, v), false);
+                let i = i.one;
+                e.local = Local::Val(self.take(b.ty, b.base, i), false);
                 Ok(e)
             }
             [lo, hi] => {
@@ -1650,17 +2133,17 @@ impl<'a> Builder<'a> {
             unreachable!()
         };
         let i = i.one;
-        let v = self.load(b.ty, b.base, i);
-        e.local = Local::Val(Val::new(b.ty, v), false);
+        let v = self.take(b.ty, b.base, i);
+        e.local = Local::Val(v.clone(), false);
         let next = e.next;
         self.scoped(id, e, |c| {
             if keep {
                 c.when(body, false, next)?;
-                c.store(b.ty, b.base, Src::R(kept), v);
+                c.give(b.ty, b.base, Src::R(kept), &v);
                 c.add(kept, Src::K(1));
             } else {
-                let new = c.typed(body, b.ty)?.one;
-                c.store(b.ty, b.base, i, new);
+                let new = c.typed(body, b.ty)?;
+                c.give(b.ty, b.base, i, &new);
             }
             Ok(())
         })?;
@@ -1671,14 +2154,8 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn print(&mut self, fd: u64, items: &'a [Node<'a>]) -> R<()> {
-        // Evaluate every item before writing the first byte.
-        enum Item {
-            Text(Vec<u8>),
-            View(View),
-            Value(Val),
-            Fixed(Src, u64),
-        }
+    /// Evaluate every item before anything is written.
+    fn items(&mut self, items: &'a [Node<'a>]) -> R<Vec<Item>> {
         let mut out = Vec::new();
         for (i, x) in items.iter().enumerate() {
             let later = &items[i + 1..];
@@ -1695,10 +2172,136 @@ impl<'a> Builder<'a> {
                 _ if self.is_view(x) => Item::View(self.buffer(x)?),
                 _ => {
                     let v = self.expr(x, None)?;
-                    Item::Value(self.pin(v, later))
+                    if let Some(Shape::Enum(tags)) = self.records.shape(v.ty) {
+                        Item::View(self.spelled(v.one, tags))
+                    } else {
+                        Item::Value(self.pin(v, later))
+                    }
                 }
             });
         }
+        Ok(out)
+    }
+    /// The name of a variant, found through a table of ends.
+    fn spelled(&mut self, tag: Src, tags: &[String]) -> View {
+        let names = self.text(tags.concat().as_bytes()).base;
+        let mut ends = vec![0; 4];
+        for s in tags {
+            let end = u32::from_le_bytes(*ends.last_chunk().unwrap()) + s.len() as u32;
+            ends.extend(end.to_le_bytes());
+        }
+        // Loads from the table need its alignment.
+        let pad = self.m.data.len().next_multiple_of(4) - self.m.data.len();
+        self.data(&[0; 4][..pad]);
+        let ends = self.text(&ends).base;
+        let from = self.load(Ty::U(32), ends, tag);
+        let next = self.bin(Bin::Add, U64, tag, Src::K(1));
+        let to = self.load(Ty::U(32), ends, next);
+        View {
+            ty: Ty::U(8),
+            base: self.bin(Bin::Add, U64, names, from),
+            len: self.bin(Bin::Sub, U64, to, from),
+        }
+    }
+    /// A stable merge sort from the bottom up with one place that compares.
+    fn arrange(
+        &mut self,
+        a: &'a Node<'a>,
+        names: [&'a Node<'a>; 2],
+        less: &'a Node<'a>,
+        n: &Node,
+    ) -> R<()> {
+        let b = self.buffer(a)?;
+        let saved = self.active;
+        let size = self.records.layout(b.ty).1;
+        let spare = if let Src::K(len) = b.len {
+            self.storage(len * size, false, n)?
+        } else {
+            let recursive = self.groups[self.index] != 0;
+            let most = if recursive { LOCAL } else { GROWTH };
+            let fits = Src::K(most / size);
+            self.guard(Bin::Le, U64, b.len, fits, "R_LIST", n.span.start);
+            self.grown(&[most], n)?
+        };
+        let [from, to, width, low, mid, high, i, j, k] = [U64; 9].map(|t| self.reg(t));
+        let r = Src::R;
+        let (pass, run, step, left, right, done, back) = (
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+        );
+        for (d, s) in [(from, b.base), (to, spare), (width, Src::K(1))] {
+            self.set(d, s);
+        }
+        self.mark(pass);
+        self.branch(Bin::Lt, U64, r(width), b.len, false, done);
+        self.set(high, Src::K(0));
+        // Merge the next two runs into the other buffer.
+        self.mark(run);
+        let swap = self.label();
+        self.branch(Bin::Lt, U64, r(high), b.len, false, swap);
+        for (d, s) in [(low, r(high)), (i, r(high)), (k, r(high))] {
+            self.set(d, s);
+        }
+        for (d, s) in [(mid, low), (high, mid)] {
+            let end = self.bin(Bin::Add, U64, r(s), r(width));
+            let end = self.bin(Bin::Min, U64, end, b.len);
+            self.set(d, end);
+        }
+        self.set(j, r(mid));
+        self.mark(step);
+        self.branch(Bin::Lt, U64, r(k), r(high), false, run);
+        self.branch(Bin::Lt, U64, r(i), r(mid), false, right);
+        self.branch(Bin::Lt, U64, r(j), r(high), false, left);
+        let second = self.take(b.ty, r(from), r(j));
+        let first = self.take(b.ty, r(from), r(i));
+        let pair = names.into_iter().zip([second, first]);
+        let mut scope = HashMap::default();
+        for (id, v) in pair {
+            let Ok(name) = id.name() else {
+                return self.no("sort", id);
+            };
+            scope.insert(name, Local::Val(v, false));
+        }
+        self.scopes.push(scope);
+        // Buffers inside the condition are not fresh.
+        self.loops.push(Loop {
+            stop: done,
+            next: step,
+        });
+        self.when(less, true, right)?;
+        self.loops.pop();
+        self.scopes.pop();
+        for (place, side) in [(left, i), (right, j)] {
+            self.mark(place);
+            let v = self.take(b.ty, r(from), r(side));
+            self.give(b.ty, r(to), r(k), &v);
+            self.add(side, Src::K(1));
+            self.add(k, Src::K(1));
+            self.jump(step);
+        }
+        self.mark(swap);
+        let other = self.reg(U64);
+        for (d, s) in [(other, from), (from, to), (to, other)] {
+            self.set(d, r(s));
+        }
+        let wider = self.bin(Bin::Add, U64, r(width), r(width));
+        self.set(width, wider);
+        self.jump(pass);
+        self.mark(done);
+        self.branch(Bin::Ne, U64, r(from), b.base, false, back);
+        let bytes = self.element(b.ty, Src::K(0), b.len);
+        self.host(Host::Copy, &[r(from), bytes, b.base], []);
+        self.mark(back);
+        self.active = saved;
+        Ok(())
+    }
+    fn print(&mut self, fd: u64, items: &'a [Node<'a>]) -> R<()> {
+        let out = self.items(items)?;
         let mut text = Vec::new();
         let count = out.len();
         for (i, item) in out.into_iter().enumerate() {
@@ -1795,6 +2398,47 @@ impl<'a> Builder<'a> {
         Ok(self.value(named, &[good, bits, code]))
     }
 
+    /// The type of a field, its first part and its offset in memory.
+    fn field(&self, of: Ty, key: &Node) -> R<(Ty, usize, u64)> {
+        let Some(Shape::Struct(fields)) = self.records.shape(of) else {
+            return self.no("field", key);
+        };
+        let k = fields.iter().position(|f| key.is(&f.0)).unwrap_or(0);
+        let before = fields[..k].iter().map(|f| self.types(f.1).len()).sum();
+        Ok((fields[k].1, before, self.records.layout(of).0[before].1))
+    }
+    /// What an assignment to an element or a field changes.
+    fn place(&mut self, n: &'a Node<'a>, later: &[Node]) -> R<(Ty, Place)> {
+        match n.call() {
+            Ok(("field", [object, key])) => {
+                let (of, inner) = self.place(object, later)?;
+                let (ty, i, at) = self.field(of, key)?;
+                let count = self.types(ty).len();
+                Ok(match inner {
+                    Place::Regs(r) => (ty, Place::Regs(r[i..i + count].to_vec())),
+                    Place::Memory(base, from) => (ty, Place::Memory(base, from + at)),
+                })
+            }
+            Ok(("get", [a, i])) => {
+                let b = self.buffer(a)?;
+                let k = self.typed(i, U64)?;
+                let k = self.pin(k, later).one;
+                self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
+                Ok((b.ty, Place::Memory(self.element(b.ty, b.base, k), 0)))
+            }
+            _ => match n.name().ok().and_then(|s| self.lookup(s)) {
+                Some(Local::Val(v, true)) => {
+                    let regs = v.parts().map(|s| match s {
+                        Src::R(r) => r,
+                        Src::K(_) => unreachable!(),
+                    });
+                    Ok((v.ty, Place::Regs(regs.collect())))
+                }
+                _ => self.no("place", n),
+            },
+        }
+    }
+
     fn record(&mut self, op: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> R<Val> {
         let named = |b: &Self, id: &Node| b.records.at(id).ok();
         match (op, args) {
@@ -1803,9 +2447,12 @@ impl<'a> Builder<'a> {
                     return self.no(op, n);
                 };
                 let mut parts = Vec::new();
-                for (i, (v, ty)) in values.iter().zip(self.types(t)).enumerate() {
-                    let v = self.typed(v, ty)?;
-                    parts.push(self.pin(v, &values[i + 1..]).one);
+                let Some(Shape::Struct(fields)) = self.records.shape(t) else {
+                    return self.no(op, n);
+                };
+                for (i, (v, (_, ty))) in values.iter().zip(fields).enumerate() {
+                    let v = self.typed(v, *ty)?;
+                    parts.extend(self.pin(v, &values[i + 1..]).parts());
                 }
                 // A later field may assign to a variable read by an earlier one.
                 let v = self.value(t, &parts);
@@ -1826,21 +2473,28 @@ impl<'a> Builder<'a> {
                 };
                 let good = op == "ok";
                 let v = self.typed(x, if good { *inner } else { U64 })?;
-                let v = if v.live { self.copy(&v) } else { v }.one;
-                let parts = if good {
-                    [Src::K(1), v, Src::K(0)]
-                } else {
-                    [Src::K(0), Src::K(0), v]
-                };
+                let v = if v.live { self.copy(&v) } else { v };
+                let mut parts = vec![Src::K(0); self.types(t.unwrap()).len()];
+                parts[0] = Src::K(good.into());
+                let last = parts.len() - 1;
+                let from = if good { 1 } else { last };
+                for (to, s) in parts[from..].iter_mut().zip(v.parts()) {
+                    *to = s;
+                }
                 Ok(self.value(t.unwrap(), &parts))
             }
             ("field", [object, key]) => {
+                if let Ok(("get", [_, _])) = object.call() {
+                    // Read one field, not the whole element.
+                    let (ty, Place::Memory(base, at)) = self.place(n, &[])? else {
+                        unreachable!()
+                    };
+                    return Ok(self.fetch(ty, base, at));
+                }
                 let v = self.expr(object, None)?;
-                let Some(Shape::Struct(fields)) = self.records.shape(v.ty) else {
-                    return self.no(op, n);
-                };
-                let i = fields.iter().position(|f| key.is(&f.0)).unwrap_or(0);
-                let mut out = Val::new(fields[i].1, v.parts().nth(i).unwrap());
+                let (ty, i, _) = self.field(v.ty, key)?;
+                let parts: Vec<_> = v.parts().skip(i).take(self.types(ty).len()).collect();
+                let mut out = self.value(ty, &parts);
                 out.live = v.live;
                 Ok(out)
             }
@@ -1850,16 +2504,18 @@ impl<'a> Builder<'a> {
                     return self.no(op, n);
                 };
                 let (inner, parts) = (*inner, v.parts().collect::<Vec<_>>());
+                let last = parts.len() - 1;
                 let (ty, i) = match op {
                     "is_ok" => (Ty::Bool, 0),
                     "unwrap" => (inner, 1),
-                    _ => (U64, 2),
+                    _ => (U64, last),
                 };
                 if i > 0 {
-                    let want = Src::K((i == 1).into());
+                    let want = Src::K((op == "unwrap").into());
                     self.guard(Bin::Eq, Ty::Bool, parts[0], want, "R_RESULT", n.span.start);
                 }
-                let mut out = Val::new(ty, parts[i]);
+                let end = if op == "unwrap" { last } else { i + 1 };
+                let mut out = self.value(ty, &parts[i..end]);
                 out.live = v.live;
                 Ok(out)
             }
