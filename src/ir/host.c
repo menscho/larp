@@ -31,7 +31,7 @@ uint64_t host_more[2];
 /* A program inside the compiler's process gets its own command line. */
 const uint16_t *host_command;
 
-void host_start(uint64_t limit, uint64_t args) {
+__attribute__((minsize)) void host_start(uint64_t limit, uint64_t args) {
     l_remaining = limit;
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
 }
@@ -43,7 +43,7 @@ void host_put_b(uint64_t fd, uint64_t v, uint64_t last) { l_print_b((int)fd, v !
 void host_put_s(uint64_t fd, const uint8_t *p, uint64_t n, uint64_t last) { l_print_s((int)fd, p, n, last != 0); }
 void host_put_f64(uint64_t fd, uint64_t v, uint64_t last) { l_print_bits((int)fd, v, 0, last != 0); }
 void host_put_f32(uint64_t fd, uint64_t v, uint64_t last) { l_print_bits((int)fd, (uint32_t)v, 1, last != 0); }
-void host_put_fixed(uint64_t fd, uint64_t v, uint64_t digits, uint64_t last) {
+__attribute__((minsize)) void host_put_fixed(uint64_t fd, uint64_t v, uint64_t digits, uint64_t last) {
     l_print_fixed((int)fd, l_from_bits64(v), (unsigned)digits, last != 0);
 }
 void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }

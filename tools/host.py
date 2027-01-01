@@ -25,7 +25,7 @@ def compile_host():
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
-         "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
+         "-tune-cpu", "generic", "-O2", "-fno-unroll-loops", "-vectorize-loops", "-vectorize-slp",
          "-ffunction-sections", "-fdata-sections", "-main-file-name", "host.c",
          "-x", "c", SOURCE.name, "-o", "-"],
         cwd=SOURCE.parent, capture_output=True)
