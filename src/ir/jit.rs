@@ -136,7 +136,8 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
     #[cfg(windows)]
     if !small {
         let deep = std::thread::Builder::new().stack_size(image.stack as usize);
-        return deep.spawn(move || entry()).ok()?.join().ok();
+        let run = deep.spawn(move || -> std::convert::Infallible { entry() });
+        return run.ok()?.join().ok();
     }
     entry()
 }
