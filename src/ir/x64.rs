@@ -4,6 +4,7 @@
 //! registers a call really changes. Values get one location for their whole
 //! life: hot, short lives choose first, and the rest stays in the frame.
 use super::asm::*;
+use super::build::system::Sys;
 use super::*;
 use crate::link::{self, Object, Section, Symbol};
 use crate::memory::HashMap;
@@ -64,6 +65,7 @@ struct Gen<'a> {
     consts: Vec<u8>,
     seen: HashMap<u64, u32>,
     area: u32,
+    threaded: bool,
     symbols: Vec<&'static str>,
     popcnt: bool,
     // The current function.
@@ -80,7 +82,22 @@ const STORAGE: u32 = 1;
 const CONSTS: u32 = 2;
 const TEXTS: u32 = 3;
 const AREA: u32 = 4;
-const FIXED: u32 = 5;
+const CODE: u32 = 5;
+const FIXED: u32 = 6;
+
+fn callback(op: &Op) -> Option<usize> {
+    if let Op::Host {
+        h: Host::Sys(Sys::Parallel),
+        args,
+        ..
+    } = op
+        && let Src::K(f) = args[0]
+    {
+        Some(f as usize)
+    } else {
+        None
+    }
+}
 
 fn reads(op: &Op, mut f: impl FnMut(Reg)) {
     let mut one = |s: &Src| {
@@ -203,6 +220,7 @@ impl Gen<'_> {
         match l {
             Loc::R(r) | Loc::X(r) => Rm::Reg(r),
             Loc::S(s) => Rm::Mem(RSP, None, (32 + 8 * s) as i32),
+            Loc::A(a) if self.threaded => Rm::Mem(RSP, None, (self.frame + 40 + 8 * a) as i32),
             Loc::A(a) => Rm::Sym(AREA, 8 * a as i32),
             Loc::K(_) | Loc::Gone => unreachable!(),
         }
@@ -966,6 +984,7 @@ impl Gen<'_> {
             Ty::F(_) => 2,
             _ => 0,
         };
+        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
         let mut extra = Vec::new();
         let name = match h {
             Host::Write => "host_write",
@@ -988,6 +1007,11 @@ impl Gen<'_> {
             }
             Host::Line => "host_line",
             Host::Word => "host_word",
+            Host::Parse(ty) if private => {
+                extra.extend([ty.bits().into(), kind(ty)]);
+                "host_worker_parse"
+            }
+            Host::Cut if private => "host_worker_cut",
             Host::Parse(ty) => {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
@@ -1029,11 +1053,29 @@ impl Gen<'_> {
                 )
             })
             .collect();
-        self.copy(&moves);
+        if let Host::Sys(Sys::Parallel) = h
+            && let Src::K(f) = args[0]
+        {
+            // A u64 -> u64 function already uses Windows RCX/RAX and preserves
+            // all nonvolatile registers. Pass its entry point directly.
+            self.copy(&moves[1..]);
+            self.a
+                .lea(true, RCX, Rm::Sym(CODE, self.starts[f as usize] as i32));
+        } else {
+            self.copy(&moves);
+        }
+        if private {
+            self.a.lea(true, RAX, self.rm(Loc::S(1)));
+            self.a.store(self.rm(Loc::S(0)), RAX);
+        }
         let f = self.symbol(name);
         self.a.call_symbol(f);
         let more = self.symbol("host_more");
         for (i, d) in d.iter().enumerate() {
+            if private && i == 1 {
+                self.copy(&[(self.at(*d), Loc::S(1))]);
+                continue;
+            }
             match (i, self.at(*d)) {
                 (_, Loc::Gone) => {}
                 (0, Loc::X(x)) => self.a.bits_float(x, RAX),
@@ -1067,7 +1109,9 @@ impl Gen<'_> {
                 }
             })
             .collect();
-        self.area = self.area.max(a);
+        if !self.threaded {
+            self.area = self.area.max(a);
+        }
         places
     }
 
@@ -1335,6 +1379,13 @@ impl Gen<'_> {
                     args,
                     ..
                 } => Some(args.len().saturating_sub(4)),
+                Op::Host {
+                    h: Host::Parse(_) | Host::Cut,
+                    ..
+                } if self.threaded => Some(2),
+                Op::Call { args, d, .. } if self.threaded => {
+                    Some(args.len().max(d.len()).saturating_sub(6))
+                }
                 _ => None,
             })
             .max()
@@ -1584,9 +1635,16 @@ impl Gen<'_> {
                         .iter()
                         .map(|r| self.m.regs[*r as usize].float())
                         .collect();
+                    // Wide calls in workers use the caller's frame, not the shared area.
+                    let threaded = self.threaded;
+                    let outgoing = |l| match l {
+                        Loc::A(i) if threaded => Loc::S(i),
+                        _ => l,
+                    };
                     let places = self.places(types.into_iter(), &INT_ARGS);
                     let moves: Vec<_> = places
                         .into_iter()
+                        .map(outgoing)
                         .zip(args.iter().map(|s| self.src(*s)))
                         .collect();
                     self.copy(&moves);
@@ -1594,7 +1652,11 @@ impl Gen<'_> {
                     self.calls.push((at, *f));
                     let types: Vec<bool> = callee.returns.iter().map(|t| t.float()).collect();
                     let places = self.places(types.into_iter(), &INT_RETS);
-                    let moves: Vec<_> = d.iter().map(|r| self.at(*r)).zip(places).collect();
+                    let moves: Vec<_> = d
+                        .iter()
+                        .map(|r| self.at(*r))
+                        .zip(places.into_iter().map(outgoing))
+                        .collect();
                     self.copy(&moves);
                 }
                 Op::Host { h, args, d } => self.host(*h, args, d),
@@ -1648,6 +1710,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         consts: Vec::new(),
         seen: HashMap::default(),
         area: 0,
+        threaded: m
+            .funcs
+            .iter()
+            .flat_map(|f| &f.ops)
+            .any(|op| callback(op).is_some()),
         symbols: Vec::new(),
         popcnt: config.popcnt,
         local: vec![u32::MAX; m.regs.len()],
@@ -1687,6 +1754,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         if state[i] == 0 {
             state[i] = 1;
             for op in &m.funcs[i].ops {
+                if let Some(f) = callback(op)
+                    && state[f] == 0
+                {
+                    pending.push(f);
+                }
                 if let Op::Call { f, .. } = op
                     && state[*f as usize] == 0
                 {
@@ -1704,7 +1776,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order {
         g.function(i)?;
     }
-    if g.stack[m.entry as usize] > 700 << 10 {
+    if g.stack.iter().any(|&size| size > 700 << 10) {
         return None;
     }
     for (at, f) in std::mem::take(&mut g.calls) {
@@ -1757,7 +1829,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     ];
     object.sections.extend(sections);
     // The fixed symbols name the sections after the code.
-    for k in 0..FIXED {
+    for k in 0..CODE {
         object.symbols.push(Symbol {
             name: "",
             section: Some(k + 1),
@@ -1765,6 +1837,12 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             public: false,
         });
     }
+    object.symbols.push(Symbol {
+        name: "",
+        section: Some(0),
+        value: 0,
+        public: false,
+    });
     for name in g.symbols {
         object.symbols.push(Symbol {
             name,

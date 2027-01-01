@@ -162,6 +162,8 @@ fn library(name: &str) -> Option<&'static str> {
         | "LoadLibraryExW"
         | "GetProcAddress"
         | "FreeLibrary"
+        | "CreateThread"
+        | "WaitForSingleObject"
         | "CloseHandle"
         | "MultiByteToWideChar"
         | "WideCharToMultiByte"

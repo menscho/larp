@@ -1,6 +1,7 @@
 /* Windows SDK services, linked by reachable section. */
 #define L_WINSDK
 #define L_FILES
+#define L_THREADS
 #define L_VAULT
 #define L_SQL
 #define L_NET
@@ -28,6 +29,10 @@ uint64_t win_key_load(WCHAR *id, uint8_t *p, uint64_t n) {
 }
 uint64_t win_key_remove(WCHAR *id) {
     return CredDeleteW(id,CRED_TYPE_GENERIC,0) != 0;
+}
+
+uint64_t win_parallel(l_task_fn fn, uint64_t lo, uint64_t hi, unsigned count) {
+    return l_parallel(fn,lo,hi,count);
 }
 
 int64_t win_sql(const char *file, const char *sql, int bind, int64_t arg) {

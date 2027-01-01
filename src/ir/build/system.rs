@@ -24,6 +24,7 @@ services! {
     KeyLoad => "win_key_load",
     KeySave => "win_key_save",
     KeyRemove => "win_key_remove",
+    Parallel => "win_parallel",
     Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
@@ -55,6 +56,14 @@ impl<'a> Builder<'a> {
             .collect();
         self.m.data.resize(self.m.data.len().next_multiple_of(2), 0);
         self.text(&bytes).base
+    }
+
+    fn worker(&mut self, n: &Node) -> R<Src> {
+        let Some(&j) = n.name().ok().and_then(|name| self.symbols.get(name)) else {
+            return self.no("worker", n);
+        };
+        self.signature(j);
+        Ok(Src::K(j as u64))
     }
 
     fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
@@ -162,6 +171,14 @@ impl<'a> Builder<'a> {
                     return self.service(f, &[id, b.base, b.len], Ty::Bool);
                 }
                 return self.service(Sys::KeyRemove, &[id], Ty::Bool);
+            }
+            ("parallel_sum", [name, lo, hi, rest @ ..]) => {
+                let f = self.worker(name)?;
+                let a = self.typed(lo, U64)?;
+                let a = self.pin(a, std::slice::from_ref(hi)).one;
+                let b = self.word(hi)?;
+                let count = rest.first().and_then(|x| self.constant(x)).unwrap_or(4);
+                return self.service(Sys::Parallel, &[f, a, b, Src::K(count)], U64);
             }
             ("dir_create", [path]) => {
                 let p = self.buffer(path)?;
