@@ -1729,7 +1729,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut code = Section::new(link::TEXT, g.a.code, 16);
     code.relocs = g.a.relocs;
     let zero = |size: u32| {
-        let mut s = Section::new(link::BSS, Vec::new(), 16);
+        let mut s = Section::new(link::BSS, Vec::new(), 32);
         s.size = size;
         s
     };
