@@ -1,0 +1,110 @@
+; Parse each line of stdin into a tree, simplify it and print it with its value.
+; Letters stand for numbers, a is 1 and z is 26.
+(enum Kind num name neg add sub mul div)
+(struct Node (kind Kind) (value i64) (left u64) (right u64))
+(struct State (at u64) (bad bool))
+
+(fn digit ((c u8)) bool (and (>= c '0') (<= c '9')))
+
+; The next character that is no space, or 0 at the end.
+(fn peek ((text (ro u8)) (s (rw State))) u8
+  (while (and (< (get s 0 at) (len text)) (== (get text (get s 0 at)) ' ')) (+= (get s 0 at) 1))
+  (if (< (get s 0 at) (len text)) (get text (get s 0 at)) 0))
+
+(fn number ((text (ro u8)) (s (rw State))) i64
+  (var v (i64 0))
+  (while (and (< (get s 0 at) (len text)) (digit (get text (get s 0 at))))
+    (set v (+ (* v 10) (i64 (- (get text (get s 0 at)) '0'))))
+    (+= (get s 0 at) 1))
+  v)
+
+(fn atom ((text (ro u8)) (s (rw State)) (nodes (list Node))) u64
+  (let c (peek text s))
+  (if (digit c) (return (push nodes (new Node num (number text s) 0 0))))
+  (+= (get s 0 at) 1)
+  (cond
+    ((== c '(')
+      (let inner (sums text s nodes))
+      (if (!= (peek text s) ')') (put s 0 bad true))
+      (+= (get s 0 at) 1)
+      inner)
+    ((== c '-')
+      (let inner (atom text s nodes))
+      (push nodes (new Node neg 0 inner 0)))
+    ((and (>= c 'a') (<= c 'z')) (push nodes (new Node name (i64 (- c 96)) 0 0)))
+    (else
+      (put s 0 bad true)
+      (push nodes (new Node num 0 0 0)))))
+
+(fn products ((text (ro u8)) (s (rw State)) (nodes (list Node))) u64
+  (var left (atom text s nodes))
+  (while true
+    (let c (peek text s))
+    (if (not (or (== c '*') (== c '/'))) (return left))
+    (+= (get s 0 at) 1)
+    (let right (atom text s nodes))
+    (set left (push nodes (new Node (if (== c '*') mul div) 0 left right)))))
+
+(fn sums ((text (ro u8)) (s (rw State)) (nodes (list Node))) u64
+  (var left (products text s nodes))
+  (while true
+    (let c (peek text s))
+    (if (not (or (== c '+') (== c '-'))) (return left))
+    (+= (get s 0 at) 1)
+    (let right (products text s nodes))
+    (set left (push nodes (new Node (if (== c '+') add sub) 0 left right)))))
+
+(fn is ((nodes (ro Node)) (i u64) (v i64)) bool
+  (and (== (get nodes i kind) num) (== (get nodes i value) v)))
+
+; The node for the same value without x + 0, x * 1 and x * 0.
+(fn simplify ((nodes (list Node)) (i u64)) u64
+  (let n (get nodes i))
+  (let k (field n kind))
+  (if (or (== k num) (== k name)) (return i))
+  (let a (simplify nodes (field n left)))
+  (if (== k neg) (return (push nodes (new Node neg 0 a 0))))
+  (let b (simplify nodes (field n right)))
+  (cond
+    ((and (== k add) (is nodes a 0)) b)
+    ((and (or (== k add) (== k sub)) (is nodes b 0)) a)
+    ((and (== k mul) (or (is nodes a 0) (is nodes b 1))) a)
+    ((and (== k mul) (or (is nodes b 0) (is nodes a 1))) b)
+    (else (push nodes (new Node k 0 a b)))))
+
+(fn value ((nodes (ro Node)) (i u64)) i64
+  (let n (get nodes i))
+  (match (field n kind)
+    ((num name) (field n value))
+    (neg (- (value nodes (field n left))))
+    (add (+ (value nodes (field n left)) (value nodes (field n right))))
+    (sub (- (value nodes (field n left)) (value nodes (field n right))))
+    (mul (* (value nodes (field n left)) (value nodes (field n right))))
+    (div (/ (value nodes (field n left)) (value nodes (field n right))))))
+
+(fn show ((nodes (ro Node)) (i u64) (out (list u8))) void
+  (let n (get nodes i))
+  (match (field n kind)
+    (num (append out (field n value)))
+    (name (push out (+ (u8 (field n value)) 96)))
+    (neg (append out "-") (show nodes (field n left) out))
+    (else
+      (append out "(")
+      (show nodes (field n left) out)
+      (append out (match (field n kind) (add " + ") (sub " - ") (mul " * ") (else " / ")))
+      (show nodes (field n right) out)
+      (append out ")"))))
+
+(list nodes Node)
+(list out u8)
+(for line (lines)
+  (clear nodes)
+  (clear out)
+  (buf s State 1)
+  (let root (sums line s nodes))
+  (if (or (get s 0 bad) (!= (peek line s) 0))
+    (print "syntax error near column " (+ (get s 0 at) 1))
+    (do
+      (let small (simplify nodes root))
+      (show nodes small out)
+      (print out " = " (value nodes small)))))

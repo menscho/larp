@@ -667,6 +667,9 @@ class Generator:
             tail = f" (do {self.block(1, d - 1)})" if r.random() < .5 else ""
             if r.random() < .1:
                 return self.split(*r.sample([f"(do {self.block(2, d - 1)})", str(r.randrange(3))], 2))
+            if r.random() < .15:
+                rows = [f"({k} {self.block(r.randrange(1, 3), d - 1)})" for k in range(r.randrange(1, 3))]
+                return f"(match (% {self.expr('u64', 2, False)} 3) {' '.join(rows)} (else {self.block(1, d - 1)}))"
             return f"(if {self.expr('bool', 2, True)} (do {self.block(2, d - 1)}){tail})"
         if kind == "for":
             i, lo = self.name("i"), r.randrange(4)

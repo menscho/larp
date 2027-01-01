@@ -74,6 +74,16 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | Source | Demonstrates |
 | --- | --- |
 | [words](examples/words.larp) | The most frequent words, with a dict and a sort |
+| [calc](examples/calc.larp) | Expressions as trees, with recursion and a simplifier |
+| [lisp](examples/lisp.larp) | A small interpreter with functions |
+| [grep](examples/grep.larp) | Patterns that compile to a program, in linear time |
+| [route](examples/route.larp) | The shortest route, with a generic priority queue |
+| [maze](examples/maze.larp) | Breadth-first search on a grid of any size |
+| [sudoku](examples/sudoku.larp) | Backtracking that finds more than one solution |
+| [huffman](examples/huffman.larp) | Codes from a heap of trees, with a round trip |
+| [bignum](examples/bignum.larp) | Exact numbers of any size |
+| [index](examples/index.larp) | The words of a text with their lines |
+| [report](examples/report.larp) | Quoted CSV fields, groups and a sort by a condition |
 | [stats](examples/stats.larp) | Mean and deviation of decimal numbers with checked parsing |
 | [dashboard](examples/dashboard.larp) | Timed CPU and RAM readings with native meters |
 | [studio](examples/studio.larp) | Native views, vector drawing and background computation |

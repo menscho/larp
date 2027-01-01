@@ -23,7 +23,10 @@ fn all(src: &str, input: &str) -> Output {
     f.write_all(src.as_bytes()).unwrap();
     let path = f.path().to_str().unwrap();
     let o = larp(&["eval", path], input.as_bytes());
-    if cfg!(all(windows, target_arch = "x86_64")) {
+    if cfg!(all(
+        any(windows, target_os = "linux"),
+        target_arch = "x86_64"
+    )) {
         let fast = larp(&["run", path, "--backend", "fast"], input.as_bytes());
         assert_eq!(o, fast, "{src}");
     }
