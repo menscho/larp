@@ -229,6 +229,36 @@ fn extern_float_registers_stack_and_narrow_results() {
 
 #[test]
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_reads_a_bool_slice_as_bytes() {
+    native_prints(
+        r#"
+        (extern "msvcrt.dll"
+          (memcmp ((flags (ro bool)) (bytes (ro u8)) (n (len flags))) i32))
+        (buf flags bool 4)
+        (put flags 1 true)
+        (put flags 3 true)
+        (print (memcmp (slice flags 1 4) "\u0001\u0000\u0001"))"#,
+        b"0\n",
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_uses_the_signature_of_each_call() {
+    // The impossible branch must not decide how the second call passes floats.
+    native_prints(
+        r#"
+        (extern "msvcrt.dll"
+          (other "pow" ((a i64) (b i64)) i64)
+          (pow ((a f64) (b f64)) f64))
+        (if false (print (other 1 2)))
+        (print (pow 2.0 3.0))"#,
+        b"8\n",
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn extern_stack_floats_and_windows_booleans() {
     native_prints(
         r#"
@@ -289,6 +319,10 @@ fn extern_text_requires_a_terminator() {
 #[test]
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn extern_reports_missing_imports_before_execution() {
+    rejects(
+        r#"(extern "kernel32.dll" (LarpMissingSymbol () void))"#,
+        "E_LIBRARY",
+    );
     for (dll, name, missing) in [
         ("larp_missing_library.dll", "f", "larp_missing_library.dll"),
         ("kernel32.dll", "LarpMissingSymbol", "LarpMissingSymbol"),
@@ -872,6 +906,85 @@ fn every_body_reports_its_own_error() {
     assert_eq!(d[1]["similar"], "count_all");
     assert_eq!(d[1]["fix"]["replacement"], "count_all");
     assert_eq!(d[2]["usage"], "(b (count_all u64)) -> u64");
+}
+
+#[test]
+fn standard_import_from_stdin_and_serve() {
+    let src = r#"(import "std/time") (print (time_ms))"#;
+    let out = larp(&["check", "-", "--json"], src.as_bytes());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dup = r#"(import "std/time") (fn time_ms () i64 0)"#;
+    let r = serve(&[
+        json!({"op":"check","source":src}),
+        json!({"op":"check","source":dup}),
+        json!({"op":"run","source":src,"run":{}}),
+        json!({"op":"check","source":"(print (time_ms))"}),
+    ]);
+    for v in [&report, &r[0]["result"]] {
+        assert_eq!(v["functions"][0]["effects"], json!(["out", "time"]), "{v}");
+        assert_eq!(
+            v["libraries"],
+            json!({"kernel32.dll":["GetSystemTimePreciseAsFileTime"]})
+        );
+    }
+    let d = &r[1]["diagnostics"][0];
+    assert_eq!(d["code"], "E_DUP");
+    assert_eq!(d["start"], dup.find("time_ms").unwrap());
+    assert_eq!(r[2]["result"]["call"], "GetSystemTimePreciseAsFileTime");
+    let d = &r[3]["diagnostics"][0];
+    assert_eq!(d["code"], "E_FN");
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"add (import "std/time")"#),
+        "{d}"
+    );
+}
+
+#[test]
+fn standard_import_from_a_local_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.larp");
+    std::fs::write(&file, r#"(import "lib.larp") (print (now))"#).unwrap();
+    std::fs::write(
+        dir.path().join("lib.larp"),
+        r#"(import "std/time") (fn now () i64 (! time) (time_ms))"#,
+    )
+    .unwrap();
+    let out = larp(&["check", file.to_str().unwrap(), "--json"], b"");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["libraries"],
+        json!({"kernel32.dll":["GetSystemTimePreciseAsFileTime"]}),
+        "{v}"
+    );
+}
+
+#[test]
+fn serve_replaces_and_drops_library_declarations() {
+    let import = r#"(import "std/time")"#;
+    let decl = r#"(extern "a.dll" (f () u32))"#;
+    let replacement = r#"(extern "a.dll" (f () i32))"#;
+    for (src, put, drop) in [
+        (
+            format!("{decl} {import} (print (f))"),
+            replacement,
+            "std/time",
+        ),
+        (format!("{decl} (print 1)"), import, "a.dll"),
+    ] {
+        let open = json!({"op":"open","source":src});
+        let rev = serve(std::slice::from_ref(&open))[0]["result"]["rev"].clone();
+        let r = serve(&[
+            open,
+            json!({"op":"apply","base":rev,"edits":[{"put":put},{"drop":drop}]}),
+            json!({"op":"get"}),
+        ]);
+        assert_eq!(r[1]["ok"], true, "{r:?}");
+        let edited = r[2]["result"]["source"].as_str().unwrap();
+        assert!(edited.contains(put) && !edited.contains(drop), "{edited}");
+    }
 }
 
 #[test]
