@@ -6,6 +6,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 
 | Path | Role |
 | --- | --- |
+| `src/start.rs`, `src/main.rs` | Entry point of larp.exe, library root with the commands |
 | `src/syntax.rs` | Reader, spans, parenthesis hints |
 | `src/types.rs`, `src/records.rs`, `src/program.rs` | Signatures, records, effects, reachability, limits |
 | `src/lower.rs`, `src/lower/*` | The type checker. It also emits C for the old C route |
