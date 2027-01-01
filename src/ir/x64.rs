@@ -221,6 +221,105 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+fn rotation(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<Op> {
+    let (left, right, combine, sub) = match ops {
+        [l, r, c] => (l, r, c, None),
+        [l, sub, r, c] | [l, sub, Op::Guard { .. }, r, c] => (l, r, c, Some(sub)),
+        _ => return None,
+    };
+    let Op::Bin {
+        op: Bin::Shl,
+        ty: ty @ Ty::U(bits @ (32 | 64)),
+        d: x,
+        a,
+        b,
+    } = *left
+    else {
+        return None;
+    };
+    let Op::Bin {
+        op: Bin::Shr,
+        ty: t,
+        d: y,
+        a: v,
+        b: n,
+    } = *right
+    else {
+        return None;
+    };
+    let Op::Bin {
+        op: Bin::Or,
+        ty: u,
+        d,
+        a: Src::R(p),
+        b: Src::R(q),
+    } = *combine
+    else {
+        return None;
+    };
+    if ty != t || ty != u || a != v || (x, y) != (p, q) || !single(x) || !single(y) {
+        return None;
+    }
+    let width = u64::from(bits);
+    match (sub, b, n) {
+        (None, Src::K(i), Src::K(j)) if i < width && j == width - i => {}
+        (
+            Some(Op::Bin {
+                op: Bin::Sub,
+                ty: st,
+                d: r,
+                a: Src::K(w),
+                b: s,
+            }),
+            _,
+            Src::R(z),
+        ) if st.integer() && *w == width && *r == z && *s == b && a != n && b != n => {}
+        _ => return None,
+    }
+    Some(Op::Bin {
+        op: Bin::Shl,
+        ty,
+        d,
+        a,
+        b,
+    })
+}
+
+fn range(ops: &[Op]) -> Option<(Src, i32, i32, usize)> {
+    let [
+        Op::Branch {
+            op: Bin::Ge,
+            ty: Ty::U(_),
+            a,
+            b: Src::K(lo),
+            when: false,
+            to,
+        },
+        Op::Branch {
+            op: Bin::Le,
+            ty: Ty::U(_),
+            a: x,
+            b: Src::K(hi),
+            when: false,
+            to: end,
+        },
+        ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if a != x || to != end || hi < lo {
+        return None;
+    }
+    Some((
+        *a,
+        i32::try_from(*lo).ok()?,
+        i32::try_from(hi - lo).ok()?,
+        *end as usize,
+    ))
+}
+
+#[derive(Clone, Copy)]
 enum Arm {
     Shift(Src, u8),
     Lea(Src, u8, i32),
@@ -318,6 +417,19 @@ impl Gen<'_> {
         uses: &[u8],
         dead: &[bool],
     ) -> Option<usize> {
+        let bit = if let Op::Bin {
+            op: Bin::And,
+            d,
+            a,
+            b: Src::K(1),
+            ..
+        } = ops[k]
+        {
+            Some((d, a))
+        } else {
+            None
+        };
+        let k = k + usize::from(bit.is_some());
         let Op::Branch {
             op,
             ty,
@@ -361,9 +473,23 @@ impl Gen<'_> {
         if !matches!(self.src(a), Loc::R(_)) {
             return None;
         }
-        self.arm(left, RAX);
-        self.arm(right, RDX);
-        let c = self.compare(op, ty, a, b);
+        let c = if let Some((tmp, x)) = bit {
+            if !matches!(left,Arm::Shift(v,1) if v==x)
+                || !single(tmp)
+                || a != Src::R(tmp)
+                || b != Src::K(0)
+                || !matches!(op, Bin::Eq | Bin::Ne)
+            {
+                return None;
+            }
+            self.arm(right, RDX);
+            self.arm(left, RAX);
+            if op == Bin::Eq { cc::AE } else { cc::B }
+        } else {
+            self.arm(left, RAX);
+            self.arm(right, RDX);
+            self.compare(op, ty, a, b)
+        };
         self.a.cmov(c ^ u8::from(!when), RAX, Rm::Reg(RDX));
         self.done(d, RAX);
         Some(end)
@@ -1296,6 +1422,7 @@ impl Gen<'_> {
 
         // Blocks, and how deeply loops nest around each instruction.
         let n = ops.len();
+        let mut rotate = vec![false; n];
         let mut heads = vec![false; n + 1];
         let mut nest = vec![0i32; n + 1];
         let mut loops = vec![false; n + 1];
@@ -1314,6 +1441,22 @@ impl Gen<'_> {
                 }
             } else if stops(op) {
                 heads[k + 1] = true;
+            }
+        }
+        // Keep both shift guards. Only the shifts and their join
+        // change, before liveness discards their unused temporaries.
+        for k in 2..n {
+            if !matches!(ops[k], Op::Bin { op: Bin::Or, .. }) {
+                continue;
+            }
+            for start in (k.saturating_sub(4)..=k - 2).rev() {
+                if let Some(op) = rotation(&ops[start..=k], |r| uses[local(r)] == 17)
+                    && !heads[start + 1..=k].contains(&true)
+                {
+                    ops[k] = op;
+                    rotate[k] = true;
+                    break;
+                }
             }
         }
         for k in 1..=n {
@@ -1671,9 +1814,40 @@ impl Gen<'_> {
                 skip = k + 2;
                 continue;
             }
+            if !heads[k + 1]
+                && matches!(ops[k], Op::Bin { op: Bin::And, .. })
+                && let Some(end) = self.select(&ops, k, &incoming, &uses, &dead)
+            {
+                skip = end;
+                continue;
+            }
             if !loops[k]
                 && let Op::Branch { to, .. } = ops[k]
             {
+                if incoming[k + 1] == 0
+                    && let Some((x, lo, width, end)) = range(&ops[k..])
+                {
+                    let r = self.int(x, RAX);
+                    self.a.lea(true, RAX, Rm::Mem(r, None, -lo));
+                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(RAX), width);
+                    jumps.push((self.a.branch(cc::A), end));
+                    skip = k + 2;
+                    continue;
+                }
+                if to as usize == k + 2
+                    && incoming[k + 1] == 0
+                    && let Op::Jump { to: out } = ops[k + 1]
+                    && out as usize > k
+                    && let Op::Branch {
+                        op, ty, a, b, when, ..
+                    } = ops[k]
+                {
+                    for at in self.test(op, ty, a, b, !when) {
+                        jumps.push((at, out as usize));
+                    }
+                    skip = k + 2;
+                    continue;
+                }
                 let end = to as usize;
                 if end >= k + 2
                     && end <= k + 3
@@ -1702,6 +1876,19 @@ impl Gen<'_> {
                         }
                         _ => self.copy(&[(to, from)]),
                     }
+                }
+                Op::Bin { ty, d, a, b, .. } if rotate[k] => {
+                    let t = self.out(*d);
+                    let count = match b {
+                        Src::K(n) => Some(*n as u8),
+                        _ => {
+                            self.load(RCX, self.src(*b));
+                            None
+                        }
+                    };
+                    self.load(t, self.src(*a));
+                    self.a.shift(ty.bits() == 64, Shift::Rol, t, count);
+                    self.done(*d, t);
                 }
                 Op::Bin { op, ty, d, a, b } => self.bin(*op, *ty, *d, *a, *b),
                 Op::Un { op, ty, d, a } => self.un(*op, *ty, *d, *a),
@@ -1994,6 +2181,31 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotate_keeps_the_count_and_width() {
+        let bin = |op, d, a, b| Op::Bin {
+            op,
+            ty: Ty::U(32),
+            d,
+            a,
+            b,
+        };
+        let mut ops = [
+            bin(Bin::Shl, 1, Src::R(0), Src::K(7)),
+            bin(Bin::Shr, 2, Src::R(0), Src::K(25)),
+            bin(Bin::Or, 3, Src::R(1), Src::R(2)),
+        ];
+        assert!(matches!(
+            rotation(&ops, |_| true),
+            Some(Op::Bin {
+                d: 3,
+                b: Src::K(7),
+                ..
+            })
+        ));
+        ops[1] = bin(Bin::Shr, 2, Src::R(0), Src::K(24));
+        assert!(rotation(&ops, |_| true).is_none());
+    }
     #[test]
     fn scale_needs_a_private_intermediate() {
         let ops = [

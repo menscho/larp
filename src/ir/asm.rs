@@ -48,6 +48,7 @@ pub enum Alu {
 
 #[derive(Clone, Copy)]
 pub enum Shift {
+    Rol = 0,
     Shl = 4,
     Shr = 5,
     Sar = 7,
