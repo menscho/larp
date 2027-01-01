@@ -1,0 +1,129 @@
+; Print the lines of stdin that match a pattern: larp run grep.larp -- 'a(b|c)+d$'
+; Supports . [a-z] [^0-9] * + ? | ( ) ^ $ and \ before a special character.
+; The pattern becomes a program. All its threads read the line together, so the
+; time never explodes as it does with backtracking.
+(enum Op byte any set begin end jump split done)
+(struct Code (op Op) (a u64) (b u64))
+
+(fn fail ((why (ro u8))) void (eprint why) (exit 2))
+
+; The character at a position, or 0 behind the end.
+(fn at ((p (ro u8)) (i u64)) u8 (if (< i (len p)) (get p i) 0))
+
+; Each function compiles from `start` and returns the position behind its part.
+(fn either ((p (ro u8)) (start u64) (code (list Code))) u64
+  (let first (len code))
+  (let i (row p start code))
+  (if (!= (at p i) '|') (return i))
+  (insert code first (new Code split (+ first 1) (+ (len code) 2)))
+  (let out (push code (new Code jump 0 0)))
+  (let end (either p (+ i 1) code))
+  (put code out a (len code))
+  end)
+
+(fn row ((p (ro u8)) (start u64) (code (list Code))) u64
+  (var i start)
+  (while (and (< i (len p)) (!= (get p i) '|') (!= (get p i) ')'))
+    (let first (len code))
+    (set i (one p i code))
+    (match (at p i)
+      ('*'
+        (insert code first (new Code split (+ first 1) (+ (len code) 2)))
+        (push code (new Code jump first 0)))
+      ('+' (push code (new Code split first (+ (len code) 1))))
+      ('?' (insert code first (new Code split (+ first 1) (+ (len code) 1))))
+      (else (continue)))
+    (+= i 1))
+  i)
+
+(fn one ((p (ro u8)) (i u64) (code (list Code))) u64
+  (match (get p i)
+    ('('
+      (let end (either p (+ i 1) code))
+      (if (!= (at p end) ')') (fail "missing )"))
+      (return (+ end 1)))
+    ('['
+      (let size (find_eq (slice p i (len p)) ']'))
+      (if (== (+ i size) (len p)) (fail "missing ]"))
+      (push code (new Code set (+ i 1) (+ i size)))
+      (return (+ i size 1)))
+    ('.' (push code (new Code any 0 0)))
+    ('^' (push code (new Code begin 0 0)))
+    ('$' (push code (new Code end 0 0)))
+    (('*' '+' '?') (fail "nothing to repeat"))
+    ('\\'
+      (if (== (+ i 1) (len p)) (fail "nothing after \\"))
+      (push code (new Code byte (u64 (get p (+ i 1))) 0))
+      (return (+ i 2)))
+    (else (push code (new Code byte (u64 (get p i)) 0))))
+  (+ i 1))
+
+; Put an instruction in front of a part and move the jumps inside it.
+(fn insert ((code (list Code)) (at u64) (c Code)) void
+  (push code c)
+  (var i (- (len code) 1))
+  (while (> i at)
+    (let x (get code (- i 1)))
+    (let moves (or (== (field x op) jump) (== (field x op) split)))
+    (put code i (if moves (new Code (field x op) (+ (field x a) 1) (+ (field x b) 1)) x))
+    (-= i 1))
+  (put code at c))
+
+(fn within ((set (ro u8)) (c u8)) bool
+  (let no (== (at set 0) '^'))
+  (var i (if no 1 0))
+  (while (< i (len set))
+    (if (and (== (at set (+ i 1)) '-') (< (+ i 2) (len set)))
+      (do
+        (if (and (>= c (get set i)) (<= c (get set (+ i 2)))) (return (not no)))
+        (+= i 3))
+      (do
+        (if (== c (get set i)) (return (not no)))
+        (+= i 1))))
+  no)
+
+; Add a thread and follow everything that reads no character.
+(fn start ((code (ro Code)) (pc u64) (i u64) (size u64) (seen (rw u64)) (threads (list u64))) bool
+  (if (== (get seen pc) (+ i 1)) (return false))
+  (put seen pc (+ i 1))
+  (let c (get code pc))
+  (match (field c op)
+    (done true)
+    (jump (start code (field c a) i size seen threads))
+    (split (or (start code (field c a) i size seen threads) (start code (field c b) i size seen threads)))
+    (begin (and (== i 0) (start code (+ pc 1) i size seen threads)))
+    (end (and (== i size) (start code (+ pc 1) i size seen threads)))
+    (else (push threads pc) false)))
+
+(fn search ((code (ro Code)) (p (ro u8)) (line (ro u8)) (seen (list u64)) (now (list u64)) (next (list u64))) bool
+  (clear seen)
+  (resize seen (len code))
+  (clear now)
+  (if (start code 0 0 (len line) seen now) (return true))
+  (for i 0 (len line)
+    (let c (get line i))
+    (clear next)
+    (for pc now
+      (let x (get code pc))
+      (let ok (match (field x op)
+        (byte (== (u64 c) (field x a)))
+        (set (within (slice p (field x a) (field x b)) c))
+        (else true)))
+      (if (and ok (start code (+ pc 1) (+ i 1) (len line) seen next)) (return true)))
+    (if (start code 0 (+ i 1) (len line) seen next) (return true))
+    (clear now)
+    (append now next))
+  false)
+
+(if (!= (arg_count) 1) (fail "usage: grep PATTERN"))
+(list code Code)
+(let end (either (arg 0) 0 code))
+(if (!= end (len (arg 0))) (fail "unexpected )"))
+(push code (new Code done 0 0))
+(list seen u64)
+(list now u64)
+(list next u64)
+(var hits 0)
+(for line (lines)
+  (if (search code (arg 0) line seen now next) (do (print line) (+= hits 1))))
+(exit (if (> hits 0) 0 1))

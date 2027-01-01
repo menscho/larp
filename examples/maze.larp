@@ -1,0 +1,51 @@
+; The shortest way through a maze of any size from S to E, # is a wall.
+; The way is marked with dots.
+(struct Step (at u64) (from u64))
+
+(list cells u8)
+(var width 0)
+(for line (lines)
+  (if (== width 0) (set width (len line)))
+  (if (!= (len line) width) (do (eprint "lines have different lengths") (exit 2)))
+  (append cells line))
+
+(fn find_one ((cells (ro u8)) (c u8)) u64
+  (let at (find_eq cells c))
+  (if (== at (len cells)) (do (eprint "no " (if (== c 'S') "start" "end")) (exit 2)))
+  at)
+
+(let start (find_one cells 'S'))
+(let goal (find_one cells 'E'))
+
+; The queue keeps every step, so it also tells the way back.
+(list queue Step)
+(list seen bool)
+(resize seen (len cells))
+(push queue (new Step start 0))
+(put seen start true)
+(var i 0)
+(while (and (< i (len queue)) (!= (get queue i at) goal))
+  (let at (get queue i at))
+  (let column (% at width))
+  (for side 0 4
+    (let open (match side
+      (0 (>= at width))
+      (1 (< (+ at width) (len cells)))
+      (2 (> column 0))
+      (else (< (+ column 1) width))))
+    (if (not open) (continue))
+    (let next (match side (0 (- at width)) (1 (+ at width)) (2 (- at 1)) (else (+ at 1))))
+    (if (or (get seen next) (== (get cells next) '#')) (continue))
+    (put seen next true)
+    (push queue (new Step next i)))
+  (+= i 1))
+
+(if (== i (len queue)) (do (print "no way") (exit 1)))
+(var steps 1)
+(var k (get queue i from))
+(while (> k 0)
+  (put cells (get queue k at) '.')
+  (+= steps 1)
+  (set k (get queue k from)))
+(for row 0 (/ (len cells) width) (print (slice cells (* row width) (* (+ row 1) width))))
+(print steps " steps, " (len queue) " cells reached")

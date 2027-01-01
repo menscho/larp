@@ -131,13 +131,12 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
         }
     }
     // Both x64 runtimes use the Win64 calling convention and exit the process.
-    let entry: extern "win64" fn() -> std::convert::Infallible =
-        unsafe { std::mem::transmute(base.add(start as usize)) };
+    let entry: extern "win64" fn() -> ! = unsafe { std::mem::transmute(base.add(start as usize)) };
     // A Linux program brings the stack for its recursion.
     #[cfg(windows)]
     if !small {
         let deep = std::thread::Builder::new().stack_size(image.stack as usize);
         return deep.spawn(move || entry()).ok()?.join().ok();
     }
-    Some(entry())
+    entry()
 }

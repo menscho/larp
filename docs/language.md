@@ -196,7 +196,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 | `(resize xs n)` | Set the length. New elements are zero |
 | `(clear xs)` | Set the length to zero |
 
-Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
+Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
 
 A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where every activation has its own. `(list name T limit)` sets the largest number of elements instead, up to 1 TiB. Exceeding the limit traps with `R_LIST` at the whole form.
 

@@ -479,7 +479,7 @@ class Machine:
                 steps.append(self.declare(n, s))
                 t = "void"
             else:
-                quiet = "void" if n.head in ("copy", "slot", "push", "pop", "if", "do", "cond") else None
+                quiet = "void" if n.head in ("copy", "slot", "push", "pop", "if", "do", "cond", "match") else None
                 t, f = self.expr(n, want if i == last else quiet, s)
                 steps.append(f)
         s.pop()
