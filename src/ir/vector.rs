@@ -776,98 +776,19 @@ pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> us
             ops.push(op);
         }
         *positions.last_mut().unwrap() = ops.len() as u32;
-        for op in ops {
+        for op in ops.iter_mut() {
             if let Jump { to } | Branch { to, .. } = op {
                 *to = positions[*to as usize];
             }
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        program::{Goal, compile},
-        syntax,
-    };
-
-    fn uses(src: &str, kernel: Host) -> bool {
-        let nodes = syntax::parse(src).unwrap();
-        let p = compile(&nodes, Goal::Run(false), None, None).unwrap();
-        let m = p.module.unwrap().ok().unwrap();
-        m.funcs.into_iter().any(|mut f| {
-            rewrite(&mut f.ops, m.regs.len(), |r| r as usize);
-            f.ops
-                .iter()
-                .any(|o| matches!(o,Op::Host{h,..} if *h==kernel))
-        })
-    }
-
-    #[test]
-    fn rows() {
-        assert!(uses(
-            include_str!("../../bench/kernels/matmul.larp"),
-            Host::Vector("host_axpy")
-        ));
-    }
-
-    #[test]
-    fn flags() {
-        assert!(uses(
-            include_str!("../../bench/sieve.larp"),
-            Host::Vector("host_next_clear")
-        ));
-        assert!(uses(
-            include_str!("../../bench/sieve_fast.larp"),
-            Host::Vector("host_count_bits")
-        ));
-    }
-
-    #[test]
-    fn search() {
-        assert!(uses(
-            "(buf b u8 130) (put b 63 42)
-            (for v 41 44
-              (var at 999)
-              (let key (u8 v))
-              (for i 0 (len b)
-                (if (== (get b i) key) (do (set at i) (break))))
-              (print at))",
-            Host::Find8
-        ));
-    }
-
-    #[test]
-    fn byte_maps() {
-        let map = Host::Vector("host_map8");
-        assert!(uses(
-            "(buf a u8 1027) (map x a (+ x 1)) (print (sum a))",
-            map
-        ));
-        assert!(uses(
-            "(buf a u8 1027) (for j 0 1027 (put a j 42)) (print (sum a))",
-            map
-        ));
-        assert!(!uses(
-            "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))",
-            map
-        ));
-    }
-
-    #[test]
-    fn reductions() {
-        assert!(uses(
-            include_str!("../../examples/lines.larp"),
-            Host::Count8
-        ));
-        assert!(uses(
-            "(print (sum (ints)))",
-            Host::Vector("host_sum_digits")
-        ));
-        assert!(!uses(
-            "(buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)",
-            Host::Sum8
-        ));
+    // tools/host.py checks kernel selection as well as native results.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LARP_TRACE_VECTOR").is_some() {
+        for op in ops {
+            if let Op::Host { h, .. } = op {
+                eprintln!("{h:?}");
+            }
+        }
     }
 }

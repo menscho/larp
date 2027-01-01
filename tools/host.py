@@ -1,6 +1,7 @@
 """Compile src/ir/host.c to src/ir/host.obj, which larp.exe embeds.
 
     python tools/host.py            rewrite the object
+    python tools/host.py --test     check kernel selection and both CPU paths
     python tools/host.py --check    fail when the stored object is out of date
 """
 import os
@@ -37,19 +38,23 @@ def compile_host():
 
 def test_host():
     larp = ROOT / "larp.exe"
-    cases = [
-        ("""(buf b u8 130) (put b 63 42)
+    search = """(buf b u8 130) (put b 63 42)
             (for v 41 44
               (var at 999)
               (let key (u8 v))
               (for i 0 (len b)
                 (if (== (get b i) key) (do (set at i) (break))))
-              (print at))""", b""),
+              (print at))"""
+    short = "(print 7) (buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)"
+    ramp = "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))"
+    cases = [
+        (search, b""), (short, b""), (ramp, b""),
+        ("(print 17) (buf a bool 100) (var i 7) (while (< i 130) (put a i true) (set i (+ i 7)))", b""),
         ("""(for l (lines 512) (print (utf8_len l)))""",
          b"".join(b"a"*i + code + b"z"*35 + b"\n" for i in range(28, 67)
                   for code in (b"\xf0\x90\x80\x80", b"\xed\xa0\x80", b"\xc2\x80",
                                b"\xe0\x9f\xbf", b"\xf4\x90\x80\x80", b"\xe2\x82\xac"))),
-        ("(print (sum b (chunks) (count_eq b 255)))", b"\\xff"*65537+b"x"*130),
+        ("(print (sum b (chunks) (count_eq b 255)))", b"\xff"*65537+b"x"*130),
         ("""(buf a u8 1027) (buf b u8 1027)
             (for j 0 1027 (put a j 254))
             (map x a (+ x 3))
@@ -71,27 +76,57 @@ def test_host():
                 (if (get a j) (continue))
                 (set n (+ n j)))
               (print i (count_eq a true) n))""", b""),
-        ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\\r\\n" + b"z"*32),
-        ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\\t" + b"z"*32),
+        ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\r\n" + b"z"*32),
+        ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\t" + b"z"*32),
         ("(print (sum (ints)))", b"42 111111111111111 1 "*100),
         ("""(buf b u8 256) (buf c u8 256) (let n (read b)) (copy b c)
             (for i 0 64
               (let s (slice c i (- n i)))
               (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
-         b"a"*96 + b"\\n" + b"a"*33 + b"\\xf0\\x9f\\x90\\x88" + b"x"*64 + b"\\xff"),
+         b"a"*96 + b"\n" + b"a"*33 + b"\xf0\x9f\x90\x88" + b"x"*64 + b"\xff"),
     ]
+    # The custom entry point needs the release link settings.
+    trace = ROOT / "target/vector-tests"
+    subprocess.run(["cargo", "rustc", "--release", "--locked", "-j", "4",
+                    "--target-dir", trace, "--bin", "larp", "--", "-Cdebug-assertions=yes"],
+                   cwd=ROOT, check=True)
+    debug = trace / "release/larp.exe"
+    checks = [
+        ((ROOT / "examples/lines.larp").read_text(), "Count8", True),
+        ((ROOT / "bench/kernels/matmul.larp").read_text(), "host_axpy", True),
+        ((ROOT / "bench/sieve.larp").read_text(), "host_next_clear", True),
+        ((ROOT / "bench/sieve_fast.larp").read_text(), "host_count_bits", True),
+        ("(print (sum (ints)))", "host_sum_digits", True),
+        (search, "Find8", True),
+        ("(buf a u8 1027) (map x a (+ x 1)) (print (sum a))", "host_map8", True),
+        ("(buf a u8 1027) (for j 0 1027 (put a j 42)) (print (sum a))", "host_map8", True),
+        (ramp, "host_map8", False),
+        (short, "Sum8", False),
+    ]
+
+    def run(cmd, data):
+        result = subprocess.run(cmd, input=data, capture_output=True, timeout=15)
+        assert result.returncode in (0, 101), result
+        return result.returncode, result.stdout, result.stderr
+
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        for code, kernel, present in checks:
+            result = subprocess.run([debug, "build", "-", "--backend", "fast", "--fresh",
+                                     "-o", pathlib.Path(tmp) / "trace.exe"], input=code,
+                                    env=dict(os.environ, LARP_TRACE_VECTOR="1"),
+                                    text=True, capture_output=True, check=True)
+            assert (kernel in result.stderr) == present, (kernel, result.stderr)
         src = pathlib.Path(tmp) / "host.larp"
         for code, data in cases:
             src.write_text(code)
-            want = subprocess.check_output([larp, "eval", src], input=data)
+            want = run([larp, "eval", src], data)
             paths = [src.with_suffix(f".{i}.exe") for i in range(2)]
             env = os.environ.copy()
             env.pop("LARP_NO_AVX2", None)
             for path in paths:
                 subprocess.check_output([larp, "build", src, "--backend", "fast",
                                          "--fresh", "-o", path], env=env)
-                assert subprocess.check_output([path], input=data) == want
+                assert run([path], data) == want, (code, path)
                 env["LARP_NO_AVX2"] = "1"
             assert paths[0].read_bytes() != paths[1].read_bytes()
     print("ok  host dispatch")
