@@ -533,7 +533,7 @@ class Generator:
         if kind == "dict":
             v, cap = self.name("d"), r.choice([400, 400, 400, 400, 1, 2, 3, 40])
             self.dicts.append((v, cap))
-            if cap == 400 and r.random() < .5:
+            if cap == 400 and not self.cyclic and r.random() < .5:
                 return f"(dict {v})"
             return f"(dict {v} {cap}{r.choice(['', ' 20', ' 300']) if cap < 400 else ' 9000'})"
         if kind == "slot":
@@ -637,7 +637,7 @@ class Generator:
     def define(self, f, text, known, cycle=()):
         r, (name, params, ret) = self.r, f
         self.scope, self.bufs, self.lists, self.dicts = known
-        first = self.scope[0][0] if cycle else None
+        first, self.cyclic = self.scope[0][0] if cycle else None, bool(cycle)
         self.ret = ret
         body = self.block(r.randrange(3), 1)
         self.ret = None
@@ -696,7 +696,7 @@ class Generator:
         records = self.records()
         functions = [self.function() for _ in range(r.randrange(4))]
         parts = []
-        self.scope, self.bufs, self.dicts, self.lists = [], [], [], []
+        self.scope, self.bufs, self.dicts, self.lists, self.cyclic = [], [], [], [], False
         parts.append(self.block_open(r.randrange(3, 9)))
         while r.random() < .5:
             parts.append(self.stream())
