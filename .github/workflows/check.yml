@@ -76,5 +76,7 @@ jobs:
           target/hello
       - name: Tests
         run: cargo test --release --locked
+      - name: Recursive calls with growing lists and dictionaries
+        run: python3 tools/test_targets.py
       - name: Random programs against the model
         run: python3 tools/fuzz.py --backend eval fast --count 3000 --seed ${{ github.run_number }}7${{ strategy.job-index }}0000 --jobs 4

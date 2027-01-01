@@ -31,7 +31,7 @@ Functions can call themselves and each other. Every activation has its own varia
 (fn fact ((n u64)) u64 (if (< n 2) 1 (* n (fact (- n 1)))))
 ```
 
-At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. The executable reserves addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
+At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. Native executables reserve addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
 
 One uppercase letter that is no declared type stands for any type in a signature.
 
@@ -196,7 +196,7 @@ A parameter `(xs (list T))` takes the list itself, so the function can change it
 
 Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Shorter, `(get ns i f)` and `(put ns i f v)` name the field directly, also through several levels and as a place for `set` and `+=`. Trees and graphs are lists whose elements refer to each other by position.
 
-Recursion, lists and dicts without a size work on Windows and Linux x64. WASI has neither the address space nor the stack for them and returns `E_BACKEND`.
+Recursion, lists and dicts without a size work on all console targets. Native programs reserve virtual addresses. On `wasm32-wasi`, the runtime grows linear memory as needed and saves recursive calls there. The 4 GiB address space includes static data, buffers, saved registers and earlier allocations retained for views. A program can trap with `R_MEMORY` before reaching its declared limits.
 
 ```larp
 (struct Node (value i64) (left u64) (right u64))

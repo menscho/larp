@@ -1,4 +1,5 @@
 """Run cross builds from Windows, even when WSL cannot mount the checkout."""
+import os
 import subprocess as sp
 
 LINUX = """
@@ -12,7 +13,9 @@ out = subprocess.PIPE
 if mode == "closed":
     reader, out = os.pipe()
     os.close(reader)
-cmd = ['/proc/self/fd/%d' % fd, *sys.argv[2:]]
+cmd = ['/proc/self/fd/%d' % fd, *sys.argv[3:]]
+if sys.argv[2]:
+    cmd.insert(0, os.path.expanduser(sys.argv[2]))
 p = subprocess.Popen(cmd, pass_fds=(fd,), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE)
 data = f.read()
 if mode == "short":
@@ -28,9 +31,14 @@ sys.stdout.buffer.write(('%d %d\\n' % (p.returncode, len(stdout))).encode() + st
 """
 
 
-def linux(exe, stdin, args, mode="normal"):
+def arm(exe, stdin, args, mode="normal"):
+    return linux(exe, stdin, args, mode, os.environ["LARP_QEMU"])
+
+
+def linux(exe, stdin, args, mode="normal", qemu=""):
     data = exe.read_bytes()
-    result = sp.run(["wsl.exe", "--cd", "/tmp", "-e", "python3", "-c", LINUX, mode, *args],
+    distro = ["-d", os.environ["LARP_WSL"]] if "LARP_WSL" in os.environ else []
+    result = sp.run(["wsl.exe", *distro, "--cd", "/tmp", "-e", "python3", "-c", LINUX, mode, qemu, *args],
                     input=f"{len(data)}\n".encode() + data + stdin, capture_output=True, timeout=35)
     result.check_returncode()
     header, data = result.stdout.split(b"\n", 1)

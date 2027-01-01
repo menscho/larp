@@ -331,6 +331,8 @@ impl Native {
 pub struct Area {
     pub start: u64,
     pub shift: u32,
+    /// Size of one recursive storage frame, zero for expandable regions.
+    pub frame: u32,
     pub count: u64,
 }
 impl Area {
@@ -358,10 +360,6 @@ impl Module {
     /// Bytes of address space to reserve.
     pub fn arena(&self) -> u64 {
         self.areas.last().map_or(0, Area::end)
-    }
-    /// Whether the program recurses or uses memory that grows.
-    pub fn grows(&self) -> bool {
-        !self.areas.is_empty() || self.funcs.iter().any(|f| f.group != 0)
     }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {
