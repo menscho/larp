@@ -3,7 +3,7 @@
 //!
 //! Integer registers always hold a canonical 64-bit value: zero-extended for
 //! unsigned types and bool, sign-extended for signed types. Floats are bits.
-use crate::types::*;
+use crate::{syntax::Span, types::*};
 
 pub mod arm64;
 mod asm;
@@ -321,6 +321,11 @@ pub struct Native {
 impl Native {
     pub fn parts(&self) -> (&str, &str) {
         self.symbol[6..].split_once('!').unwrap()
+    }
+    /// The declaration, or the start of the program for that of a module.
+    pub fn span(&self) -> Span {
+        let at = self.at.unwrap_or(0);
+        Span { start: at, end: at }
     }
 }
 

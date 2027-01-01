@@ -1,7 +1,7 @@
 //! Run a linked image inside this process. The program ends the process.
 use crate::link::{BASE, Image, RDATA, TEXT};
 #[cfg(windows)]
-use crate::syntax::{Result, Span};
+use crate::syntax::Result;
 #[cfg(windows)]
 use std::{
     ffi::{CStr, CString, c_void},
@@ -34,10 +34,7 @@ pub fn symbol(dll: &CStr, name: &CStr) -> Option<NonZero<usize>> {
 pub fn find(natives: &[super::Native], folder: Option<&Path>) -> Result<()> {
     for n in natives {
         let (library, name) = n.parts();
-        let span = Span {
-            start: n.at.unwrap_or(0),
-            end: n.at.unwrap_or(0),
-        };
+        let span = n.span();
         let text = |s: &str| CString::new(s).unwrap_or_default();
         let dll = text(library);
         // Without its references, a library is only read and runs no code.

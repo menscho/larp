@@ -146,6 +146,10 @@ fn extern_effect_reaches_callers_and_eval_names_the_call() {
     assert_eq!(run["status"], "native", "{replies:?}");
     assert_eq!(run["call"], "GetTickCount64");
     assert_eq!(run["stdout"], "7\n");
+    let out = larp(&["eval", "-"], src.as_bytes());
+    assert_eq!(out.stdout, b"7\n");
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains(":1:25  E_EVAL"), "{text}");
     for target in ["linux-x64", "linux-arm64", "wasm32-wasi"] {
         let out = larp(
             &["build", "-", "--target", target, "--json"],

@@ -255,9 +255,10 @@ fn evaluate(p: program::Program, args: &[String]) -> Result<i32> {
     match o.end {
         End::Exit(status) => Ok(status),
         End::Native(k) => {
-            let (library, name) = m.natives[k as usize].parts();
+            let native = &m.natives[k as usize];
+            let (library, name) = native.parts();
             let text = format!("the evaluator cannot call {name} in {library}, use larp run");
-            Err(failure("E_EVAL", text))
+            Err(native.span().err("E_EVAL", text))
         }
         _ => Err(failure(
             "E_EVAL",
