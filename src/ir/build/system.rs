@@ -1,0 +1,105 @@
+//! Windows services. The checker has established effects and buffer ownership.
+use super::*;
+
+macro_rules! services {
+    ($($name:ident => $symbol:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Sys { $($name),* }
+
+        impl Sys {
+            pub fn symbol(self) -> &'static str {
+                match self { $(Self::$name => $symbol),* }
+            }
+        }
+    };
+}
+
+services! {
+    Random => "sys_random",
+    Hash => "sys_hash",
+    HashInput => "sys_hash_input",
+    Gcm => "sys_gcm",
+}
+
+impl<'a> Builder<'a> {
+    fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
+        let Some(n) = n else {
+            return Ok((Src::K(0), Src::K(0)));
+        };
+        let b = self.buffer(n)?;
+        Ok((b.base, b.len))
+    }
+
+    pub(super) fn system(&mut self, op: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> R<Val> {
+        let at = n.span.start;
+        match (op, args) {
+            ("random_bytes", [dst]) => {
+                let b = self.buffer(dst)?;
+                let [ok] = self.host(Host::Sys(Sys::Random), &[b.base, b.len], [Ty::Bool]);
+                self.guard(Bin::Ne, Ty::Bool, ok, Src::K(0), "R_CRYPTO", at);
+            }
+            ("sha256" | "hmac_sha256", [key @ .., data, dst]) => {
+                let (key, kn) = self.bytes_or_null(key.first())?;
+                let saved = self.active;
+                let (f, p, len) = if let Ok(("chunks", tail)) = data.call()
+                    && self.stream(data)
+                {
+                    let cap = match tail {
+                        [] => 65536,
+                        [k] if let Some(cap) = self.constant(k) => cap,
+                        _ => return self.no(op, n),
+                    };
+                    (Sys::HashInput, self.storage(cap, false, data)?, Src::K(cap))
+                } else {
+                    let data = self.buffer(data)?;
+                    (Sys::Hash, data.base, data.len)
+                };
+                let out = self.buffer(dst)?;
+                self.guard(
+                    Bin::Eq,
+                    U64,
+                    out.len,
+                    Src::K(32),
+                    "R_BOUNDS",
+                    dst.span.start,
+                );
+                let [ok] = self.host(Host::Sys(f), &[key, kn, p, len, out.base], [Ty::Bool]);
+                self.guard(Bin::Ne, Ty::Bool, ok, Src::K(0), "R_CRYPTO", at);
+                self.active = saved;
+            }
+            ("aes_seal" | "aes_open", [key, src, extra @ .., dst]) => {
+                let seal = op == "aes_seal";
+                let k = self.buffer(key)?;
+                let input = self.buffer(src)?;
+                let (aad, size) = self.bytes_or_null(extra.first())?;
+                let out = self.buffer(dst)?;
+                let (plain, packet) = if seal { (input, out) } else { (out, input) };
+                self.guard(Bin::Eq, U64, k.len, Src::K(32), "R_BOUNDS", at);
+                let expected = self.bin(Bin::Add, U64, plain.len, Src::K(28));
+                self.guard(Bin::Eq, U64, expected, packet.len, "R_BOUNDS", at);
+                let [status] = self.host(
+                    Host::Sys(Sys::Gcm),
+                    &[
+                        Src::K(seal.into()),
+                        k.base,
+                        input.base,
+                        plain.len,
+                        aad,
+                        size,
+                        out.base,
+                    ],
+                    [Ty::I(64)],
+                );
+                self.guard(Bin::Ge, Ty::I(64), status, Src::K(0), "R_CRYPTO", at);
+                if !seal {
+                    return Ok(Val::new(
+                        Ty::Bool,
+                        self.bin(Bin::Ne, Ty::I(64), status, Src::K(0)),
+                    ));
+                }
+            }
+            _ => return self.no(op, n),
+        }
+        Ok(Val::unit())
+    }
+}

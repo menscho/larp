@@ -1,0 +1,59 @@
+#![cfg(all(windows, target_arch = "x86_64"))]
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn native(src: &str) -> Output {
+    let dir = tempfile::tempdir_in("target").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .current_dir(dir.path())
+        .env("LARP_ZIG", dir.path().join("missing.exe"))
+        .args([
+            "build",
+            "-",
+            "--backend",
+            "fast",
+            "--fresh",
+            "-o",
+            "test.exe",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(src.as_bytes())
+        .unwrap();
+    let build = child.wait_with_output().unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Command::new(dir.path().canonicalize().unwrap().join("test.exe"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap()
+}
+
+fn run(src: &str, expected: &[u8]) {
+    let o = native(src);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.stdout, expected);
+}
+
+#[test]
+fn random_and_authenticated_bytes() {
+    run(include_str!("../examples/sealed.larp"), b"abc");
+    let src = "(buf b u8 32)(var n 31)(print 1)(sha256 \"a\" (slice b 0 n))";
+    let o = native(src);
+    assert_eq!(o.status.code(), Some(101));
+    assert_eq!(o.stdout, b"1\n");
+    assert_eq!(
+        o.stderr,
+        format!("R_BOUNDS@{}\n", src.find("(slice").unwrap()).as_bytes()
+    );
+}

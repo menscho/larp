@@ -1011,13 +1011,23 @@ impl Gen<'_> {
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
+            Host::Sys(s) => s.symbol(),
         };
         let moves: Vec<_> = args
             .iter()
             .map(|s| self.src(*s))
             .chain(extra.into_iter().map(Loc::K))
             .enumerate()
-            .map(|(i, l)| (Loc::R(INT_ARGS[i]), l))
+            .map(|(i, l)| {
+                (
+                    if i < 4 {
+                        Loc::R(INT_ARGS[i])
+                    } else {
+                        Loc::S(i as u32 - 4)
+                    },
+                    l,
+                )
+            })
             .collect();
         self.copy(&moves);
         let f = self.symbol(name);
@@ -1316,7 +1326,20 @@ impl Gen<'_> {
         arrange(&mut order);
         let mut taken: Vec<Vec<Span>> = vec![Vec::new(); 32];
         let mut locs = vec![Loc::Gone; names.len()];
-        let mut slots: Vec<Vec<Span>> = Vec::new();
+        // Windows passes the fifth argument directly above the shadow space.
+        let outgoing = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Host {
+                    h: Host::Sys(_),
+                    args,
+                    ..
+                } => Some(args.len().saturating_sub(4)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut slots: Vec<Vec<Span>> = vec![vec![(0, u32::MAX)]; outgoing];
         let mut used = 0u32;
         let clash = |taken: &[Span], s: Span| {
             let i = taken.partition_point(|t| t.1 < s.0);
@@ -1756,5 +1779,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
-    link::link(&[object, Object::parse(HOST)?], "start")
+    let system = object.symbols.iter().any(|s| s.name.starts_with("sys_"));
+    let mut objects = vec![object, Object::parse(HOST)?];
+    if system {
+        objects.push(Object::parse(include_bytes!("system.obj"))?);
+    }
+    link::link(&objects, "start")
 }

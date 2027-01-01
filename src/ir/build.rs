@@ -2,6 +2,7 @@
 //! again on purpose: comparing results with the C backend then tests both.
 //! Unknown operations return Unsupported and never a guess.
 use super::*;
+pub mod system;
 use crate::memory::HashMap;
 use crate::{
     program::Goal,
@@ -85,6 +86,7 @@ pub struct Builder<'a> {
     loops: Vec<Loop>,
     active: u32,
     peak: u32,
+    native: bool,
     once: bool,
     index: usize,
 }
@@ -125,6 +127,7 @@ pub fn build<'a>(
         loops: Vec::new(),
         active: 0,
         peak: 0,
+        native: matches!(goal, Goal::Build | Goal::Test),
         once: false,
         index: 0,
     };
@@ -1139,6 +1142,7 @@ impl<'a> Builder<'a> {
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, n);
             }
+            _ if self.native => return self.system(op, args, n),
             _ => return self.no(op, n),
         }
         Ok(Val::unit())
