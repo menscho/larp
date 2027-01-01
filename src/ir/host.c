@@ -211,6 +211,23 @@ uint64_t host_next_clear(const uint8_t *p, uint64_t i, uint64_t end, uint64_t ca
     return i;
 }
 
+/* No restrict: overlapping views must retain forward scalar dependencies.
+   tools/host.py disables contraction in both versions. */
+static inline __attribute__((always_inline))
+void axpy(double *dst, const double *src, uint64_t n, uint64_t bits) {
+    double scale;
+    __builtin_memcpy(&scale,&bits,8);
+#pragma clang loop vectorize(enable) interleave_count(4)
+    for (uint64_t i = 0; i < n; ++i) dst[i] += scale * src[i];
+}
+L_HOST_AVX2 static void axpy256(double *dst, const double *src, uint64_t n, uint64_t bits) {
+    axpy(dst,src,n,bits);
+}
+void host_axpy(double *dst, const double *src, uint64_t n, uint64_t bits) {
+    if (avx2()) axpy256(dst,src,n,bits);
+    else axpy(dst,src,n,bits);
+}
+
 void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     for (uint64_t i = 0; i <= mask / 2; ++i) d[L_INDEX + i] = 0;
     l_dict(d, keys, bytes, mask);

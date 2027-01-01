@@ -38,6 +38,13 @@ def compile_host():
 def test_host():
     larp = ROOT / "larp.exe"
     cases = [
+        ("""(buf a f64 161) (buf b f64 161)
+            (for i 0 161 (put a i (f64 i)) (put b i (f64 (% i 7))))
+            (for k 0 7
+              (let s (get a k))
+              (for j 0 23
+                (+= (get a (+ (* k 23) j)) (* s (get b (+ (* k 23) j))))))
+            (print (sum a))""", b""),
         ("""(for step 1 133
               (buf a bool 26013)
               (var i (% (* step 13) 37))

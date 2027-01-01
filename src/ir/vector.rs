@@ -251,6 +251,145 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         Some(())
     }
 
+    // Build a checked fast path for dst[row+j] += scale * src[row+j].
+    // Fall through from the zero initializer only. Either failed range
+    // check enters the old loop at j=0, preserving the first trap.
+    fn axpy(&self, ops: &[Op], start: usize, end: usize, i: Reg, len: Src) -> Option<Vec<Op>> {
+        let K(n) = len else { return None };
+        if n < 8
+            || end - start != 12
+            || !matches!(ops[start.checked_sub(1)?],Set {d,s:K(0)} if d==i)
+            || !self.closed(&ops[start..=end], &[i])
+        {
+            return None;
+        }
+        let body = &ops[start..end];
+        let mut fast = Vec::new();
+        let invariant = |s: Src| !body.iter().any(|op| super::pure(op).map(R) == Some(s));
+        let mut row = |k: usize| {
+            let Bin {
+                op: Mul,
+                ty: U,
+                a,
+                b,
+                d: t,
+            } = body[k]
+            else {
+                return None;
+            };
+            let Bin {
+                op: Add,
+                ty: U,
+                a: x,
+                b: y,
+                d: offset,
+            } = body[k + 1]
+            else {
+                return None;
+            };
+            let Guard {
+                op: Lt,
+                ty: U,
+                a: checked,
+                b: K(cap),
+                ..
+            } = body[k + 2]
+            else {
+                return None;
+            };
+            let Load {
+                ty: Ty::F(64),
+                base,
+                i: index,
+                d,
+            } = body[k + 3]
+            else {
+                return None;
+            };
+            if x != R(t)
+                || y != R(i)
+                || checked != R(offset)
+                || index != checked
+                || ![a, b, base].into_iter().all(invariant)
+            {
+                return None;
+            }
+            fast.push(body[k].clone());
+            fast.push(Branch {
+                op: Le,
+                ty: U,
+                a: x,
+                b: K(cap.checked_sub(n)?),
+                when: false,
+                to: start as u32,
+            });
+            fast.push(Bin {
+                op: Shl,
+                ty: U,
+                a: x,
+                b: K(3),
+                d: offset,
+            });
+            fast.push(Bin {
+                op: Add,
+                ty: U,
+                a: base,
+                b: R(offset),
+                d: offset,
+            });
+            Some((base, index, R(d), R(offset)))
+        };
+        let (base, index, old, dst) = row(0)?;
+        let (_, _, value, src) = row(4)?;
+        let Bin {
+            op: Mul,
+            ty: Ty::F(64),
+            a: scale,
+            b,
+            d: prod,
+        } = body[8]
+        else {
+            return None;
+        };
+        let Bin {
+            op: Add,
+            ty: Ty::F(64),
+            a: left,
+            b: right,
+            d,
+        } = body[9]
+        else {
+            return None;
+        };
+        let Op::Store {
+            ty: Ty::F(64),
+            base: out,
+            i: at,
+            v,
+        } = body[10]
+        else {
+            return None;
+        };
+        if !invariant(scale)
+            || b != value
+            || left != old
+            || right != R(prod)
+            || out != base
+            || at != index
+            || v != R(d)
+        {
+            return None;
+        }
+        fast.push(kernel(
+            Host::Vector("host_axpy"),
+            &[dst, src, len, scale],
+            &[],
+        ));
+        fast.push(Set { d: i, s: len });
+        fast.push(Jump { to: end as u32 + 1 });
+        Some(fast)
+    }
+
     fn digits(&self, ops: &mut [Op], k: usize) -> Option<()> {
         let start = k.checked_sub(4)?;
         let [
@@ -434,7 +573,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
     }
 }
 
-pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) {
+pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> usize) {
     let mut facts = Facts {
         local,
         reads: vec![0; names],
@@ -448,6 +587,7 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
             facts.edges[t] += 1;
         }
     }
+    let mut prefixes = Vec::new();
     for end in 0..ops.len() {
         if let Jump { to } = ops[end]
             && to as usize <= end
@@ -473,12 +613,33 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
             continue;
         }
         if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
-            facts.reduce(ops, start, end, i, n);
+            if let Some(prefix) = facts.axpy(ops, start, end, i, n) {
+                prefixes.push((start, prefix));
+            } else {
+                facts.reduce(ops, start, end, i, n);
+            }
         } else {
             facts.stride(ops, start, end, i, n);
         }
     }
     facts.flags(ops);
+    if !prefixes.is_empty() {
+        let mut positions = vec![0; ops.len() + 1];
+        let mut prefixes = prefixes.into_iter().peekable();
+        for (i, op) in std::mem::take(ops).into_iter().enumerate() {
+            if prefixes.peek().is_some_and(|(k, _)| *k == i) {
+                ops.extend(prefixes.next().unwrap().1);
+            }
+            positions[i] = ops.len() as u32;
+            ops.push(op);
+        }
+        *positions.last_mut().unwrap() = ops.len() as u32;
+        for op in ops {
+            if let Jump { to } | Branch { to, .. } = op {
+                *to = positions[*to as usize];
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -499,6 +660,14 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o,Op::Host{h,..} if *h==kernel))
         })
+    }
+
+    #[test]
+    fn rows() {
+        assert!(uses(
+            include_str!("../../bench/kernels/matmul.larp"),
+            Host::Vector("host_axpy")
+        ));
     }
 
     #[test]
