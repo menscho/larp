@@ -1,6 +1,5 @@
 /* Services for the built-in code generator. tools/host.py compiles this file
-   to host.obj, which is part of the compiler, so running a program needs no C
-   toolchain. Up to four integer arguments, Windows x64 calling convention.
+   into the embedded runtimes. Up to four integer or pointer arguments.
    Further results are left in host_more. */
 #define L_BUFFER
 #define L_FLOAT_PRINT
@@ -27,6 +26,17 @@ void host_start(uint64_t limit, uint64_t args) {
 #ifdef L_LINUX
     l_argc = (int)*linux_stack;
     l_argv = (char **)(linux_stack + 1);
+#elif defined(L_WASI)
+    if (args) {
+        size_t count, bytes;
+        if (l_sizes(&count, &bytes)) l_exit(101);
+        uint64_t size = (uint64_t)count * sizeof(char *) + bytes;
+        size_t page = __builtin_wasm_memory_grow(0, (size + 65535) >> 16);
+        if (page == (size_t)-1) l_exit(101);
+        l_argc = (int)count;
+        l_argv = (char **)(page << 16);
+        if (l_args(l_argv, (char *)(l_argv + count))) l_exit(101);
+    }
 #else
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
 #endif
@@ -94,5 +104,5 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
 
-__declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
-__declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
+_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }

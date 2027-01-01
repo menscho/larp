@@ -39,6 +39,27 @@ static void l_raw(int fd, const void *buf, uint64_t len) {
         len -= (uint64_t)n;
     }
 }
+#elif defined(L_WASI)
+#define WASI(name) __attribute__((import_module("wasi_snapshot_preview1"), import_name(#name)))
+typedef struct { const void *buf; size_t len; } l_iovec;
+WASI(fd_read) int l_fd_read(int, const l_iovec *, int, size_t *);
+WASI(fd_write) int l_fd_write(int, const l_iovec *, int, size_t *);
+WASI(proc_exit) _Noreturn void l_exit(unsigned);
+WASI(args_sizes_get) int l_sizes(size_t *, size_t *);
+WASI(args_get) int l_args(char **, char *);
+
+static void l_raw(int fd, const void *buf, uint64_t len) {
+    const uint8_t *p = buf;
+    while (len) {
+        l_iovec v = {p, (size_t)len};
+        size_t n;
+        int e = l_fd_write(fd, &v, 1, &n);
+        if (e == 27) continue; /* INTR */
+        if (e || !n || n > len) l_exit(fd == 2 ? 101 : 102);
+        p += n;
+        len -= n;
+    }
+}
 #elif defined(_WIN32)
 #ifdef LARP_WINDOWS_LINK
 /* Keep the debug directory and unwind records, but share the file and
@@ -131,7 +152,7 @@ static void l_put(int fd, const void *buf, uint64_t len) {
 #endif
 #ifdef L_BUFFER
     if (!l_redirected) {
-#ifdef L_LINUX
+#if defined(L_LINUX) || defined(L_WASI)
         l_redirected=1;
 #elif defined(_WIN32)
         l_dword mode;
@@ -163,6 +184,12 @@ static uint64_t l_read(uint8_t *buf, uint64_t len) {
 #ifdef L_LINUX
     int64_t n = l_syscall(0, 0, buf, len);
     if (n >= 0) return (uint64_t)n;
+#elif defined(L_WASI)
+    l_iovec v = {buf, (size_t)len};
+    size_t n;
+    int e;
+    do { e = l_fd_read(0, &v, 1, &n); } while (e == 27);
+    if (!e && n <= len) return n;
 #elif defined(_WIN32)
     l_dword n;
     if (ReadFile(GetStdHandle((unsigned)-10), buf, (unsigned)len, &n, 0)) {

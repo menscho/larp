@@ -1,10 +1,12 @@
-"""Compile src/ir/host.c to src/ir/host.obj, which larp.exe embeds.
+"""Compile the COFF and WASI runtimes embedded in larp.exe.
 
     python tools/host.py            rewrite the object
     python tools/host.py --check    fail when the stored object is out of date
 """
 import pathlib
+import re
 import shutil
+import tempfile
 import subprocess
 import sys
 
@@ -33,9 +35,24 @@ def compile_host(*flags):
     return done.stdout[:4] + bytes(4) + done.stdout[8:]
 
 
+def compile_wasi():
+    exports = re.findall(r"\b(host_\w+)\(", SOURCE.read_text()) + ["host_more"]
+    folder = ROOT / "target"
+    folder.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        dest = pathlib.Path(work) / "host.wasm"
+        subprocess.run(["zig", "cc", "-target", "wasm32-freestanding", "-Oz", "-ffreestanding",
+                        "-std=c11", "-mbulk-memory", "-ffp-contract=off", "-DL_WASI",
+                        "-Wl,--no-entry", "-Wl,--export-memory", "-Wl,--strip-all",
+                        *["-Wl,--export=" + s for s in exports], SOURCE.name, "-o", dest],
+                       cwd=SOURCE.parent, check=True)
+        return dest.read_bytes()
+
+
 if __name__ == "__main__":
     for path, new in [(OBJECT, compile_host()),
-                      (SOURCE.with_name("linux.obj"), compile_host("-DL_LINUX", "-U_WIN32", "-U_WIN64"))]:
+                      (SOURCE.with_name("linux.obj"), compile_host("-DL_LINUX", "-U_WIN32", "-U_WIN64")),
+                      (SOURCE.with_suffix(".wasm"), compile_wasi())]:
         if "--check" in sys.argv[1:]:
             if path.read_bytes() != new:
                 sys.exit(f"{path.name} is out of date, run python tools/host.py")
