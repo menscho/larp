@@ -108,7 +108,7 @@ impl Cache {
         if let Some((key, a, b, value)) = item
             && !matches!(op, Op::Set { .. })
         {
-            if self.0.len() == 48 {
+            if self.0.len() == 80 {
                 self.0.remove(0);
             }
             self.0.push(Entry {
@@ -125,6 +125,29 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_across_independent_updates() {
+        let mut c = Cache::default();
+        let mut keep = [true; 65];
+        for i in 0..64 {
+            let mut store = Op::Store {
+                base: R(0),
+                ty: U64,
+                i: K(i),
+                v: K(i + 1),
+            };
+            c.apply(&mut store, i as usize, &mut keep);
+        }
+        let mut load = Op::Load {
+            base: R(0),
+            ty: U64,
+            i: K(0),
+            d: 1,
+        };
+        c.apply(&mut load, 64, &mut keep);
+        assert!(matches!(load, Op::Set { s: K(1), .. }));
+    }
+
     #[test]
     fn overlapping_store_and_observed_store() {
         let store = |base, ty, i| Op::Store {
