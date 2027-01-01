@@ -63,7 +63,10 @@
     "std/time": [
       "(time_ms) -> i64, milliseconds since 1970 in UTC",
       "(time_ns) -> i64, nanoseconds of a clock that never goes back, for differences",
-      "(time_sleep U32_MILLISECONDS) -> void"
+      "(time_sleep U32_MILLISECONDS) -> void",
+      "(time_text I64_MS U8_LIST) -> bool, appends 2027-01-31T18:05:09.042Z",
+      "(time_read TEXT) -> TimeMs, a result with i64 milliseconds, from a date with or without time and offset",
+      "(time_local I64_MS) -> i64, shifted to local time for time_text"
     ],
     "std/file": [
       "(file_open PATH MODE) -> i64 handle or -1. MODE \"r\", \"w\" empties, \"a\" appends, \"rw\". All but \"r\" create",

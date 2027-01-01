@@ -368,8 +368,11 @@ A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a m
 - `(time_ms)` is the number of milliseconds since 1970 in UTC, as `i64`.
 - `(time_ns)` reads a clock in nanoseconds that never goes back, as `i64`. Only the difference of two readings means something.
 - `(time_sleep ms)` waits for at least so many milliseconds, given as `u32`.
+- `(time_text ms xs)` appends a moment to a `u8` list, as `2027-01-31T18:05:09.042Z`. `false` outside the years 1 to 9999.
+- `(time_read text)` reads such a text as the result `TimeMs`, also only a date, without seconds or with an offset such as `+01:00`.
+- `(time_local ms)` is the moment for `time_text` as the clocks on the wall show it. The `Z` at the end means nothing then.
 
-All three have the effect `time`.
+All but `time_text` and `time_read` have the effect `time`.
 
 ### Files
 

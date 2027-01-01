@@ -44,9 +44,9 @@ Three short runs on a shared computer, so these are directions and no benchmark.
 - The evaluator stops there and names the function, as it does for services today.
 - Done when: the three trial programs work with declarations, wrong types are compile errors with tests, all other programs stay byte-identical, compiler + 8 KB at most.
 
-State on `w/extern`, Windows x64 only, `(syscall ...)` is still missing:
+State, Windows x64 only, `(syscall ...)` is still missing:
 
-- Done: the three programs are in `examples/extern/`, and `std/time` has the clocks and sleep. Dates as text are missing. 64 other programs are byte-identical.
+- Done: the three programs are in `examples/extern/`. 64 other programs are byte-identical.
 - Missed: the compiler grew by 31 KB (1,525,760 to 1,556,992 bytes), not by 8 KB at most.
 - What a module declares with `extern` or names with a leading `_` is internal to it. Without this rule a program could reach the system without the effect `native`.
 - The fuzzer and `tools/reference.py` do not cover `extern`, because the evaluator and the model cannot call libraries. `tests/forms.rs` covers it with libraries of Windows.
@@ -70,11 +70,15 @@ State on `w/extern`, Windows x64 only, `(syscall ...)` is still missing:
 - HTTPS for clients comes from WinHTTP. Write no TLS of our own. Servers stand behind a proxy.
 - Done when: 64 connections that send broken, slow and oversized requests neither stop nor grow the server, every module has tests against the real system, a server builds in 30 ms and has 10 KB at most, `std` adds 60 KB at most.
 
-State on `w/extern`, Windows x64 only: `std/time` without dates, `std/file`, `std/net` and the server of `std/http` are done. Open are the HTTP client, `std/sql`, `std/process` and `std/json`.
+State on `w/extern`, Windows x64 only except for `std/json` and dates: everything in the table is there but `std/process`. The old built-ins are not rebuilt on it yet.
 
 - 64 hostile connections (random bytes, one byte at a time, no reading, half requests, oversized bodies, resets) for 40 seconds: none of 1,902 honest requests was lost, the slowest took 6 ms, and the peak of the working set stayed at 6.2 MiB. With 150 silent clients on 64 places a new one waited 6 seconds.
 - A server builds in 28 ms (median of 15).
+- `std/json` reads 80,000 random and damaged texts like Python (`tools/test_json.py`), and 64,185 dates agree too. On a file of 39 MB it needs 7.6 cycles per byte and 169 MiB, and `serde_json` of Rust 31 and 303 MiB. Rust copies all texts into a tree meanwhile, and Larp only notes where they are.
+- `std` adds 49 KB of source to the compiler.
 - Missed: the smallest server has 13.8 KB, not 10 KB. 2.6 KB of it check the head of a request.
+- Missed: each access to a row in `std/sql` costs about 49 cycles more than the bare library, 24 % in the worst case, because it checks that the database is still open.
+- `http_fetch` keeps its time limit only to about four seconds, because Windows does.
 
 The server of `std/http` against a small one in Rust with a thread per connection that checks nothing, both on this computer, middle of three runs:
 

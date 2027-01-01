@@ -989,6 +989,45 @@ invalid
 }
 
 #[test]
+fn moments_as_text() {
+    let src = r#"(import "std/time")
+(list out u8)
+(for line (lines)
+  (clear out)
+  (let r (time_read line))
+  (if (not (is_ok r)) (do (print "bad") (continue)))
+  (assert (time_text (unwrap r) out))
+  (print (unwrap r) " " out))
+(assert (not (time_text 253402300800000 out)))"#;
+    for (text, expected) in [
+        ("1970-01-01", "0 1970-01-01T00:00:00.000Z"),
+        ("0001-01-01", "-62135596800000 0001-01-01T00:00:00.000Z"),
+        (
+            "2024-02-29T23:59:59.9996",
+            "1709251199999 2024-02-29T23:59:59.999Z",
+        ),
+        (
+            "2000-03-01 00:30+01:00",
+            "951867000000 2000-02-29T23:30:00.000Z",
+        ),
+        (
+            "9999-12-31T23:59:59.999Z",
+            "253402300799999 9999-12-31T23:59:59.999Z",
+        ),
+        ("2023-02-29", "bad"),
+        ("2023-04-31", "bad"),
+        ("2023-13-01", "bad"),
+        ("2023-1-01", "bad"),
+        ("2023-01-01T24:00", "bad"),
+        ("2023-01-01T10:00:00.", "bad"),
+        ("2023-01-01T10:00+1:00", "bad"),
+        ("2023-01-01T10:00Zx", "bad"),
+    ] {
+        prints(src, text, &format!("{expected}\n"));
+    }
+}
+
+#[test]
 fn modules_keep_their_declarations_to_themselves() {
     rejects(r#"(import "std/file") (print (_file_error))"#, "E_FN");
     rejects(
