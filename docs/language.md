@@ -399,6 +399,66 @@ All three have the effect `time`.
 
 Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
 
+### Connections
+
+```larp
+(import "std/net")
+(let s (net_connect "example.com" 80 5000))
+(if (== s -1) (exit 1))
+(assert (net_write_all s "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"))
+(buf b u8 4096)
+(while true
+  (let n (net_read s b))
+  (if (<= n 0) (break))
+  (write (slice b 0 (u64 n))))
+(assert (net_close s))
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(net_connect host port ms)` | A TCP socket as `i64`, or -1. Looks up the name and tries its addresses for at most so many milliseconds |
+| `(net_listen host port)` | A socket that waits for connections, or -1. The host is an address such as `"127.0.0.1"` or `"::1"`, or `""` for all. Port 0 takes a free one |
+| `(net_port s)` | The port of a socket as `i64` |
+| `(net_accept s)` | The next connection, or -1 |
+| `(net_read s dst)` | The number of bytes read as `i64`, 0 at the end, -1 on failure, -2 if nothing is there yet |
+| `(net_write s data)` | The number of bytes written, -1 on failure, -2 if there is no room yet |
+| `(net_write_all s data)` | Write everything, or return `false` |
+| `(net_finish s)` | Tell the other side that nothing more follows. Reading goes on |
+| `(net_close s)` | Close the socket. Its number can then stand for another one |
+| `(net_waits s on)` | With `false`, calls return -2 or -1 instead of waiting |
+| `(net_wait polls ms)` | Wait until a socket in a buffer of `NetPoll` is ready. Returns how many are, 0 after so many milliseconds, or -1 |
+
+Without a stated result they return `bool`. All have the effect `net`. Ports are `u16`, milliseconds `u32`. `(new NetPoll s 256 0)` waits for data, a connection or the end, 16 instead of 256 for room to write. `net_wait` sets the field `ready` to what happened, and 1, 2 and 4 stand for an error, a lost connection and an invalid socket.
+
+### Web servers
+
+```larp
+(import "std/http")
+(buf web Http 66)
+(buf in u8 1081344)
+(assert (http_listen web "127.0.0.1" 8080))
+(while true
+  (let r (http_next web in))
+  (let head (slice in (field r start) (field r body)))
+  (if (text_eq (word head 1) "/")
+    (do (let _ (http_reply web 200 "text/html" "<h1>Hello</h1>")))
+    (do (let _ (http_reply web 404 "text/plain" "Nothing here\n")))))
+```
+
+One thread serves many connections. The program provides the memory: two entries of `web` are for the server and each other one is a connection, and `in` is divided equally among the entries. Here 64 connections have 16 KiB each, which is the limit for a request with its body.
+
+| Form | Meaning |
+| --- | --- |
+| `(http_listen web host port)` | Start, with host and port as for `net_listen`. `web` has 3 to 32,767 entries |
+| `(http_port web)` | The port as `i64` |
+| `(http_next web in)` | Wait for the next whole request. The head is `(slice in start body)` of the result and the body `(slice in body end)`. Both are valid until the next call |
+| `(http_reply web status type data)` | Answer the last request, once. The type is that of the data, or `""` |
+| `(http_reply_with web status headers data)` | The same with any header lines, each ending with `\r\n` |
+| `(http_header head name dst)` | Copy the value of a header. The name is in lower case. Returns the length as `i64`, or -1 if it is missing or too long |
+| `(http_field text name dst)` | Copy and decode a field of a form, or of the part of a target after `?`. Returns the length as `i64`, or -1 if it is missing, invalid or too long |
+
+Connections stay open for further requests. Both replies return `false` if the client does not take the answer or there is nothing to answer, which a server can ignore. A request without an answer closes its connection. The module refuses invalid requests itself with 400, 411 for a chunked body, 413 and 431 for too many bytes, and 505. A request has 60 seconds to arrive. When every entry is in use, connections that have waited for more than two seconds make room for new ones. Data from a client never belongs into a type or a header line, because it could contain line breaks. There is no TLS, so put a proxy in front of a public server.
+
 ### Functions of the system
 
 `extern` declares functions of a library that the system loads with the program. Each declaration has the shape of `fn` without a body. This works on Windows only so far.
