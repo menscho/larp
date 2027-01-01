@@ -12,7 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 /// The built-in library, in the order in which modules may use each other.
-const LIBRARY: &[(&str, &str)] = &[("std/time", include_str!("../std/time.larp"))];
+const LIBRARY: &[(&str, &str)] = &[
+    ("std/time", include_str!("../std/time.larp")),
+    #[cfg(test)]
+    ("std/handle", tests::HANDLE),
+];
 
 /// The name of a module that a form imports from the built-in library.
 fn standard<'a>(n: &'a Node) -> Option<(&'a str, Span)> {
@@ -239,4 +243,41 @@ pub fn expand(file: &str, src: &mut String) -> Result<Option<Sources>> {
     )?;
     *src = loader.output;
     Ok(Some(loader.sources))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{Goal, compile};
+    pub const HANDLE: &str = "(struct Handle (_at u64) (size u64))
+(extern \"kernel32.dll\" (sleep \"Sleep\" ((ms u32)) void))
+(fn _close ((h Handle)) u64 (field h _at))
+(fn handle_open () Handle (sleep 0) (new Handle 7 8))
+(fn handle_at ((h Handle)) u64 (_close h))";
+
+    #[test]
+    fn programs_cannot_reach_what_a_module_keeps_to_itself() {
+        let code = |body: &str| {
+            let source = format!("(import \"std/handle\") {body}");
+            let nodes = syntax::parse(&source).unwrap();
+            let result = compile(&nodes, Goal::Validate, None, None);
+            result.err().map_or("ok", |e| e.code)
+        };
+        for (body, expected) in [
+            ("(print (handle_at (handle_open)))", "ok"),
+            ("(print (field (handle_open) size))", "ok"),
+            ("(buf hs Handle 2) (put hs 0 (handle_open))", "ok"),
+            ("(struct Own (_at u64)) (print (field (new Own 1) _at))", "ok"),
+            ("(fn _own () u64 1) (print (_own))", "ok"),
+            ("(sleep 0)", "E_FN"),
+            ("(print (_close (handle_open)))", "E_FN"),
+            ("(print (handle_at (new Handle 1 2)))", "E_FIELD"),
+            ("(print (field (handle_open) _at))", "E_FIELD"),
+            ("(var h (handle_open)) (set (field h _at) 1)", "E_FIELD"),
+            ("(buf hs Handle 2) (put hs 0 _at 1)", "E_FIELD"),
+            ("(buf hs Handle 2) (print (get hs 0 _at))", "E_FIELD"),
+        ] {
+            assert_eq!(code(body), expected, "{body}");
+        }
+    }
 }

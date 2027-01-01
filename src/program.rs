@@ -212,6 +212,7 @@ pub fn compile_inner(
     for (name, nodes) in &library {
         modules.push((Some(*name), nodes.split_at(records.add(nodes)?)));
     }
+    records.foreign = records.items.len();
     let (head, nodes) = nodes.split_at(records.add(nodes)?);
     modules.insert(0, (None, (head, &[])));
     let testing = matches!(goal, Goal::Test | Goal::Run(true));

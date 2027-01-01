@@ -617,10 +617,27 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
+    /// Only modules can use what a module keeps to itself. Otherwise a program
+    /// could call the system without the effect `native`.
+    fn reach(&self, target: usize, span: Span) -> Result<()> {
+        let f = &self.functions[target];
+        match f.module {
+            Some(m) if self.outside() && (f.native.is_some() || f.name.starts_with('_')) => {
+                Err(span.err("E_FN", format!("'{}' is internal to {m}", f.name)))
+            }
+            _ => Ok(()),
+        }
+    }
+    /// Whether the function belongs to the program, not to a module.
+    fn outside(&self) -> bool {
+        self.functions[self.index].module.is_none()
+    }
+
     fn worker(&mut self, name: &Node) -> Result<()> {
         let Some(&target) = self.symbols.get(name.name()?) else {
             return Err(name.span.err("E_FN", "unknown worker function"));
         };
+        self.reach(target, name.span)?;
         let f = &self.functions[target];
         let one = matches!(f.params.as_slice(), [p] if p.ty == U64 && p.mode == Mode::Value);
         if f.ret != U64 || !one {
@@ -647,6 +664,7 @@ impl<'a> Check<'a> {
                 .unwrap_or_default();
             return Err(span.err("E_FN", format!("unknown function '{op}'{add}")));
         };
+        self.reach(j, span)?;
         if op == "main" {
             return Err(span.err("E_MAIN", "main cannot be called"));
         }

@@ -13,6 +13,8 @@ pub enum Shape {
 pub struct Records {
     pub items: Vec<(String, Shape)>,
     ids: HashMap<String, Ty>,
+    /// How many types come from modules. They are the first ones.
+    pub foreign: usize,
 }
 impl Records {
     /// Add the types at the front of a program or module. Returns where its
@@ -142,6 +144,9 @@ impl Records {
             Ty::Named(k) => &self.items[k as usize].0,
             _ => t.word().unwrap_or("void"),
         }
+    }
+    pub fn imported(&self, t: Ty) -> bool {
+        matches!(t, Ty::Named(k) if (k as usize) < self.foreign)
     }
     pub fn shape(&self, t: Ty) -> Option<&Shape> {
         if let Ty::Named(k) = t {

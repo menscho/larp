@@ -663,7 +663,7 @@ fn import_table<'a>(
 ) -> Vec<(String, String, u32)> {
     let mut libraries: Vec<&str> = Vec::new();
     for dll in names.iter().filter_map(|n| library(n)) {
-        if !libraries.iter().any(|d| d.eq_ignore_ascii_case(dll)) {
+        if !libraries.contains(&dll) {
             libraries.push(dll);
         }
     }
@@ -682,7 +682,7 @@ fn import_table<'a>(
     let mut slot = first;
     for (k, dll) in libraries.into_iter().enumerate() {
         put(data, descriptors + 20 * k + 16, base + slot as u32);
-        let here = |n: &&&str| library(n).is_some_and(|d| d.eq_ignore_ascii_case(dll));
+        let here = |n: &&&str| library(n) == Some(dll);
         for name in names.iter().filter(here) {
             data.resize(data.len().next_multiple_of(2), 0);
             let at = base + data.len() as u32;

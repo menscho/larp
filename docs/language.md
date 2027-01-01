@@ -365,7 +365,7 @@ A program can use modules that come with the compiler. They are written in Larp,
 - `(time_ns)` reads a clock in nanoseconds that never goes back, as `i64`. Only the difference of two readings means something.
 - `(time_sleep ms)` waits for at least so many milliseconds, given as `u32`.
 
-All three have the effect `time`. A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. Names that start with an underscore belong to the module and can change.
+All three have the effect `time`. A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`, or forge a handle.
 
 ### Functions of the system
 
