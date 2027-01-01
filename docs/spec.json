@@ -1,0 +1,349 @@
+{
+  "language": "larp",
+  "version": "0.6.0",
+  "extension": ".larp",
+  "encoding": "UTF-8",
+  "syntax": "Prefix forms. Whitespace separates adjacent atoms. ; starts a line comment. Case sensitive. Local .larp imports from files. Types before functions. Forward calls allowed.",
+  "name": "Names match [a-zA-Z_][a-zA-Z0-9_]{0,127} except true and false. Function names exclude types and struct, enum, result, import, fn, test, let, var, set, buf, get, put, len, if, do, for, while, break, continue, assert, read, write, print, and, or, not, min, max and slice. A user function wins over any other built-in name.",
+  "program": [
+    "(fn NAME ((PARAM TYPE) ...) RESULT [(! EFFECT ...)] BODY...)",
+    "(test NAME BODY...)",
+    "Optional trailing void statements for an implicit main"
+  ],
+  "entry": "Write statements and definitions at the top level, in any order, or define (fn main () i32 ...). Implicit main returns 0.",
+  "types": {
+    "scalar": [
+      "bool",
+      "u8",
+      "u16",
+      "u32",
+      "u64",
+      "i8",
+      "i16",
+      "i32",
+      "i64",
+      "f32",
+      "f64"
+    ],
+    "result": "scalar, named value or void",
+    "parameter": "scalar, named value, (ro SCALAR) or (rw SCALAR)",
+    "named": [
+      "struct",
+      "enum",
+      "result"
+    ]
+  },
+  "literals": {
+    "bool": [
+      "true",
+      "false"
+    ],
+    "numeric": "Decimal integer, 0x hex integer without a sign, or decimal float. Literals adopt expected numeric type and round once. Default u64 for positive, i64 for negative integer, f64 for decimal float. Binary RHS follows LHS. No implicit promotion of bindings.",
+    "text": "JSON string accepted by print, hash data, u8 view operands and UI text. Hashes use the exact UTF-8 bytes without a terminator.",
+    "char": "'a' ' ' '\\n' '\\r' '\\t' '\\0' '\\\\' '\\'' '\\\"' are ASCII codes. Default u8, or the expected integer type."
+  },
+  "semantics": "Left to right. put checks its index before it evaluates the value. Every body returns its last form. Earlier forms must be void. Names cannot shadow active bindings. Declarations only directly in body sequences. Tests return bool and allow no external effects.",
+  "effects": {
+    "in": "read, for_u64, ints, lines, words, chunks including streaming hashes",
+    "out": "print, eprint, print_hex, write, flush, exit",
+    "random": "random_bytes and aes_seal",
+    "ui": "window and control actions",
+    "omitted": "infer transitively",
+    "(!)": "forbid external effects",
+    "(! in out)": "allow only stdin and stdout",
+    "fs": "file, directory, image and SQLite operations",
+    "net": "http_get",
+    "vault": "key_save, key_load, key_remove",
+    "task": "parallel_sum and start_job",
+    "args": "arg, arg_count"
+  },
+  "forms": {
+    "let": "(let NAME VALUE) immutable scalar, named value or view. VALUE can be text, (slice BUFFER START END), (arg I), (key DICT I), (word TEXT I) or (part TEXT SEPARATOR I).",
+    "var": "(var NAME VALUE) -> void, mutable",
+    "set": "(set NAME SAME_TYPE_VALUE) or (set (get WRITABLE_BUFFER U64_INDEX) ELEMENT) -> void",
+    "+=": "(+= NAME VALUE) -> void, same as (set NAME (+ NAME VALUE)). NAME can be (get BUFFER U64_INDEX), its index is evaluated once. Also -= *= /= %= &= |= ^= <<= >>=",
+    "do": "(do BODY...) -> last or void, lexical scope",
+    "if": "(if BOOL THEN [ELSE]) -> same type, void without else, lazy. A branch ending in return, exit, break or continue fits any type.",
+    "cond": "(cond (BOOL BODY...) ... (else BODY...)) -> last of the first true clause, void without else",
+    "for": "(for NAME U64_START U64_END BODY...), (for NAME BUFFER BODY...) or (for NAME STREAM BODY...) -> void, end exclusive, bounds evaluated once",
+    "ints": "(ints [INTEGER_TYPE] [CAPACITY]) -> stdin stream of whitespace-separated decimal integers. With a type every value is range checked and i8..i64 accept a leading -. Without one, u64 modulo 2^64. Malformed input traps R_DECIMAL. Default 65536 bytes.",
+    "lines": "(lines [LONGEST]) -> stdin stream of read-only u8 views without LF or CRLF. A longer line traps R_LINE. Default 1048576 bytes.",
+    "words": "(words [LONGEST]) -> stdin stream of read-only u8 views separated by space, TAB, CR or LF. A longer word traps R_WORD. Default 1048576 bytes.",
+    "chunks": "(chunks [CAPACITY]) -> stdin stream of nonempty read-only u8 buffers. Default 65536 bytes. Only the bytes read are visible.",
+    "sum": "(sum BUFFER) -> u64 for unsigned or bool, i64 for signed, f64 for floats. (sum STREAM) -> sum of numbers or raw bytes. (sum NAME SOURCE EXPR) or (sum NAME U64_START U64_END EXPR) -> total of the element's kind, end exclusive. Empty sum is zero.",
+    "for_u64": "(for_u64 NAME WRITABLE_U8_BUFFER BODY...) -> void. Iterate stdin decimal u64 tokens modulo 2^64 separated by space, TAB, CR or LF. Requires nonempty scratch. Body cannot access scratch or perform input. break discards buffered input.",
+    "while": "(while BOOL BODY...) -> void",
+    "break": "(break) -> void",
+    "continue": "(continue) -> void",
+    "return": "(return [VALUE]) -> leave the function with its result. Not inside window actions.",
+    "exit": "(exit I32) -> end the program with this status after flushing output. Effect out.",
+    "assert": "(assert BOOL) -> void, trap on false",
+    "buf": "(buf NAME SCALAR POSITIVE_INT_LITERAL) -> void, zeroed, fixed length",
+    "dict": "(dict NAME KEYS [KEY_BYTES]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Keep values in buffers indexed by slot. Not a parameter.",
+    "slot": "(slot DICT KEY) -> u64 position of the key, added at the end if missing. KEY is a u8 view, text or an integer, which counts as its 64-bit value in 8 bytes. R_DICT when full.",
+    "find": "(find DICT KEY) -> u64 position, or (len DICT) if missing",
+    "key": "(key DICT U64_POSITION) -> read-only u8 view of a key, in order of insertion. R_BOUNDS.",
+    "slice": "(slice BUFFER U64_START U64_END) -> zero-copy buffer operand, end exclusive. Slices share their source's borrow restrictions.",
+    "word": "(word TEXT I) -> read-only view of the I-th word of a text, counted from 0. Words are separated by runs of space, TAB, CR and LF. Empty if there are fewer.",
+    "part": "(part TEXT U8_SEPARATOR I) -> read-only view of the I-th piece between separators, as in (part line ',' 2). Pieces can be empty. Empty if there are fewer.",
+    "len": "(len BUFFER_OR_DICT) -> u64",
+    "count_eq": "(count_eq BUFFER ELEMENT) -> u64, count matching elements including in a slice",
+    "get": "(get BUFFER U64_INDEX) -> element",
+    "put": "(put WRITABLE_BUFFER U64_INDEX ELEMENT) -> void",
+    "read": "(read WRITABLE_U8_BUFFER) -> u64, read stdin up to capacity, 0 on EOF",
+    "write": "(write U8_BUFFER [U64_COUNT]) -> void, exact bytes to stdout, default full length",
+    "print": "(print ITEM...) -> void. Items are scalars, text, u8 views or (fixed FLOAT DIGITS), joined without separators and ended by LF. Floats print the shortest text that reads back exactly.",
+    "eprint": "(eprint ITEM...) -> void, like print to stderr",
+    "fixed": "(fixed FLOAT DIGITS) as a print item: 0..17 literal decimals, rounded half to even from the exact value",
+    "cast": "(SCALAR_TYPE VALUE) -> scalar. Integer casts wrap. Float to integer truncates after a range check, R_CAST.",
+    "call": "(NAME ARG...) -> declared result. Buffers can be names or slices.",
+    "count": "(count NAME SOURCE PREDICATE) or (count NAME U64_START U64_END PREDICATE) -> u64. SOURCE is a buffer or stream. End exclusive. Counts true results.",
+    "find_eq": "(find_eq BUFFER ELEMENT) -> u64. First matching index relative to the view, or its length on a miss.",
+    "map": "(map NAME WRITABLE_BUFFER EXPR) -> void. Replace each element in order. Expression has the same element type.",
+    "filter": "(filter NAME WRITABLE_BUFFER PREDICATE) -> u64. Stable in-place compaction. Use only the returned prefix.",
+    "sort": "(sort WRITABLE_BUFFER) -> void, ascending in place. NaN last, -0 before +0.",
+    "parse": "(parse NUMBER_TYPE DATA) -> value of the whole u8 view, R_PARSE on malformed text or overflow. (parse RESULT_NAME DATA) -> result with error 1 malformed or 2 out of range.",
+    "arg_count": "(arg_count) -> u64 program arguments. Effect args.",
+    "arg": "(arg U64_INDEX) -> read-only UTF-8 view, R_BOUNDS past the last. Effect args.",
+    "sha256": "(sha256 DATA DEST) -> void. DATA is u8 buffer, UTF-8 text or (chunks [CAPACITY]). DEST is a separate writable u8 buffer of exactly 32 bytes.",
+    "hmac_sha256": "(hmac_sha256 KEY DATA DEST) -> void. KEY is u8 buffer. Same DATA and DEST as sha256. DEST cannot share storage with KEY.",
+    "random_bytes": "(random_bytes WRITABLE_U8_BUFFER) -> void. Fill with Windows system RNG. Effect random.",
+    "wipe": "(wipe WRITABLE_U8_BUFFER) -> void. Volatile zeroing of the selected bytes only.",
+    "print_hex": "(print_hex U8_BUFFER) -> void. Lowercase hex followed by LF.",
+    "window": "(window TITLE CONTROL... HANDLER...) -> void. One active native window. Effect ui.",
+    "on": "(on BUTTON_ID_OR_start BODY...) in window. One synchronous void handler per button. Optional start handler.",
+    "show": "(show ID TEXT_OR_INTEGER_OR_BOOL) -> void. In a handler update label, button or output.",
+    "show_hex": "(show_hex ID U8_BUFFER) -> void. Up to 128 bytes, lowercase hex.",
+    "read_text": "(read_text INPUT_ID WRITABLE_U8_BUFFER) -> u64. UTF-8 bytes written, no terminator. Trap on insufficient room.",
+    "close": "(close) -> void. Request close after the current action.",
+    "aes_seal": "(aes_seal KEY PLAINTEXT [AAD] PACKET) -> void. Windows CNG AES-256-GCM. Fresh random 12-byte nonce, ciphertext, 16-byte tag. Effect random.",
+    "aes_open": "(aes_open KEY PACKET [AAD] PLAINTEXT) -> bool. False and zeroed destination on authentication failure. Trap on provider failure.",
+    "flush": "(flush) -> void, force pending stdout bytes to the OS. Effect out.",
+    "import": "(import \"relative.larp\") once per canonical path inside the entry directory. CLI files only.",
+    "struct": "(struct NAME (FIELD SCALAR) ...) declares 1 to 64 fields.",
+    "new": "(new NAME VALUE ...) constructs a struct in field order.",
+    "field": "(field STRUCT FIELD) reads a field by name.",
+    "enum": "(enum NAME TAG ...) declares 1 to 64 variants.",
+    "variant": "(variant NAME TAG) constructs a typed enum. Compare using == and !=.",
+    "result": "(result NAME SCALAR) declares a success value or u64 error code.",
+    "ok": "(ok NAME VALUE) returns a successful result.",
+    "err": "(err NAME U64) returns a failed result.",
+    "is_ok": "(is_ok RESULT) -> bool",
+    "unwrap": "(unwrap RESULT) -> success value, R_RESULT on failure",
+    "error": "(error RESULT) -> u64 error, R_RESULT on success",
+    "utf8_len": "(utf8_len DATA) -> u64 Unicode scalar count or UINT64_MAX on invalid input.",
+    "utf8_valid": "(utf8_valid DATA) -> bool",
+    "text_eq": "(text_eq A B) -> bool. Byte equality, no normalization.",
+    "copy": "(copy DATA DEST) -> u64 bytes copied, can be ignored. Separate byte buffers, R_BOUNDS on overflow.",
+    "json_valid": "(json_valid DATA) -> bool for a complete UTF-8 JSON value with maximum nesting 64.",
+    "json_get": "(json_get DATA KEY DEST) -> length of raw JSON token for a unique top-level object key, UINT64_MAX on error.",
+    "json_quote": "(json_quote DATA DEST) -> length of serialized UTF-8 JSON string, UINT64_MAX on error.",
+    "json_unquote": "(json_unquote DATA DEST) -> length of decoded JSON string, UINT64_MAX on error.",
+    "dir_create": "(dir_create PATH) -> bool. Create one directory. Effect fs.",
+    "dir_list": "(dir_list PATH DEST) -> u64 bytes, newline-separated UTF-8 names or UINT64_MAX. Effect fs.",
+    "file_read": "(file_read PATH DEST) -> u64 bytes for an entire file or UINT64_MAX. Effect fs.",
+    "file_write": "(file_write PATH DATA) -> bool. Create or truncate. Effect fs.",
+    "http_get": "(http_get URL_LITERAL DEST) -> u64 response bytes or UINT64_MAX. HTTP(S) 2xx, no redirects. Effect net.",
+    "sql_i64": "(sql_i64 PATH_LITERAL SQL_LITERAL [I64]) -> i64 first integer column or changed rows. One statement, optional ? binding. Effect fs. R_SQLITE on error.",
+    "compress": "(compress DATA DEST) -> u64 XPRESS encoded length or UINT64_MAX.",
+    "decompress": "(decompress DATA DEST) -> u64 decoded length or UINT64_MAX.",
+    "key_save": "(key_save NAME_LITERAL DATA) -> bool. Store 1 to 512 bytes as a Windows generic credential. Effect vault.",
+    "key_load": "(key_load NAME_LITERAL DEST) -> bool. Exact size, destination cleared on failure. Effect vault.",
+    "key_remove": "(key_remove NAME_LITERAL) -> bool. Remove a Larp credential. Effect vault.",
+    "parallel_sum": "(parallel_sum FN LO HI [WORKERS]) -> u64. Pure u64 to u64 function without buffers, 1..16 workers, default 4. Effect task.",
+    "app": "(app TITLE OPTIONS... CONTROLS... HANDLERS...) -> void. Resizable native Windows application, effect ui.",
+    "windows": "(windows (app ...) ...) -> void. Up to 16 simultaneous dialogs with a shared message loop.",
+    "size": "(size WIDTH HEIGHT) initial app window pixels",
+    "theme": "(theme dark|light) or (theme BACKGROUND_RGB FOREGROUND_RGB)",
+    "column": "(column ROW ...) groups app rows vertically.",
+    "row": "(row CONTROL ...) 1..4 equally spaced controls",
+    "button": "(button ID TEXT) with on handler, or (button TEXT ACTION ...) inside app",
+    "label": "(label ID TEXT) static label. (text TEXT) is anonymous inside app.",
+    "input": "(input ID TEXT) editable single-line text",
+    "output": "(output ID TEXT) read-only single-line text",
+    "meter": "(meter ID PERCENT) value 0..100, (sys_cpu) or (sys_ram)",
+    "sys_cpu": "(sys_cpu) -> u64 CPU percentage sampled between calls, first reading 0",
+    "sys_ram": "(sys_ram) -> u64 physical memory load percentage",
+    "refresh": "(refresh) updates app meters",
+    "every": "(every MS ACTION ...) one timer per app, 10..2147483647 ms",
+    "list": "(list ID TEXT ...) list of choices",
+    "tree": "(tree ID ROOT CHILD ...) two levels",
+    "tabs": "(tabs ID TEXT ...) tab selector",
+    "table": "(table ID \"Header|Header\" \"Value|Value\" ...) static equal-column rows",
+    "selection": "(selection ID) -> u64 current index, UINT64_MAX if none",
+    "tray": "(tray TOOLTIP) minimize to notification area, click to restore",
+    "open_file": "(open_file DEST) -> u64 UTF-8 path bytes, zero on cancellation or dialog error",
+    "save_file": "(save_file DEST) -> u64 UTF-8 path bytes, zero on cancellation or dialog error",
+    "on_drop": "(on_drop NAME ACTION ...) first dropped path as a borrowed UTF-8 view",
+    "image": "(image ID BMP_PATH_LITERAL) bitmap, effects ui and fs",
+    "canvas": "(canvas ID (line X Y X2 Y2 RGB) (rect X Y X2 Y2 RGB) (ellipse X Y RX RY RGB) ...) static drawing",
+    "start_job": "(start_job FN U64) -> bool. One pure scalar worker per app, requires on_result. Effects ui and task.",
+    "on_result": "(on_result NAME ACTION ...) receives u64 on the message loop."
+  },
+  "operators": {
+    "arithmetic": {
+      "names": [
+        "+",
+        "*",
+        "min",
+        "max"
+      ],
+      "usage": "(OP A B ...) numbers of one type"
+    },
+    "checked": {
+      "names": [
+        "+!",
+        "-!",
+        "*!"
+      ],
+      "usage": "(OP A B ...) integers of one type, traps R_OVERFLOW if a result does not fit"
+    },
+    "subtract": {
+      "names": [
+        "-"
+      ],
+      "usage": "(- A B ...) numbers of one type, or (- A) negates"
+    },
+    "divide": {
+      "names": [
+        "/"
+      ],
+      "usage": "(/ A B) numbers of one type"
+    },
+    "bits": {
+      "names": [
+        "&",
+        "|",
+        "^"
+      ],
+      "usage": "(OP A B ...) integers of one type"
+    },
+    "integer": {
+      "names": [
+        "%",
+        "<<",
+        ">>"
+      ],
+      "usage": "(OP A B) integers of one type"
+    },
+    "compare": {
+      "names": [
+        "==",
+        "!=",
+        "<",
+        "<=",
+        ">",
+        ">="
+      ],
+      "usage": "(OP A B) -> bool. Bools and enums support == and != only."
+    },
+    "logic": {
+      "names": [
+        "and",
+        "or"
+      ],
+      "usage": "(OP BOOL BOOL ...) -> bool, lazy"
+    },
+    "unary": {
+      "names": [],
+      "not": "(not BOOL) -> bool",
+      "neg": "(neg NUMBER) -> same type",
+      "bitnot": "(bitnot INTEGER) -> same type",
+      "popcnt": "(popcnt INTEGER) -> u64, set bits at operand width",
+      "clz": "(clz INTEGER) -> u64, leading zeros at operand width, width for zero",
+      "ctz": "(ctz INTEGER) -> u64, trailing zeros at operand width, width for zero",
+      "abs": "(abs SIGNED_OR_FLOAT) -> same type. The minimum of a signed type stays itself.",
+      "sqrt": "(sqrt FLOAT) -> same type, correctly rounded, nan below zero"
+    }
+  },
+  "arithmetic": "Integer + - * neg wrap, +! -! *! trap on overflow, signed >> is arithmetic. Integer division truncates toward zero. Zero divisor, signed MIN / -1 or MIN % -1 and out-of-range shift counts trap. min and max ignore a NaN operand and order -0 below +0.",
+  "streams": "Use in for, sum and count. Hashing also accepts chunks. Capacity is a positive literal in bytes. Body cannot read stdin or call input functions. Leaving early discards buffered input. continue skips the current item. A line or word view ends with its iteration.",
+  "memory": "Buffer budgets exclude stack, OS objects, code and padding. Reuse disjoint typed spans, including holes. Immutable string literals are read-only u8 views. --max-storage also caps optional stdout buffering.",
+  "limits": {
+    "file_bytes": 4194304,
+    "nodes": 250000,
+    "max_depth_zero_based": 64,
+    "params": 64,
+    "call_depth": 128,
+    "buffer_bytes": 2147483647
+  },
+  "report": {
+    "storage_bytes": "Static buffer payload after reusing disjoint lifetimes. Limit with --max-storage N.",
+    "reused_bytes": "buffer_bytes minus storage_bytes.",
+    "byte_sum_ops": "Reachable u8 sums including recognized loops.",
+    "byte_count_ops": "Number of reachable byte count operations, including recognized equality loops.",
+    "batch_ops": "Reachable sums of independent scalar loops eligible for interleaving in speed builds. Size builds use scalar evaluation.",
+    "buffer_bytes": "Reachable declared bytes including stream scratch and packed booleans. Limit with --max-bytes N.",
+    "byte_find_ops": "Reachable byte searches including recognized early exit loops.",
+    "up_to_date": "Build only. True when the existing executable and build inputs matched a retained digest.",
+    "uses_ui": "Reported when using UI or CNG. True for a reachable window.",
+    "uses_crypto": "Reported when using UI or CNG. True for a reachable CNG operation.",
+    "subsystem": "For UI or CNG programs, windows or console.",
+    "loops_fused": "Adjacent pairs of eligible maps merged.",
+    "checks_eliminated": "Literal indices proven in bounds.",
+    "narrowed_bytes": "Bytes saved by smaller unsigned elements before pooling.",
+    "zero_fill_elided_bytes": "Full overwrites proven before reads.",
+    "static_bytes": "Buffer storage plus optional stdout buffer.",
+    "output_buffer_bytes": "0 or 8192 for redirected repeated writes.",
+    "backend": "direct, fast or cc on build.",
+    "copies_removed": "Private scratch copies replaced by a checked direct write."
+  },
+  "commands": [
+    "larp check FILE [--json] [--max-bytes N] [--max-storage N]",
+    "larp run FILE [--timeout-ms N] [--max-output N] [-- ARG...]",
+    "larp eval FILE [-- ARG...]",
+    "larp test FILE [--json]",
+    "larp build FILE [-o PATH] [--json] [--opt speed|size] [--native] [--fresh] [--backend auto|fast|direct|cc] [--target host|linux-x64|macos-x64|macos-arm64|wasm32-wasi]",
+    "larp doc [NAME]",
+    "larp spec",
+    "larp serve",
+    "larp compact FILE",
+    "larp emit FILE",
+    "larp optimize FILE [--json]",
+    "larp gentests FILE [--json]",
+    "larp diff OLD NEW [--json]"
+  ],
+  "serve": {
+    "transport": "UTF-8 JSON Lines over stdio. One reply per request with the same id. No files and no native code.",
+    "operations": [
+      "spec",
+      "doc",
+      "check",
+      "validate",
+      "compact",
+      "run",
+      "open",
+      "apply",
+      "patch",
+      "get",
+      "close",
+      "optimize",
+      "gentests"
+    ],
+    "open": "{op, source, [max_bytes], [max_storage], [reply], [run]} -> rev. One document. Limits stay until changed.",
+    "apply": "{op, base, edits, [reply], [run], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME} or {script: \"statements\"}. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request is safe.",
+    "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, fuel, output or storage.",
+    "diff": "diff:true samples up to 512 inputs for each changed pure function with scalar parameters. same:N agreed on N inputs, which is no proof. Otherwise args is a small input with the old and new result. Callers are listed only if their results changed.",
+    "reply": "brief (default for apply) or full",
+    "patch": "{op, source} replaces one fn. emit:true returns C.",
+    "errors": "ok:false with diagnostics. The document keeps its last valid state. Unknown fields fail with E_REQUEST."
+  },
+  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds.",
+  "example": "(fn sq ((x u64)) u64 (!) (* x x)) (test sq12 (== (sq 12) 144)) (print (sq 12))",
+  "windows": {
+    "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI. CLI without these forms keeps its ordinary backend.",
+    "controls": [
+      "(label ID TEXT)",
+      "(input ID TEXT)",
+      "(output ID TEXT)",
+      "(button ID TEXT)",
+      "(row CONTROL...)"
+    ],
+    "limits": "Up to 64 controls, 4 per row. Text literals up to 1024 UTF-16 units, no NUL or leading U+FFFF. Single-line input up to 1024 UTF-16 units. Reserve 3072 bytes for any valid input. IDs are local to a window. start is reserved.",
+    "display": "speed embeds Windows visual styles. size omits them. Programs using UI without stdin or stdout use the GUI subsystem.",
+    "aes": "u8 buffers or slices. Key is 32 bytes. Packet is exactly plaintext length plus 28. Optional authenticated data is external. Key and writable destination must each have separate storage.",
+    "optional": "file, directory, networking, credential, XPRESS, SQLite, worker and desktop operations require Windows. Imports, nominal values, UTF-8 and JSON also work with portable targets.",
+    "data": "DATA and PATH are byte views or text. DEST is a distinct writable u8 view. For counted fallible operations UINT64_MAX means error, ignore all output bytes."
+  },
+  "backends": "run uses fast: built-in x64 code in the compiler's process, no C toolchain. build uses cc, the optimizer, unless --backend fast. direct embeds the output of closed programs. Programs that fast does not cover use cc, or fail with E_BACKEND if fast was requested. --native, --opt and LARP_ZIG select cc."
+}

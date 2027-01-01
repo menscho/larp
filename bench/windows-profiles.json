@@ -1,0 +1,383 @@
+{
+  "requests": 2046,
+  "warmups": 1,
+  "rounds": 24,
+  "cpus": [
+    0,
+    2,
+    4,
+    6,
+    8,
+    10
+  ],
+  "examples": [
+    "hello",
+    "copy",
+    "lines",
+    "scale",
+    "sieve",
+    "sum"
+  ],
+  "profiles": {
+    "release": {
+      "exe_bytes": 638976,
+      "samples": [
+        {
+          "cycles": 114740330,
+          "wall_ms": 41.6672,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 112542160,
+          "wall_ms": 39.762,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 183548860,
+          "wall_ms": 61.3599,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 112463350,
+          "wall_ms": 39.5503,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 114307060,
+          "wall_ms": 41.1284,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 851968
+        },
+        {
+          "cycles": 242701870,
+          "wall_ms": 80.8252,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 880640
+        },
+        {
+          "cycles": 122995030,
+          "wall_ms": 43.6165,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4780032,
+          "peak_commit_bytes": 880640
+        },
+        {
+          "cycles": 110242980,
+          "wall_ms": 39.0739,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 864256
+        },
+        {
+          "cycles": 223666480,
+          "wall_ms": 74.034,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 220582530,
+          "wall_ms": 71.8089,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 142556560,
+          "wall_ms": 48.4703,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 113698780,
+          "wall_ms": 40.5964,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 121481360,
+          "wall_ms": 43.7245,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4755456,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 110174160,
+          "wall_ms": 38.4034,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 225598250,
+          "wall_ms": 73.7079,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 216849970,
+          "wall_ms": 71.6287,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 113301400,
+          "wall_ms": 40.0582,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4755456,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 115412620,
+          "wall_ms": 41.2957,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 114698520,
+          "wall_ms": 40.5963,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 113156360,
+          "wall_ms": 59.897,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 864256
+        },
+        {
+          "cycles": 112583970,
+          "wall_ms": 40.1751,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 147230770,
+          "wall_ms": 50.3609,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4759552,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 111755910,
+          "wall_ms": 38.8458,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4751360,
+          "peak_commit_bytes": 847872
+        },
+        {
+          "cycles": 114295220,
+          "wall_ms": 40.1714,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4755456,
+          "peak_commit_bytes": 856064
+        }
+      ],
+      "median": {
+        "cycles": 114719425.0,
+        "wall_ms": 41.481449999999995,
+        "response_bytes": 1388806.0,
+        "peak_working_set_bytes": 4759552.0,
+        "peak_commit_bytes": 856064.0
+      }
+    },
+    "small": {
+      "exe_bytes": 553472,
+      "samples": [
+        {
+          "cycles": 144450590,
+          "wall_ms": 49.7525,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4698112,
+          "peak_commit_bytes": 847872
+        },
+        {
+          "cycles": 135739310,
+          "wall_ms": 46.7755,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 271189280,
+          "wall_ms": 87.7719,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 134668900,
+          "wall_ms": 46.4166,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 137499030,
+          "wall_ms": 46.937,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 864256
+        },
+        {
+          "cycles": 281692100,
+          "wall_ms": 91.5307,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4710400,
+          "peak_commit_bytes": 868352
+        },
+        {
+          "cycles": 144403230,
+          "wall_ms": 50.3295,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 132847760,
+          "wall_ms": 45.1864,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 137669230,
+          "wall_ms": 49.0377,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 269102480,
+          "wall_ms": 86.5064,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4714496,
+          "peak_commit_bytes": 868352
+        },
+        {
+          "cycles": 157791310,
+          "wall_ms": 53.0664,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 864256
+        },
+        {
+          "cycles": 139434870,
+          "wall_ms": 46.9251,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 140074600,
+          "wall_ms": 50.172,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 130818310,
+          "wall_ms": 44.5891,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4698112,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 269132820,
+          "wall_ms": 86.5306,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 851968
+        },
+        {
+          "cycles": 269156870,
+          "wall_ms": 85.1442,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 136929970,
+          "wall_ms": 45.7572,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 138671560,
+          "wall_ms": 46.9914,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 143927040,
+          "wall_ms": 49.1456,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4698112,
+          "peak_commit_bytes": 856064
+        },
+        {
+          "cycles": 132810760,
+          "wall_ms": 44.7918,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4694016,
+          "peak_commit_bytes": 847872
+        },
+        {
+          "cycles": 137572290,
+          "wall_ms": 46.6706,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 860160
+        },
+        {
+          "cycles": 269037730,
+          "wall_ms": 86.2554,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4710400,
+          "peak_commit_bytes": 876544
+        },
+        {
+          "cycles": 135592790,
+          "wall_ms": 46.148,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4702208,
+          "peak_commit_bytes": 864256
+        },
+        {
+          "cycles": 138651950,
+          "wall_ms": 46.4694,
+          "response_bytes": 1388806,
+          "peak_working_set_bytes": 4710400,
+          "peak_commit_bytes": 876544
+        }
+      ],
+      "median": {
+        "cycles": 139053215.0,
+        "wall_ms": 48.01455,
+        "response_bytes": 1388806.0,
+        "peak_working_set_bytes": 4702208.0,
+        "peak_commit_bytes": 860160.0
+      }
+    }
+  }
+}

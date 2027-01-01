@@ -1,0 +1,15 @@
+; Conway's Game of Life on a torus of 512 by 512 cells, 200 generations.
+(buf a u8 262144) (buf b u8 262144)
+(var s 1)
+(for i 0 (len a) (set s (% (+ (* s 1103515245) 12345) 2147483648)) (put a i (u8 (& (>> s 20) 1))))
+(fn step ((from (ro u8)) (to (rw u8))) void (!)
+  (for y 0 512
+    (let up (* 512 (& (+ y 511) 511))) (let here (* 512 y)) (let down (* 512 (& (+ y 1) 511)))
+    (for x 0 512
+      (let l (& (+ x 511) 511)) (let r (& (+ x 1) 511))
+      (let n (+ (get from (+ up l)) (get from (+ up x)) (get from (+ up r))
+                (get from (+ here l)) (get from (+ here r))
+                (get from (+ down l)) (get from (+ down x)) (get from (+ down r))))
+      (put to (+ here x) (if (or (== n 3) (and (== n 2) (== (get from (+ here x)) 1))) (u8 1) 0)))))
+(for g 0 100 (step a b) (step b a))
+(print (sum a))

@@ -1,0 +1,1833 @@
+//! Translate checked source into the register form. Types are derived here
+//! again on purpose: comparing results with the C backend then tests both.
+//! Unknown operations return Unsupported and never a guess.
+use super::*;
+use crate::memory::HashMap;
+use crate::{
+    program::Goal,
+    records::{Records, Shape},
+    syntax::{Form, Node},
+};
+
+pub struct Unsupported {
+    pub op: String,
+    pub at: u32,
+}
+type R<T> = std::result::Result<T, Unsupported>;
+
+/// One scalar, or the parts of a named value. `live` marks a direct read of a
+/// mutable variable, which must be copied before anything can assign to it.
+#[derive(Clone)]
+struct Val {
+    ty: Ty,
+    one: Src,
+    rest: Vec<Src>,
+    live: bool,
+}
+impl Val {
+    fn new(ty: Ty, one: Src) -> Self {
+        Self {
+            ty,
+            one,
+            rest: Vec::new(),
+            live: false,
+        }
+    }
+    fn unit() -> Self {
+        Self::new(Ty::Unit, Src::K(0))
+    }
+    fn parts(&self) -> impl Iterator<Item = Src> + '_ {
+        std::iter::once(self.one).chain(self.rest.iter().copied())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    ty: Ty,
+    base: Src,
+    len: Src,
+}
+
+#[derive(Clone)]
+enum Local {
+    Val(Val, bool),
+    Buf(View),
+    /// The address of a dict.
+    Dict(Src),
+}
+
+struct Loop {
+    stop: u32,
+    next: u32,
+}
+
+/// The items of a loop header, opened by `source`.
+struct Each {
+    local: Local,
+    next: u32,
+    stop: u32,
+    /// The counter, its limit and the first instruction of the body.
+    range: Option<(Reg, Src, u32)>,
+}
+
+pub struct Builder<'a> {
+    functions: &'a [Function<'a>],
+    symbols: &'a HashMap<&'a str, usize>,
+    records: &'a Records,
+    m: Module,
+    params: Vec<Option<Vec<Reg>>>,
+    // The deepest call below each function decides which storage it can share.
+    depth: Vec<u32>,
+    pools: Vec<u32>,
+    ops: Vec<Op>,
+    labels: Vec<u32>,
+    scopes: Vec<HashMap<&'a str, Local>>,
+    loops: Vec<Loop>,
+    active: u32,
+    peak: u32,
+    once: bool,
+    index: usize,
+}
+
+fn writes(n: &Node) -> bool {
+    let Form::List(items) = &n.form else {
+        return false;
+    };
+    let stores = |h: &Node| matches!(&h.form, Form::Atom(s) if *s == "set" || update(s).is_some());
+    items.first().is_some_and(stores) || items.iter().any(writes)
+}
+
+fn short(n: &Node, left: &mut u32) -> bool {
+    *left = left.saturating_sub(1);
+    *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
+}
+
+pub fn build<'a>(
+    functions: &'a [Function<'a>],
+    symbols: &'a HashMap<&'a str, usize>,
+    records: &'a Records,
+    live: &[bool],
+    depth: impl Fn(usize) -> usize,
+    roots: &[usize],
+    goal: Goal,
+) -> R<Module> {
+    let mut b = Builder {
+        functions,
+        symbols,
+        records,
+        m: Module::default(),
+        params: vec![None; functions.len()],
+        depth: (0..functions.len()).map(|i| depth(i) as u32).collect(),
+        pools: Vec::new(),
+        ops: Vec::new(),
+        labels: Vec::new(),
+        scopes: Vec::new(),
+        loops: Vec::new(),
+        active: 0,
+        peak: 0,
+        once: false,
+        index: 0,
+    };
+    for (i, live) in live.iter().enumerate() {
+        let f = match (*live).then(|| b.function(i)) {
+            Some(Err(_)) if goal == Goal::Probe => b.stub(i),
+            Some(f) => f?,
+            None => Func::default(),
+        };
+        b.m.funcs.push(f);
+    }
+    if goal != Goal::Probe {
+        b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
+    }
+    b.place();
+    Ok(b.m)
+}
+
+impl<'a> Builder<'a> {
+    fn no<T>(&self, op: impl Into<String>, n: &Node) -> R<T> {
+        Err(Unsupported {
+            op: op.into(),
+            at: n.span.start,
+        })
+    }
+
+    // Registers, labels and instructions.
+    fn reg(&mut self, ty: Ty) -> Reg {
+        self.m.regs.push(ty);
+        self.m.regs.len() as u32 - 1
+    }
+    fn label(&mut self) -> u32 {
+        self.labels.push(u32::MAX);
+        self.labels.len() as u32 - 1
+    }
+    fn mark(&mut self, l: u32) {
+        self.labels[l as usize] = self.ops.len() as u32;
+    }
+    fn trap(&mut self, code: &str, at: u32) -> u32 {
+        let text = format!("{code}@{at}");
+        self.fault(text)
+    }
+    fn fault(&mut self, text: String) -> u32 {
+        // One source position often has two guards in a row.
+        if self.m.traps.last() != Some(&text) {
+            self.m.traps.push(text);
+        }
+        self.m.traps.len() as u32 - 1
+    }
+    fn set(&mut self, d: Reg, s: Src) {
+        self.ops.push(Op::Set { d, s });
+    }
+    fn jump(&mut self, to: u32) {
+        self.ops.push(Op::Jump { to });
+    }
+    fn branch(&mut self, op: Bin, ty: Ty, a: Src, b: Src, when: bool, to: u32) {
+        if let (Src::K(x), Src::K(y)) = (a, b) {
+            if (bin(op, ty, x, y) != 0) == when {
+                self.jump(to);
+            }
+            return;
+        }
+        self.ops.push(Op::Branch {
+            op,
+            ty,
+            a,
+            b,
+            when,
+            to,
+        });
+    }
+    fn guard(&mut self, op: Bin, ty: Ty, a: Src, b: Src, code: &str, at: u32) {
+        if let (Src::K(x), Src::K(y)) = (a, b)
+            && bin(op, ty, x, y) != 0
+        {
+            return;
+        }
+        let trap = self.trap(code, at);
+        self.ops.push(Op::Guard { op, ty, a, b, trap });
+    }
+    fn bin(&mut self, op: Bin, ty: Ty, a: Src, b: Src) -> Src {
+        if let (Src::K(x), Src::K(y)) = (a, b) {
+            return Src::K(bin(op, ty, x, y));
+        }
+        if b == Src::K(0) && ty == U64 && matches!(op, Bin::Add | Bin::Sub) {
+            return a;
+        }
+        if a == Src::K(0) && ty == U64 && op == Bin::Add {
+            return b;
+        }
+        let d = self.reg(if op.compares() { Ty::Bool } else { ty });
+        self.ops.push(Op::Bin { op, ty, d, a, b });
+        Src::R(d)
+    }
+    fn load(&mut self, ty: Ty, base: Src, i: Src) -> Src {
+        let d = self.reg(ty);
+        self.ops.push(Op::Load { ty, d, base, i });
+        Src::R(d)
+    }
+    fn store(&mut self, ty: Ty, base: Src, i: Src, v: Src) {
+        self.ops.push(Op::Store { ty, base, i, v });
+    }
+    fn host<const N: usize>(&mut self, h: Host, args: &[Src], types: [Ty; N]) -> [Src; N] {
+        let d = types.map(|t| self.reg(t));
+        self.ops.push(Op::Host {
+            h,
+            args: args.into(),
+            d: d.into(),
+        });
+        d.map(Src::R)
+    }
+    fn data(&mut self, bytes: &[u8]) -> u32 {
+        let at = self.m.data.len() as u32;
+        self.m.data.extend_from_slice(bytes);
+        at
+    }
+    fn text(&mut self, bytes: &[u8]) -> View {
+        let at = self.data(bytes);
+        let d = self.reg(U64);
+        self.ops.push(Op::Addr { d, at, data: true });
+        View {
+            ty: Ty::U(8),
+            base: Src::R(d),
+            len: Src::K(bytes.len() as u64),
+        }
+    }
+    fn output(&mut self, fd: u64, bytes: &[u8]) {
+        let t = self.text(bytes);
+        self.host(Host::Write, &[Src::K(fd), t.base, t.len], []);
+    }
+    fn storage(&mut self, bytes: u64, zero: bool, n: &Node) -> R<Src> {
+        let at = self.active.next_multiple_of(16);
+        let end = u64::from(at) + bytes;
+        if end > 1 << 30 {
+            return self.no("storage above 1 GiB", n);
+        }
+        let fresh = self.once && self.loops.is_empty() && at >= self.peak;
+        self.active = end as u32;
+        self.peak = self.peak.max(self.active);
+        let d = self.reg(U64);
+        self.ops.push(Op::Addr { d, at, data: false });
+        if zero && !fresh {
+            self.host(Host::Zero, &[Src::R(d), Src::K(bytes)], []);
+        }
+        Ok(Src::R(d))
+    }
+
+    // Values.
+    fn types(&self, t: Ty) -> Vec<Ty> {
+        match self.records.shape(t) {
+            Some(Shape::Struct(fields)) => fields.iter().map(|f| f.1).collect(),
+            Some(Shape::Enum(_)) => vec![Ty::U(8)],
+            Some(Shape::Result(inner)) => vec![Ty::Bool, *inner, U64],
+            None => vec![t],
+        }
+    }
+    fn value(&self, ty: Ty, parts: &[Src]) -> Val {
+        Val {
+            ty,
+            one: parts.first().copied().unwrap_or(Src::K(0)),
+            rest: parts.get(1..).unwrap_or_default().to_vec(),
+            live: false,
+        }
+    }
+    fn fresh(&mut self, t: Ty) -> Vec<Reg> {
+        if t == Ty::Unit {
+            return Vec::new();
+        }
+        self.types(t).into_iter().map(|t| self.reg(t)).collect()
+    }
+    fn assign(&mut self, regs: &[Reg], v: &Val) {
+        for (d, s) in regs.iter().zip(v.parts()) {
+            self.set(*d, s);
+        }
+    }
+    fn copy(&mut self, v: &Val) -> Val {
+        let regs = self.fresh(v.ty);
+        self.assign(&regs, v);
+        let parts: Vec<_> = regs.into_iter().map(Src::R).collect();
+        self.value(v.ty, &parts)
+    }
+    /// Keep a value across the evaluation of `later`.
+    fn pin(&mut self, v: Val, later: &[Node]) -> Val {
+        if v.live && later.iter().any(writes) {
+            self.copy(&v)
+        } else {
+            v
+        }
+    }
+    fn user(&self, op: &str) -> bool {
+        self.symbols.contains_key(op)
+    }
+    fn leaves(&self, n: &Node) -> bool {
+        leaves(n, &|op: &str| self.user(op))
+    }
+    fn lookup(&self, name: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+    fn bind(&mut self, id: &'a Node<'a>, local: Local) -> R<()> {
+        let Ok(name) = id.name() else {
+            return self.no("name", id);
+        };
+        self.scopes.last_mut().unwrap().insert(name, local);
+        Ok(())
+    }
+
+    // Functions.
+    fn signature(&mut self, i: usize) -> Vec<Reg> {
+        if let Some(p) = &self.params[i] {
+            return p.clone();
+        }
+        let mut regs = Vec::new();
+        for p in &self.functions[i].params {
+            if p.mode == Mode::Value {
+                regs.extend(self.fresh(p.ty));
+            } else {
+                regs.extend([self.reg(U64), self.reg(U64)]);
+            }
+        }
+        self.params[i] = Some(regs.clone());
+        regs
+    }
+    fn function(&mut self, i: usize) -> R<Func> {
+        let f = &self.functions[i];
+        let params = self.signature(i);
+        let mut scope = HashMap::default();
+        let mut at = params.iter().map(|r| Src::R(*r));
+        for p in &f.params {
+            let local = if p.mode == Mode::Value {
+                let n = self.types(p.ty).len();
+                let parts: Vec<_> = at.by_ref().take(n).collect();
+                Local::Val(self.value(p.ty, &parts), false)
+            } else {
+                Local::Buf(View {
+                    ty: p.ty,
+                    base: at.next().unwrap(),
+                    len: at.next().unwrap(),
+                })
+            };
+            scope.insert(p.name, local);
+        }
+        self.scopes = vec![scope];
+        self.once = !f.test && f.name == "main";
+        self.index = i;
+        (self.active, self.peak) = (0, 0);
+        let ret = if f.script { Ty::Unit } else { f.ret };
+        let v = self.sequence(f.body, Some(ret))?;
+        let v = if f.script {
+            vec![Src::K(0)]
+        } else {
+            self.returned(&v)
+        };
+        self.ops.push(Op::Ret { v: v.into() });
+        let depth = self.depth[i] as usize;
+        if self.pools.len() <= depth {
+            self.pools.resize(depth + 1, 0);
+        }
+        self.pools[depth] = self.pools[depth].max(self.peak);
+        Ok(Func {
+            ops: self.finish(),
+            params,
+            returns: if f.script {
+                vec![I32]
+            } else if f.ret == Ty::Unit {
+                vec![]
+            } else {
+                self.types(f.ret)
+            },
+        })
+    }
+    /// A function that says it could not be built, when others still can.
+    fn stub(&mut self, i: usize) -> Func {
+        self.m.traps.push("unsupported@0".into());
+        self.labels.clear();
+        self.scopes.clear();
+        self.loops.clear();
+        self.ops.clear();
+        let trap = self.m.traps.len() as u32 - 1;
+        Func {
+            ops: vec![Op::Trap { trap }],
+            params: self.signature(i),
+            returns: Vec::new(),
+        }
+    }
+    fn returned(&self, v: &Val) -> Vec<Src> {
+        if v.ty == Ty::Unit {
+            Vec::new()
+        } else {
+            v.parts().collect()
+        }
+    }
+    /// Replace labels with instruction indices.
+    fn finish(&mut self) -> Vec<Op> {
+        let labels = std::mem::take(&mut self.labels);
+        let mut ops = std::mem::take(&mut self.ops);
+        for op in &mut ops {
+            if let Op::Jump { to } | Op::Branch { to, .. } = op {
+                *to = labels[*to as usize];
+            }
+        }
+        ops
+    }
+    fn entry(&mut self, roots: &[usize], testing: bool) {
+        for &i in roots {
+            if testing {
+                let name = format!("{}\n", self.functions[i].name);
+                self.output(1, name.as_bytes());
+            }
+            let d = self.reg(if testing { Ty::Bool } else { I32 });
+            self.ops.push(Op::Call {
+                f: i as u32,
+                args: [].into(),
+                d: [d].into(),
+            });
+            if testing {
+                let next = self.label();
+                self.branch(Bin::Ne, Ty::Bool, Src::R(d), Src::K(0), true, next);
+                self.ops.push(Op::Ret {
+                    v: [Src::K(1)].into(),
+                });
+                self.mark(next);
+            } else {
+                self.ops.push(Op::Ret {
+                    v: [Src::R(d)].into(),
+                });
+            }
+        }
+        self.ops.push(Op::Ret {
+            v: [Src::K(0)].into(),
+        });
+        let ops = self.finish();
+        self.m.entry = self.m.funcs.len() as u32;
+        self.m.funcs.push(Func {
+            ops,
+            params: Vec::new(),
+            returns: vec![I32],
+        });
+    }
+    /// Functions at the same depth cannot call each other and share storage.
+    fn place(&mut self) {
+        let mut base = Vec::new();
+        for n in &self.pools {
+            base.push(self.m.storage);
+            self.m.storage = (self.m.storage + n).next_multiple_of(16);
+        }
+        for (i, f) in self.m.funcs.iter_mut().enumerate() {
+            let shift = self.depth.get(i).and_then(|d| base.get(*d as usize));
+            for op in &mut f.ops {
+                if let (
+                    Op::Addr {
+                        at, data: false, ..
+                    },
+                    Some(base),
+                ) = (op, shift)
+                {
+                    *at += base;
+                }
+            }
+        }
+    }
+
+    // Statements.
+    fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
+        self.scopes.push(HashMap::default());
+        let saved = self.active;
+        let mut last = Val::unit();
+        for (i, n) in nodes.iter().enumerate() {
+            let end = i + 1 == nodes.len();
+            last = match n.call() {
+                Ok((
+                    "let",
+                    [
+                        id,
+                        Node {
+                            form: Form::Text(s),
+                            ..
+                        },
+                    ],
+                )) => {
+                    let v = self.text(s.as_bytes());
+                    self.bind(id, Local::Buf(v))?;
+                    Val::unit()
+                }
+                Ok(("let", [id, init])) if init.list().is_ok() && self.is_view(init) => {
+                    let v = self.buffer(init)?;
+                    self.bind(id, Local::Buf(v))?;
+                    Val::unit()
+                }
+                Ok((op @ ("let" | "var"), [id, init])) => {
+                    let v = self.expr(init, None)?;
+                    let v = if op == "var" || v.live {
+                        self.copy(&v)
+                    } else {
+                        v
+                    };
+                    self.bind(id, Local::Val(v, op == "var"))?;
+                    Val::unit()
+                }
+                Ok(("buf", [id, t, count])) => {
+                    let (Ok(ty), Some(n)) = (Ty::scalar(t), self.constant(count)) else {
+                        return self.no("buf", n);
+                    };
+                    let base = self.storage(n * size(ty), true, id)?;
+                    self.bind(
+                        id,
+                        Local::Buf(View {
+                            ty,
+                            base,
+                            len: Src::K(n),
+                        }),
+                    )?;
+                    Val::unit()
+                }
+                Ok(("dict", [id, keys, rest @ ..])) if !self.user("dict") => {
+                    let keys = self.constant(keys);
+                    let bytes = match rest {
+                        [] => keys.map(|n| 16 * n),
+                        [n, ..] => self.constant(n),
+                    };
+                    let (Some(keys), Some(bytes)) = (keys, bytes) else {
+                        return self.no("dict", n);
+                    };
+                    let (words, mask) = dict(keys, bytes);
+                    let d = self.storage(8 * words, false, id)?;
+                    let sizes = [d, Src::K(keys), Src::K(bytes), Src::K(mask)];
+                    self.host(Host::Dict, &sizes, []);
+                    self.bind(id, Local::Dict(d))?;
+                    Val::unit()
+                }
+                _ => self.expr(n, if end { want } else { statement(n) })?,
+            };
+        }
+        if last.live {
+            last = self.copy(&last);
+        }
+        self.active = saved;
+        self.scopes.pop();
+        Ok(last)
+    }
+    fn constant(&self, n: &Node) -> Option<u64> {
+        u64::try_from(int_literal(n.atom().ok()?)?).ok()
+    }
+
+    // Buffers.
+    fn buffer(&mut self, n: &'a Node<'a>) -> R<View> {
+        if let Form::Text(s) = &n.form {
+            return Ok(self.text(s.as_bytes()));
+        }
+        if let Ok(("arg", [i])) = n.call()
+            && !self.user("arg")
+        {
+            let k = self.word(i)?;
+            let [count] = self.host(Host::ArgCount, &[], [U64]);
+            self.guard(Bin::Lt, U64, k, count, "R_BOUNDS", i.span.start);
+            let [base, len] = self.host(Host::Arg, &[k], [U64, U64]);
+            return Ok(View {
+                ty: Ty::U(8),
+                base,
+                len,
+            });
+        }
+        if let Ok(("slice", [source, lo, hi])) = n.call() {
+            let b = self.buffer(source)?;
+            let lo = self.expr(lo, Some(U64))?;
+            let lo = self.pin(lo, std::slice::from_ref(hi)).one;
+            let hi = self.expr(hi, Some(U64))?.one;
+            self.guard(Bin::Le, U64, lo, hi, "R_BOUNDS", n.span.start);
+            self.guard(Bin::Le, U64, hi, b.len, "R_BOUNDS", n.span.start);
+            let len = self.bin(Bin::Sub, U64, hi, lo);
+            let skip = self.bin(Bin::Mul, U64, lo, Src::K(size(b.ty)));
+            let base = self.bin(Bin::Add, U64, b.base, skip);
+            return Ok(View {
+                ty: b.ty,
+                base,
+                len,
+            });
+        }
+        if let Ok((op @ ("word" | "part"), [a, rest @ ..])) = n.call()
+            && !self.user(op)
+            && let Some(i) = rest.last()
+        {
+            let b = self.buffer(a)?;
+            let separator = match rest {
+                [s, _] => {
+                    let s = self.typed(s, Ty::U(8))?;
+                    self.pin(s, std::slice::from_ref(i)).one
+                }
+                _ => Src::K(SPACES),
+            };
+            let i = self.word(i)?;
+            let args = [b.base, b.len, separator, i];
+            let [base, len] = self.host(Host::Cut, &args, [U64, U64]);
+            return Ok(View {
+                ty: Ty::U(8),
+                base,
+                len,
+            });
+        }
+        if let Ok(("key", [d, i])) = n.call()
+            && !self.user("key")
+        {
+            let d = self.dict(d)?;
+            let k = self.word(i)?;
+            let len = self.load(U64, d, Src::K(0));
+            self.guard(Bin::Lt, U64, k, len, "R_BOUNDS", i.span.start);
+            let [base, len] = self.host(Host::Key, &[d, k], [U64, U64]);
+            return Ok(View {
+                ty: Ty::U(8),
+                base,
+                len,
+            });
+        }
+        match n.name().ok().and_then(|s| self.lookup(s)) {
+            Some(Local::Buf(v)) => Ok(*v),
+            _ => self.no("buffer", n),
+        }
+    }
+
+    fn is_view(&self, n: &Node) -> bool {
+        match (&n.form, n.call()) {
+            (Form::Text(_), _) => true,
+            (Form::Atom(s), _) => matches!(self.lookup(s), Some(Local::Buf(_))),
+            (_, Ok((op, _))) => {
+                op == "slice" || matches!(op, "arg" | "key" | "word" | "part") && !self.user(op)
+            }
+            _ => false,
+        }
+    }
+    fn as_dict(&self, n: &Node) -> Option<Src> {
+        match self.lookup(n.atom().ok()?)? {
+            Local::Dict(d) => Some(*d),
+            _ => None,
+        }
+    }
+    fn dict(&self, n: &Node) -> R<Src> {
+        self.as_dict(n).map_or_else(|| self.no("dict", n), Ok)
+    }
+    /// A key is a view of bytes, or an integer as eight bytes.
+    fn slot(&mut self, d: &'a Node<'a>, key: &'a Node<'a>, add: bool) -> R<Val> {
+        let d = self.dict(d)?;
+        let key = if self.is_view(key) {
+            self.buffer(key)?
+        } else {
+            let v = self.expr(key, None)?.one;
+            let base = self.storage(8, false, key)?;
+            self.store(U64, base, Src::K(0), v);
+            View {
+                ty: Ty::U(8),
+                base,
+                len: Src::K(8),
+            }
+        };
+        let args = [d, key.base, key.len, Src::K(add.into())];
+        let [at] = self.host(Host::Slot, &args, [U64]);
+        Ok(Val::new(U64, at))
+    }
+
+    // Expressions.
+    fn typed(&mut self, n: &'a Node<'a>, ty: Ty) -> R<Val> {
+        let v = self.expr(n, Some(ty))?;
+        if v.ty != ty {
+            return self.no("type", n);
+        }
+        Ok(v)
+    }
+    fn word(&mut self, n: &'a Node<'a>) -> R<Src> {
+        Ok(self.typed(n, U64)?.one)
+    }
+    /// Evaluate a condition straight into control flow.
+    fn when(&mut self, n: &'a Node<'a>, sense: bool, to: u32) -> R<()> {
+        match n.call() {
+            Ok(("not", [x])) if !self.user("not") => return self.when(x, !sense, to),
+            Ok((op @ ("and" | "or"), args)) if args.len() > 1 => {
+                // `and` leaves early on false, `or` on true.
+                let early = op == "or";
+                let (last, first) = args.split_last().unwrap();
+                let skip = self.label();
+                for x in first {
+                    self.when(x, early, if sense == early { to } else { skip })?;
+                }
+                self.when(last, sense, to)?;
+                self.mark(skip);
+                return Ok(());
+            }
+            Ok((op, [a, b])) if Bin::parse(op).is_some_and(Bin::compares) => {
+                let x = self.expr(a, None)?;
+                let x = self.pin(x, std::slice::from_ref(b));
+                let y = self.typed(b, x.ty)?;
+                let ty = if matches!(x.ty, Ty::Named(_)) {
+                    Ty::U(8)
+                } else {
+                    x.ty
+                };
+                self.branch(Bin::parse(op).unwrap(), ty, x.one, y.one, sense, to);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let v = self.typed(n, Ty::Bool)?;
+        self.branch(Bin::Ne, Ty::Bool, v.one, Src::K(0), sense, to);
+        Ok(())
+    }
+
+    fn expr(&mut self, n: &'a Node<'a>, want: Option<Ty>) -> R<Val> {
+        if let Form::Atom(s) = &n.form {
+            if *s == "true" || *s == "false" {
+                return Ok(Val::new(Ty::Bool, Src::K((*s == "true").into())));
+            }
+            if is_literal(s) {
+                let Ok((ty, bits)) = number(s, want, n.span) else {
+                    return self.no("number", n);
+                };
+                return Ok(Val::new(ty, Src::K(bits)));
+            }
+            return match self.lookup(s) {
+                Some(Local::Val(v, mutable)) => {
+                    let mut v = v.clone();
+                    v.live = *mutable;
+                    Ok(v)
+                }
+                _ => self.no(*s, n),
+            };
+        }
+        let Ok((op, args)) = n.call() else {
+            return self.no("form", n);
+        };
+        if let Some(&j) = self.symbols.get(op) {
+            return self.call(j, args);
+        }
+        match want {
+            Some(Ty::Unit) if matches!(op, "copy" | "slot") => {
+                self.expr(n, None)?;
+                return Ok(Val::unit());
+            }
+            Some(ty) if ty != Ty::Unit && self.leaves(n) => {
+                self.expr(n, Some(Ty::Unit))?;
+                let parts: Vec<_> = self.fresh(ty).iter().map(|_| Src::K(0)).collect();
+                return Ok(self.value(ty, &parts));
+            }
+            _ => {}
+        }
+        let at = n.span.start;
+        match (op, args) {
+            ("do", body) => return self.sequence(body, want),
+            ("if", [cond, yes, tail @ ..]) => {
+                let (other, end) = (self.label(), self.label());
+                self.when(cond, false, other)?;
+                let quiet = want == Some(Ty::Unit);
+                if let [no] = tail
+                    && self.leaves(yes)
+                    && !self.leaves(no)
+                {
+                    self.expr(yes, Some(Ty::Unit))?;
+                    self.mark(other);
+                    if quiet && idle(no) {
+                        return Ok(Val::unit());
+                    }
+                    return self.expr(no, want);
+                }
+                if let [no] = tail
+                    && quiet
+                    && idle(yes) != idle(no)
+                {
+                    if idle(yes) {
+                        self.jump(end);
+                        self.mark(other);
+                        self.expr(no, want)?;
+                    } else {
+                        self.expr(yes, want)?;
+                        self.mark(other);
+                    }
+                    self.mark(end);
+                    return Ok(Val::unit());
+                }
+                let a = self.expr(yes, want)?;
+                let regs = self.fresh(a.ty);
+                self.assign(&regs, &a);
+                if let [no] = tail {
+                    self.jump(end);
+                    self.mark(other);
+                    let b = self.typed(no, a.ty)?;
+                    self.assign(&regs, &b);
+                } else {
+                    self.mark(other);
+                }
+                self.mark(end);
+                let parts: Vec<_> = regs.into_iter().map(Src::R).collect();
+                return Ok(self.value(a.ty, &parts));
+            }
+            ("and" | "or" | "not", _) => {
+                let (d, end) = (self.reg(Ty::Bool), self.label());
+                self.set(d, Src::K(0));
+                self.when(n, false, end)?;
+                self.set(d, Src::K(1));
+                self.mark(end);
+                return Ok(Val::new(Ty::Bool, Src::R(d)));
+            }
+            (_, [a, b, rest @ ..]) if Bin::parse(op).is_some() => {
+                let op = Bin::parse(op).unwrap();
+                if !rest.is_empty()
+                    && (op.compares() || matches!(op, Bin::Div | Bin::Rem | Bin::Shl | Bin::Shr))
+                {
+                    return self.no("operands", n);
+                }
+                let mut v = self.binary(op, a, b, want)?;
+                for x in rest {
+                    v = self.combine(op, v, x)?;
+                }
+                return Ok(v);
+            }
+            (_, [a, b, rest @ ..]) if checked(op).is_some() => {
+                let base = checked(op).and_then(Bin::parse).unwrap();
+                let mut v = self.expr(a, want)?;
+                for x in std::iter::once(b).chain(rest) {
+                    v = self.exact(base, v, x)?;
+                }
+                return Ok(v);
+            }
+            ("cond", clauses) => return self.cond(clauses, want, n),
+            ("return", args) => {
+                let f = &self.functions[self.index];
+                let v = match args {
+                    [x] => {
+                        let v = self.typed(x, f.ret)?;
+                        self.returned(&v)
+                    }
+                    _ if f.script => vec![Src::K(0)],
+                    _ => Vec::new(),
+                };
+                self.ops.push(Op::Ret { v: v.into() });
+            }
+            ("exit", [x]) => {
+                let v = self.typed(x, I32)?.one;
+                self.ops.push(Op::Exit { v });
+            }
+            ("parse", [t, view]) => return self.parse(t, view, n),
+            ("sort", [a]) => {
+                let b = self.buffer(a)?;
+                self.host(Host::Sort(b.ty), &[b.base, b.len], []);
+            }
+            ("arg_count", []) => {
+                let [n] = self.host(Host::ArgCount, &[], [U64]);
+                return Ok(Val::new(U64, n));
+            }
+            (_, [place, x])
+                if (op == "set" || update(op).is_some())
+                    && matches!(place.call(), Ok(("get", [_, _]))) =>
+            {
+                let [a, i] = place.call().ok().unwrap().1 else {
+                    unreachable!()
+                };
+                let b = self.buffer(a)?;
+                let k = self.typed(i, U64)?;
+                let k = self.pin(k, std::slice::from_ref(x)).one;
+                self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
+                let v = match update(op).and_then(Bin::parse) {
+                    Some(op) => {
+                        let old = self.load(b.ty, b.base, k);
+                        self.combine(op, Val::new(b.ty, old), x)?
+                    }
+                    None => self.typed(x, b.ty)?,
+                };
+                self.store(b.ty, b.base, k, v.one);
+            }
+            ("slot" | "find", [d, key]) if !self.user(op) => {
+                let v = self.slot(d, key, op == "slot")?;
+                if op == "slot" {
+                    let none = Src::K(u64::MAX);
+                    self.guard(Bin::Ne, U64, v.one, none, "R_DICT", n.span.start);
+                }
+                return Ok(v);
+            }
+            (_, [id, x]) if op == "set" || update(op).is_some() => {
+                let Some(Local::Val(v, true)) =
+                    id.name().ok().and_then(|s| self.lookup(s)).cloned()
+                else {
+                    return self.no(op, id);
+                };
+                let new = match update(op).and_then(Bin::parse) {
+                    Some(op) => self.binary(op, id, x, Some(v.ty))?,
+                    None => self.typed(x, v.ty)?,
+                };
+                let regs: Vec<_> = v
+                    .parts()
+                    .map(|s| if let Src::R(r) = s { r } else { unreachable!() })
+                    .collect();
+                self.assign(&regs, &new);
+            }
+            ("while", [cond, body @ ..]) => {
+                let (next, stop) = (self.label(), self.label());
+                self.loops.push(Loop { stop, next });
+                // Repeat a short test at the end of the body. Copying a long
+                // one could double the code at every level of nesting.
+                let mut left = 24;
+                if short(cond, &mut left) {
+                    let top = self.label();
+                    self.when(cond, false, stop)?;
+                    self.mark(top);
+                    self.sequence(body, Some(Ty::Unit))?;
+                    self.mark(next);
+                    self.when(cond, true, top)?;
+                } else {
+                    self.mark(next);
+                    self.when(cond, false, stop)?;
+                    self.sequence(body, Some(Ty::Unit))?;
+                    self.jump(next);
+                }
+                self.loops.pop();
+                self.mark(stop);
+            }
+            ("for", [id, source, body @ ..]) if self.stream(source) || self.is_view(source) => {
+                self.each(id, std::slice::from_ref(source), |b| {
+                    b.sequence(body, Some(Ty::Unit)).map(|_| ())
+                })?;
+            }
+            ("for", [id, _, _, body @ ..]) => {
+                self.each(id, &args[1..3], |b| {
+                    b.sequence(body, Some(Ty::Unit)).map(|_| ())
+                })?;
+            }
+            ("for_u64", [id, a, body @ ..]) => {
+                let b = self.buffer(a)?;
+                self.guard(Bin::Ne, U64, b.len, Src::K(0), "R_BOUNDS", a.span.start);
+                let saved = self.active;
+                let e = self.digits(b.base, b.len, None, n)?;
+                self.scoped(id, e, |b| b.sequence(body, Some(Ty::Unit)).map(|_| ()))?;
+                self.active = saved;
+            }
+            ("break" | "continue", []) => {
+                let Some(l) = self.loops.last() else {
+                    return self.no(op, n);
+                };
+                let to = if op == "break" { l.stop } else { l.next };
+                self.jump(to);
+            }
+            ("assert", [x]) => {
+                let good = self.label();
+                self.when(x, true, good)?;
+                let trap = self.trap("R_ASSERT", at);
+                self.ops.push(Op::Trap { trap });
+                self.mark(good);
+            }
+            ("sum", [a]) if !self.stream(a) => {
+                let b = self.buffer(a)?;
+                return self.total(b);
+            }
+            ("sum", [a]) => {
+                let total = self.reg(U64);
+                self.set(total, Src::K(0));
+                let e = self.open(std::slice::from_ref(a))?;
+                let v = match &e.local {
+                    Local::Val(v, _) => v.clone(),
+                    Local::Buf(b) => self.total(*b)?,
+                    Local::Dict(_) => return self.no("dict", a),
+                };
+                self.add(total, v.one);
+                self.close(e);
+                let ty = if matches!(v.ty, Ty::I(_)) {
+                    Ty::I(64)
+                } else {
+                    U64
+                };
+                return Ok(Val::new(ty, Src::R(total)));
+            }
+            ("count", [id, source @ .., body]) if (1..=2).contains(&source.len()) => {
+                let total = self.reg(U64);
+                self.set(total, Src::K(0));
+                self.each(id, source, |b| {
+                    let v = b.typed(body, Ty::Bool)?;
+                    b.add(total, v.one);
+                    Ok(())
+                })?;
+                return Ok(Val::new(U64, Src::R(total)));
+            }
+            ("sum", [id, source @ .., body]) if (1..=2).contains(&source.len()) => {
+                // Zero has the same bits for integers and floats.
+                let total = self.reg(U64);
+                self.set(total, Src::K(0));
+                let mut ty = U64;
+                self.each(id, source, |b| {
+                    let mut v = b.expr(body, None)?;
+                    ty = match v.ty {
+                        Ty::F(_) => Ty::F(64),
+                        Ty::I(_) => Ty::I(64),
+                        Ty::U(_) => U64,
+                        _ => return b.no("sum", body),
+                    };
+                    if v.ty == Ty::F(32) {
+                        v.one = b.convert(v.ty, ty, v.one);
+                    }
+                    let a = Src::R(total);
+                    b.ops.push(Op::Bin {
+                        op: Bin::Add,
+                        ty,
+                        d: total,
+                        a,
+                        b: v.one,
+                    });
+                    Ok(())
+                })?;
+                self.m.regs[total as usize] = ty;
+                return Ok(Val::new(ty, Src::R(total)));
+            }
+            ("map" | "filter", [id, source, body]) => {
+                return self.transform(op == "filter", id, source, body);
+            }
+            ("len", [a]) if let Some(d) = self.as_dict(a) => {
+                return Ok(Val::new(U64, self.load(U64, d, Src::K(0))));
+            }
+            ("len", [a]) => {
+                let b = self.buffer(a)?;
+                return Ok(Val::new(U64, b.len));
+            }
+            ("get", [a, i]) => {
+                let b = self.buffer(a)?;
+                let k = self.word(i)?;
+                self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
+                let v = self.load(b.ty, b.base, k);
+                return Ok(Val::new(b.ty, v));
+            }
+            ("put", [a, i, x]) => {
+                let b = self.buffer(a)?;
+                let k = self.typed(i, U64)?;
+                let k = self.pin(k, std::slice::from_ref(x)).one;
+                self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
+                let v = self.typed(x, b.ty)?.one;
+                self.store(b.ty, b.base, k, v);
+            }
+            ("count_eq" | "find_eq", [a, x]) => {
+                let b = self.buffer(a)?;
+                let key = self.typed(x, b.ty)?.one;
+                return self.search(op == "count_eq", b, key);
+            }
+            ("popcnt" | "clz" | "ctz", [x]) => {
+                let v = self.expr(x, None)?;
+                let op = match op {
+                    "popcnt" => Un::Popcnt,
+                    "clz" => Un::Clz,
+                    _ => Un::Ctz,
+                };
+                return Ok(self.unary(op, v, U64));
+            }
+            ("neg" | "bitnot" | "-", [x]) => {
+                let v = self.expr(x, want)?;
+                let ty = v.ty;
+                let op = if op == "bitnot" { Un::Not } else { Un::Neg };
+                return Ok(self.unary(op, v, ty));
+            }
+            ("abs" | "sqrt", [x]) if !self.user(op) => {
+                let v = self.expr(x, if op == "sqrt" { root(want) } else { want })?;
+                let ty = v.ty;
+                let op = if op == "abs" { Un::Abs } else { Un::Sqrt };
+                return Ok(self.unary(op, v, ty));
+            }
+            (_, [x]) if Ty::parse(op).is_some_and(|t| t != Ty::Unit) => {
+                return self.cast(Ty::parse(op).unwrap(), x);
+            }
+            ("read", [a]) => {
+                let b = self.buffer(a)?;
+                let [n] = self.host(Host::Read, &[b.base, b.len], [U64]);
+                return Ok(Val::new(U64, n));
+            }
+            ("write", [a, tail @ ..]) => {
+                let b = self.buffer(a)?;
+                let mut n = b.len;
+                if let [k] = tail {
+                    n = self.word(k)?;
+                    self.guard(Bin::Le, U64, n, b.len, "R_BOUNDS", k.span.start);
+                }
+                self.host(Host::Write, &[Src::K(1), b.base, n], []);
+            }
+            ("flush", []) => {
+                self.host(Host::Flush, &[], []);
+            }
+            ("print", items) => self.print(1, items)?,
+            ("eprint", items) => self.print(2, items)?,
+            ("print_hex", [a]) => {
+                let b = self.buffer(a)?;
+                self.host(Host::Hex, &[b.base, b.len], []);
+            }
+            ("wipe", [a]) => {
+                let b = self.buffer(a)?;
+                self.host(Host::Zero, &[b.base, b.len], []);
+            }
+            ("copy", [a, x]) => {
+                let (a, b) = (self.buffer(a)?, self.buffer(x)?);
+                let trap = self.fault("R_BOUNDS".into());
+                self.ops.push(Op::Guard {
+                    op: Bin::Le,
+                    ty: U64,
+                    a: a.len,
+                    b: b.len,
+                    trap,
+                });
+                self.host(Host::Copy, &[a.base, a.len, b.base], []);
+                return Ok(Val::new(U64, a.len));
+            }
+            ("text_eq", [a, x]) => {
+                let (a, b) = (self.buffer(a)?, self.buffer(x)?);
+                let [same] = self.host(Host::Equal, &[a.base, a.len, b.base, b.len], [Ty::Bool]);
+                return Ok(Val::new(Ty::Bool, same));
+            }
+            ("utf8_len" | "utf8_valid", [a]) => {
+                let b = self.buffer(a)?;
+                let [n] = self.host(Host::Utf8, &[b.base, b.len], [U64]);
+                if op == "utf8_len" {
+                    return Ok(Val::new(U64, n));
+                }
+                let good = self.bin(Bin::Ne, U64, n, Src::K(u64::MAX));
+                return Ok(Val::new(Ty::Bool, good));
+            }
+            ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
+                return self.record(op, args, n);
+            }
+            _ => return self.no(op, n),
+        }
+        Ok(Val::unit())
+    }
+
+    fn unary(&mut self, op: Un, v: Val, to: Ty) -> Val {
+        let one = if let Src::K(a) = v.one {
+            Src::K(un(op, v.ty, a))
+        } else {
+            let d = self.reg(to);
+            self.ops.push(Op::Un {
+                op,
+                ty: v.ty,
+                d,
+                a: v.one,
+            });
+            Src::R(d)
+        };
+        Val::new(to, one)
+    }
+
+    fn binary(&mut self, op: Bin, a: &'a Node<'a>, b: &'a Node<'a>, want: Option<Ty>) -> R<Val> {
+        let x = self.expr(a, if op.compares() { None } else { want })?;
+        self.combine(op, x, b)
+    }
+    fn combine(&mut self, op: Bin, x: Val, b: &'a Node<'a>) -> R<Val> {
+        let x = self.pin(x, std::slice::from_ref(b));
+        let y = self.typed(b, x.ty)?.one;
+        let named = matches!(x.ty, Ty::Named(_));
+        let ty = if named { Ty::U(8) } else { x.ty };
+        let at = b.span.start;
+        if ty.integer() {
+            match op {
+                Bin::Div | Bin::Rem => {
+                    self.guard(Bin::Ne, ty, y, Src::K(0), "R_ZERO", at);
+                    if let Ty::I(bits) = ty {
+                        let low = (i64::MIN >> (64 - bits)) as u64;
+                        let safe = self.label();
+                        let possible = !matches!(y, Src::K(k) if k != u64::MAX)
+                            && !matches!(x.one, Src::K(k) if k != low);
+                        if possible {
+                            self.branch(Bin::Ne, ty, y, Src::K(u64::MAX), true, safe);
+                            self.guard(Bin::Ne, ty, x.one, Src::K(low), "R_DIV_OVERFLOW", at);
+                        }
+                        self.mark(safe);
+                    }
+                }
+                Bin::Shl | Bin::Shr => {
+                    self.guard(Bin::Lt, U64, y, Src::K(ty.bits().into()), "R_SHIFT", at);
+                }
+                _ => {}
+            }
+        }
+        // Do not fold an operation whose guard will certainly trap.
+        let out = if op.compares() { Ty::Bool } else { ty };
+        let r = self.bin(op, ty, x.one, y);
+        Ok(Val::new(if named { Ty::Bool } else { out }, r))
+    }
+
+    /// Add, subtract or multiply integers and trap if the result does not fit.
+    fn exact(&mut self, op: Bin, x: Val, b: &'a Node<'a>) -> R<Val> {
+        const CODE: &str = "R_OVERFLOW";
+        let x = self.pin(x, std::slice::from_ref(b));
+        let (ty, x) = (x.ty, x.one);
+        let y = self.typed(b, ty)?.one;
+        let at = b.span.start;
+        let signed = matches!(ty, Ty::I(_));
+        let bits = ty.bits();
+        let r = if op == Bin::Sub && !signed {
+            self.guard(Bin::Ge, ty, x, y, CODE, at);
+            self.bin(op, ty, x, y)
+        } else if op == Bin::Add && !signed {
+            let r = self.bin(op, ty, x, y);
+            self.guard(Bin::Ge, ty, r, y, CODE, at);
+            r
+        } else if bits < 64 {
+            // Both operands fit a 64-bit register, and so does the result.
+            let wide = if signed { I64 } else { U64 };
+            let r = self.bin(op, wide, x, y);
+            let high = if signed {
+                let low = (i64::MIN >> (64 - bits)) as u64;
+                self.guard(Bin::Ge, wide, r, Src::K(low), CODE, at);
+                !low
+            } else {
+                u64::MAX >> (64 - bits)
+            };
+            self.guard(Bin::Le, wide, r, Src::K(high), CODE, at);
+            r
+        } else if op != Bin::Mul {
+            // The sign of the result is wrong exactly on overflow.
+            let r = self.bin(op, ty, x, y);
+            let (p, q) = if op == Bin::Add { (r, y) } else { (y, x) };
+            let first = self.bin(Bin::Xor, ty, x, p);
+            let second = self.bin(Bin::Xor, ty, r, q);
+            let both = self.bin(Bin::And, ty, first, second);
+            self.guard(Bin::Ge, ty, both, Src::K(0), CODE, at);
+            r
+        } else {
+            self.product(ty, x, y, CODE, at)
+        };
+        Ok(Val::new(ty, r))
+    }
+
+    /// A 64-bit product that traps unless it fits.
+    fn product(&mut self, ty: Ty, x: Src, y: Src, code: &str, at: u32) -> Src {
+        let signed = ty == I64;
+        let (x, y) = if matches!(x, Src::K(_)) {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        if let Src::K(k) = y {
+            let limit = |v: i64| Src::K((v / k as i64) as u64);
+            match (k, signed) {
+                (0, _) => (),
+                (_, false) => self.guard(Bin::Le, ty, x, Src::K(u64::MAX / k), code, at),
+                (u64::MAX, _) => {
+                    self.guard(Bin::Ne, ty, x, Src::K(i64::MIN as u64), code, at);
+                }
+                _ => {
+                    let (low, high) = if k as i64 > 0 {
+                        (i64::MIN, i64::MAX)
+                    } else {
+                        (i64::MAX, i64::MIN)
+                    };
+                    self.guard(Bin::Ge, ty, x, limit(low), code, at);
+                    self.guard(Bin::Le, ty, x, limit(high), code, at);
+                }
+            }
+            return self.bin(Bin::Mul, ty, x, y);
+        }
+        let r = self.bin(Bin::Mul, ty, x, y);
+        let fine = self.label();
+        // Small operands are common and need no division.
+        let half = Src::K(1 << 31);
+        let (p, q) = if signed {
+            (
+                self.bin(Bin::Add, U64, x, half),
+                self.bin(Bin::Add, U64, y, half),
+            )
+        } else {
+            (x, y)
+        };
+        let both = self.bin(Bin::Or, U64, p, q);
+        let high = self.bin(Bin::Shr, U64, both, Src::K(32));
+        self.branch(Bin::Eq, U64, high, Src::K(0), true, fine);
+        self.branch(Bin::Eq, ty, y, Src::K(0), true, fine);
+        if signed {
+            let other = self.label();
+            self.branch(Bin::Ne, ty, y, Src::K(u64::MAX), true, other);
+            self.guard(Bin::Ne, ty, x, Src::K(i64::MIN as u64), code, at);
+            self.jump(fine);
+            self.mark(other);
+            let back = self.bin(Bin::Div, ty, r, y);
+            self.guard(Bin::Eq, ty, back, x, code, at);
+        } else {
+            let most = self.bin(Bin::Div, ty, Src::K(u64::MAX), y);
+            self.guard(Bin::Le, ty, x, most, code, at);
+        }
+        self.mark(fine);
+        r
+    }
+
+    fn cast(&mut self, to: Ty, x: &'a Node<'a>) -> R<Val> {
+        let v = self.expr(x, None)?;
+        let from = v.ty;
+        let at = x.span.start;
+        if let (Ty::F(bits), true) = (from, to.integer()) {
+            let signed = matches!(to, Ty::I(_));
+            let top = 2f64.powi(i32::from(to.bits()) - i32::from(signed));
+            let low = if signed { -top } else { 0.0 };
+            let k = |f: f64| {
+                Src::K(if bits == 64 {
+                    f.to_bits()
+                } else {
+                    (f as f32).to_bits().into()
+                })
+            };
+            self.guard(Bin::Ge, from, v.one, k(low), "R_CAST", at);
+            self.guard(Bin::Lt, from, v.one, k(top), "R_CAST", at);
+        }
+        if (from, to) == (Ty::F(64), Ty::F(32)) {
+            // Infinity and NaN are representable, other large values are not.
+            let fine = self.label();
+            let minus = self.unary(Un::Neg, v.clone(), from).one;
+            let size = self.bin(Bin::Max, from, v.one, minus);
+            let k = |f: f64| Src::K(f.to_bits());
+            self.branch(Bin::Le, from, size, k(f32::MAX.into()), true, fine);
+            self.branch(Bin::Ne, from, size, size, true, fine);
+            self.guard(Bin::Eq, from, size, k(f64::INFINITY), "R_CAST", at);
+            self.mark(fine);
+        }
+        Ok(Val::new(to, self.convert(from, to, v.one)))
+    }
+    fn convert(&mut self, from: Ty, to: Ty, a: Src) -> Src {
+        if let Src::K(a) = a {
+            return Src::K(cast(from, to, a));
+        }
+        let d = self.reg(to);
+        self.ops.push(Op::Cast { from, to, d, a });
+        Src::R(d)
+    }
+
+    fn call(&mut self, j: usize, args: &'a [Node<'a>]) -> R<Val> {
+        let f = &self.functions[j];
+        let mut out = Vec::new();
+        for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
+            if p.mode == Mode::Value {
+                let v = self.typed(a, p.ty)?;
+                let v = self.pin(v, &args[i + 1..]);
+                out.extend(v.parts());
+            } else {
+                let b = self.buffer(a)?;
+                out.extend([b.base, b.len]);
+            }
+        }
+        self.signature(j);
+        let d = self.fresh(f.ret);
+        self.ops.push(Op::Call {
+            f: j as u32,
+            args: out.into(),
+            d: d.clone().into(),
+        });
+        let parts: Vec<_> = d.into_iter().map(Src::R).collect();
+        Ok(self.value(f.ret, &parts))
+    }
+
+    // Loops.
+    fn stream(&self, n: &Node) -> bool {
+        matches!(n.call(), Ok((op @ ("ints" | "chunks" | "lines" | "words"), _)) if !self.user(op))
+    }
+    fn add(&mut self, total: Reg, v: Src) {
+        self.ops.push(Op::Bin {
+            op: Bin::Add,
+            ty: U64,
+            d: total,
+            a: Src::R(total),
+            b: v,
+        });
+    }
+    fn state(&mut self, n: &Node) -> R<Src> {
+        let state = self.storage(STATE, false, n)?;
+        self.host(Host::Zero, &[state, Src::K(STATE)], []);
+        Ok(state)
+    }
+    fn digits(&mut self, buffer: Src, cap: Src, checked: Option<Ty>, n: &Node) -> R<Each> {
+        let state = self.state(n)?;
+        let (next, stop) = (self.label(), self.label());
+        self.mark(next);
+        let ty = checked.unwrap_or(U64);
+        let [status, v] = self.host(Host::Digits(checked), &[state, buffer, cap], [U64, ty]);
+        self.guard(Bin::Ne, U64, status, Src::K(2), "R_DECIMAL", n.span.start);
+        self.branch(Bin::Eq, U64, status, Src::K(0), true, stop);
+        Ok(Each {
+            local: Local::Val(Val::new(ty, v), false),
+            next,
+            stop,
+            range: None,
+        })
+    }
+    fn indexed(&mut self, lo: Src, hi: Src) -> Each {
+        let i = self.reg(U64);
+        self.set(i, lo);
+        let (top, next, stop) = (self.label(), self.label(), self.label());
+        self.branch(Bin::Lt, U64, lo, hi, false, stop);
+        self.mark(top);
+        Each {
+            local: Local::Val(Val::new(U64, Src::R(i)), false),
+            next,
+            stop,
+            range: Some((i, hi, top)),
+        }
+    }
+    fn open(&mut self, source: &'a [Node<'a>]) -> R<Each> {
+        match source {
+            [n] if self.stream(n) => {
+                let (op, args) = n.call().ok().unwrap();
+                let ty = args
+                    .first()
+                    .filter(|_| op == "ints")
+                    .and_then(|t| Ty::at(t).ok());
+                let cap = match &args[usize::from(ty.is_some())..] {
+                    [] => match op {
+                        "ints" | "chunks" => 65536,
+                        _ => LONGEST,
+                    },
+                    [k] => match self.constant(k) {
+                        Some(k) => k,
+                        None => return self.no(op, n),
+                    },
+                    _ => return self.no(op, n),
+                };
+                let text = matches!(op, "lines" | "words");
+                let (limit, cap) = (cap, room(op, cap));
+                let p = self.storage(cap, false, n)?;
+                if op == "ints" {
+                    return self.digits(p, Src::K(cap), ty, n);
+                }
+                if text {
+                    let state = self.state(n)?;
+                    let (next, stop) = (self.label(), self.label());
+                    self.mark(next);
+                    let (h, code) = if op == "lines" {
+                        (Host::Line, "R_LINE")
+                    } else {
+                        (Host::Word, "R_WORD")
+                    };
+                    let [status, base, len] =
+                        self.host(h, &[state, p, Src::K(cap), Src::K(limit)], [U64; 3]);
+                    self.guard(Bin::Ne, U64, status, Src::K(2), code, n.span.start);
+                    self.branch(Bin::Eq, U64, status, Src::K(0), true, stop);
+                    return Ok(Each {
+                        local: Local::Buf(View {
+                            ty: Ty::U(8),
+                            base,
+                            len,
+                        }),
+                        next,
+                        stop,
+                        range: None,
+                    });
+                }
+                let (next, stop) = (self.label(), self.label());
+                self.mark(next);
+                let [len] = self.host(Host::Read, &[p, Src::K(cap)], [U64]);
+                self.branch(Bin::Eq, U64, len, Src::K(0), true, stop);
+                Ok(Each {
+                    local: Local::Buf(View {
+                        ty: Ty::U(8),
+                        base: p,
+                        len,
+                    }),
+                    next,
+                    stop,
+                    range: None,
+                })
+            }
+            [n] => {
+                let b = self.buffer(n)?;
+                let mut e = self.indexed(Src::K(0), b.len);
+                let Local::Val(i, _) = &e.local else {
+                    unreachable!()
+                };
+                let v = self.load(b.ty, b.base, i.one);
+                e.local = Local::Val(Val::new(b.ty, v), false);
+                Ok(e)
+            }
+            [lo, hi] => {
+                let a = self.typed(lo, U64)?;
+                let a = self.pin(a, std::slice::from_ref(hi)).one;
+                let z = self.typed(hi, U64)?;
+                // The body can assign to a variable used as the limit.
+                let z = if z.live { self.copy(&z).one } else { z.one };
+                Ok(self.indexed(a, z))
+            }
+            _ => unreachable!(),
+        }
+    }
+    fn close(&mut self, e: Each) {
+        if let Some((i, hi, top)) = e.range {
+            self.mark(e.next);
+            self.add(i, Src::K(1));
+            self.branch(Bin::Lt, U64, Src::R(i), hi, true, top);
+        } else {
+            self.jump(e.next);
+        }
+        self.mark(e.stop);
+    }
+    fn scoped(
+        &mut self,
+        id: &'a Node<'a>,
+        e: Each,
+        body: impl FnOnce(&mut Self) -> R<()>,
+    ) -> R<()> {
+        self.scopes.push(HashMap::default());
+        self.bind(id, e.local.clone())?;
+        self.loops.push(Loop {
+            stop: e.stop,
+            next: e.next,
+        });
+        body(self)?;
+        self.loops.pop();
+        self.scopes.pop();
+        self.close(e);
+        Ok(())
+    }
+    fn each(
+        &mut self,
+        id: &'a Node<'a>,
+        source: &'a [Node<'a>],
+        body: impl FnOnce(&mut Self) -> R<()>,
+    ) -> R<()> {
+        let saved = self.active;
+        let e = self.open(source)?;
+        self.scoped(id, e, body)?;
+        self.active = saved;
+        Ok(())
+    }
+
+    // Whole-buffer operations.
+    fn total(&mut self, b: View) -> R<Val> {
+        if b.ty.bits() == 8 && !matches!(b.ty, Ty::I(_)) {
+            let [n] = self.host(Host::Sum8, &[b.base, b.len], [U64]);
+            return Ok(Val::new(U64, n));
+        }
+        let ty = match b.ty {
+            Ty::F(_) => Ty::F(64),
+            Ty::I(_) => Ty::I(64),
+            _ => U64,
+        };
+        let total = self.reg(ty);
+        self.set(total, Src::K(0));
+        let e = self.indexed(Src::K(0), b.len);
+        let Local::Val(i, _) = &e.local else {
+            unreachable!()
+        };
+        let mut v = self.load(b.ty, b.base, i.one);
+        if b.ty == Ty::F(32) {
+            v = self.convert(b.ty, ty, v);
+        }
+        self.ops.push(Op::Bin {
+            op: Bin::Add,
+            ty,
+            d: total,
+            a: Src::R(total),
+            b: v,
+        });
+        self.close(e);
+        Ok(Val::new(ty, Src::R(total)))
+    }
+    fn search(&mut self, count: bool, b: View, key: Src) -> R<Val> {
+        if b.ty.bits() == 8 {
+            let h = if count { Host::Count8 } else { Host::Find8 };
+            let [n] = self.host(h, &[b.base, b.len, key], [U64]);
+            return Ok(Val::new(U64, n));
+        }
+        let total = self.reg(U64);
+        self.set(total, Src::K(0));
+        let e = self.indexed(Src::K(0), b.len);
+        let Local::Val(i, _) = &e.local else {
+            unreachable!()
+        };
+        let i = i.one;
+        let v = self.load(b.ty, b.base, i);
+        if count {
+            let hit = self.bin(Bin::Eq, b.ty, v, key);
+            self.add(total, hit);
+            self.close(e);
+        } else {
+            self.set(total, i);
+            let found = self.label();
+            self.branch(Bin::Eq, b.ty, v, key, true, found);
+            self.close(e);
+            self.set(total, b.len);
+            self.mark(found);
+        }
+        Ok(Val::new(U64, Src::R(total)))
+    }
+    fn transform(
+        &mut self,
+        keep: bool,
+        id: &'a Node<'a>,
+        source: &'a Node<'a>,
+        body: &'a Node<'a>,
+    ) -> R<Val> {
+        let b = self.buffer(source)?;
+        let kept = self.reg(U64);
+        if keep {
+            self.set(kept, Src::K(0));
+        }
+        let mut e = self.indexed(Src::K(0), b.len);
+        let Local::Val(i, _) = &e.local else {
+            unreachable!()
+        };
+        let i = i.one;
+        let v = self.load(b.ty, b.base, i);
+        e.local = Local::Val(Val::new(b.ty, v), false);
+        let next = e.next;
+        self.scoped(id, e, |c| {
+            if keep {
+                c.when(body, false, next)?;
+                c.store(b.ty, b.base, Src::R(kept), v);
+                c.add(kept, Src::K(1));
+            } else {
+                let new = c.typed(body, b.ty)?.one;
+                c.store(b.ty, b.base, i, new);
+            }
+            Ok(())
+        })?;
+        Ok(if keep {
+            Val::new(U64, Src::R(kept))
+        } else {
+            Val::unit()
+        })
+    }
+
+    fn print(&mut self, fd: u64, items: &'a [Node<'a>]) -> R<()> {
+        // Evaluate every item before writing the first byte.
+        enum Item {
+            Text(Vec<u8>),
+            View(View),
+            Value(Val),
+            Fixed(Src, u64),
+        }
+        let mut out = Vec::new();
+        for (i, x) in items.iter().enumerate() {
+            let later = &items[i + 1..];
+            out.push(match (&x.form, x.call()) {
+                (Form::Text(s), _) => Item::Text(s.as_bytes().to_vec()),
+                (_, Ok(("fixed", [v, digits]))) if !self.user("fixed") => {
+                    let v = self.expr(v, None)?;
+                    let v = self.pin(v, later);
+                    let (true, Some(n)) = (v.ty.float(), self.constant(digits)) else {
+                        return self.no("fixed", x);
+                    };
+                    Item::Fixed(self.convert(v.ty, Ty::F(64), v.one), n)
+                }
+                _ if self.is_view(x) => Item::View(self.buffer(x)?),
+                _ => {
+                    let v = self.expr(x, None)?;
+                    Item::Value(self.pin(v, later))
+                }
+            });
+        }
+        let mut text = Vec::new();
+        let count = out.len();
+        for (i, item) in out.into_iter().enumerate() {
+            if let Item::Text(s) = item {
+                text.extend(s);
+                continue;
+            }
+            if !text.is_empty() {
+                self.output(fd, &std::mem::take(&mut text));
+            }
+            let (fd, end) = (Src::K(fd), i + 1 == count);
+            let last = Src::K(end.into());
+            match item {
+                Item::Text(_) => {}
+                Item::View(b) => {
+                    self.host(Host::PutS, &[fd, b.base, b.len, last], []);
+                }
+                Item::Fixed(v, digits) => {
+                    self.host(Host::PutFixed, &[fd, v, Src::K(digits), last], []);
+                }
+                Item::Value(v) => {
+                    let h = match v.ty {
+                        Ty::U(_) => Host::PutU,
+                        Ty::I(_) => Host::PutI,
+                        Ty::Bool => Host::PutB,
+                        Ty::F(_) => Host::PutF(v.ty),
+                        _ => return self.no("print", &items[i]),
+                    };
+                    self.host(h, &[fd, v.one, last], []);
+                }
+            }
+            if end {
+                return Ok(());
+            }
+        }
+        text.push(b'\n');
+        self.output(fd, &text);
+        Ok(())
+    }
+
+    fn cond(&mut self, clauses: &'a [Node<'a>], want: Option<Ty>, n: &Node) -> R<Val> {
+        let end = self.label();
+        let mut result: Option<(Ty, Vec<Reg>)> = None;
+        for clause in clauses {
+            let Ok([test, body @ ..]) = clause.list() else {
+                return self.no("cond", n);
+            };
+            let next = self.label();
+            if !test.is("else") {
+                self.when(test, false, next)?;
+            }
+            if want == Some(Ty::Unit) && matches!(body, [x] if idle(x)) {
+                // Nothing to do.
+            } else if body.last().is_some_and(|x| self.leaves(x)) {
+                self.sequence(body, Some(Ty::Unit))?;
+            } else {
+                let v = self.sequence(body, result.as_ref().map(|r| r.0).or(want))?;
+                if result.is_none() {
+                    result = Some((v.ty, self.fresh(v.ty)));
+                }
+                let (ty, regs) = result.as_ref().unwrap();
+                if *ty != v.ty {
+                    return self.no("type", n);
+                }
+                let regs = regs.clone();
+                self.assign(&regs, &v);
+            }
+            self.jump(end);
+            self.mark(next);
+        }
+        self.mark(end);
+        let Some((ty, regs)) = result else {
+            return Ok(Val::unit());
+        };
+        let parts: Vec<_> = regs.into_iter().map(Src::R).collect();
+        Ok(self.value(ty, &parts))
+    }
+
+    fn parse(&mut self, t: &'a Node<'a>, view: &'a Node<'a>, n: &Node) -> R<Val> {
+        let Ok(named) = self.records.at(t) else {
+            return self.no("parse", n);
+        };
+        let ty = match self.records.shape(named) {
+            Some(Shape::Result(inner)) => *inner,
+            _ => named,
+        };
+        let b = self.buffer(view)?;
+        let [code, bits] = self.host(Host::Parse(ty), &[b.base, b.len], [U64, ty]);
+        if named == ty {
+            self.guard(Bin::Eq, U64, code, Src::K(0), "R_PARSE", n.span.start);
+            return Ok(Val::new(ty, bits));
+        }
+        let good = self.bin(Bin::Eq, U64, code, Src::K(0));
+        Ok(self.value(named, &[good, bits, code]))
+    }
+
+    fn record(&mut self, op: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> R<Val> {
+        let named = |b: &Self, id: &Node| b.records.at(id).ok();
+        match (op, args) {
+            ("new", [name, values @ ..]) => {
+                let Some(t) = named(self, name) else {
+                    return self.no(op, n);
+                };
+                let mut parts = Vec::new();
+                for (i, (v, ty)) in values.iter().zip(self.types(t)).enumerate() {
+                    let v = self.typed(v, ty)?;
+                    parts.push(self.pin(v, &values[i + 1..]).one);
+                }
+                // A later field may assign to a variable read by an earlier one.
+                let v = self.value(t, &parts);
+                Ok(self.copy(&v))
+            }
+            ("variant", [name, key]) => {
+                let t = named(self, name);
+                let Some(Shape::Enum(tags)) = t.and_then(|t| self.records.shape(t)) else {
+                    return self.no(op, n);
+                };
+                let i = tags.iter().position(|s| key.is(s)).unwrap_or(0);
+                Ok(Val::new(t.unwrap(), Src::K(i as u64)))
+            }
+            ("ok" | "err", [name, x]) => {
+                let t = named(self, name);
+                let Some(Shape::Result(inner)) = t.and_then(|t| self.records.shape(t)) else {
+                    return self.no(op, n);
+                };
+                let good = op == "ok";
+                let v = self.typed(x, if good { *inner } else { U64 })?;
+                let v = if v.live { self.copy(&v) } else { v }.one;
+                let parts = if good {
+                    [Src::K(1), v, Src::K(0)]
+                } else {
+                    [Src::K(0), Src::K(0), v]
+                };
+                Ok(self.value(t.unwrap(), &parts))
+            }
+            ("field", [object, key]) => {
+                let v = self.expr(object, None)?;
+                let Some(Shape::Struct(fields)) = self.records.shape(v.ty) else {
+                    return self.no(op, n);
+                };
+                let i = fields.iter().position(|f| key.is(&f.0)).unwrap_or(0);
+                let mut out = Val::new(fields[i].1, v.parts().nth(i).unwrap());
+                out.live = v.live;
+                Ok(out)
+            }
+            ("is_ok" | "unwrap" | "error", [r]) => {
+                let v = self.expr(r, None)?;
+                let Some(Shape::Result(inner)) = self.records.shape(v.ty) else {
+                    return self.no(op, n);
+                };
+                let (inner, parts) = (*inner, v.parts().collect::<Vec<_>>());
+                let (ty, i) = match op {
+                    "is_ok" => (Ty::Bool, 0),
+                    "unwrap" => (inner, 1),
+                    _ => (U64, 2),
+                };
+                if i > 0 {
+                    let want = Src::K((i == 1).into());
+                    self.guard(Bin::Eq, Ty::Bool, parts[0], want, "R_RESULT", n.span.start);
+                }
+                let mut out = Val::new(ty, parts[i]);
+                out.live = v.live;
+                Ok(out)
+            }
+            _ => self.no(op, n),
+        }
+    }
+}

@@ -1,0 +1,22 @@
+(fn scale ((a (rw f32)) (factor f32)) void (!)
+  (for i 0 (len a)
+    (put a i (* (get a i) factor))))
+
+(fn sum ((a (ro f32))) f64 (!)
+  (var total 0.0)
+  (for i 0 (len a)
+    (set total (+ total (f64 (get a i)))))
+  total)
+
+(fn main () i32 (! out)
+  (buf data f32 128)
+  (for i 0 (len data) (put data i (f32 i)))
+  (scale data 0.5)
+  (print (sum data))
+  0)
+
+(test scale_exact
+  (buf samples f32 3)
+  (put samples 1 4.25)
+  (scale samples 2.0)
+  (== (sum samples) 8.5))

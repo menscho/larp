@@ -1,0 +1,71 @@
+[package]
+name = "larp-comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+memchr = "=2.8.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[[bin]]
+name = "steps"
+path = "steps.rs"
+
+[[bin]]
+name = "lines"
+path = "lines.rs"
+
+[[bin]]
+name = "lines_fast"
+path = "lines_fast.rs"
+
+[[bin]]
+name = "sieve"
+path = "sieve.rs"
+
+[[bin]]
+name = "sum"
+path = "sum.rs"
+
+[[bin]]
+name = "steps_fast"
+path = "steps_fast.rs"
+
+[[bin]]
+name = "sieve_fast"
+path = "sieve_fast.rs"
+
+[[bin]]
+name = "sum_fast"
+path = "sum_fast.rs"
+
+[[bin]]
+name = "steps_batch"
+path = "steps_batch.rs"
+
+[[bin]]
+name = "sieve_words"
+path = "sieve_words.rs"
+
+[[bin]]
+name = "sum_simd"
+path = "sum_simd.rs"
+
+[[bin]]
+name = "sort"
+path = "sort.rs"
+
+[[bin]]
+name = "words"
+path = "words.rs"
+
+[[bin]]
+name = "words_fast"
+path = "words_fast.rs"

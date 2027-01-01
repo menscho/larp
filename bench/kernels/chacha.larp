@@ -1,0 +1,18 @@
+; The ChaCha20 block function, 500000 blocks. Rotations of 32-bit words.
+(fn rot ((v u32) (n u32)) u32 (!) (| (<< v n) (>> v (- (u32 32) n))))
+(fn quarter ((s (rw u32)) (a u64) (b u64) (c u64) (d u64)) void (!)
+  (+= (get s a) (get s b)) (put s d (rot (^ (get s d) (get s a)) 16))
+  (+= (get s c) (get s d)) (put s b (rot (^ (get s b) (get s c)) 12))
+  (+= (get s a) (get s b)) (put s d (rot (^ (get s d) (get s a)) 8))
+  (+= (get s c) (get s d)) (put s b (rot (^ (get s b) (get s c)) 7)))
+(buf key u32 16) (buf s u32 16)
+(for i 0 16 (put key i (* (u32 i) 0x01020305)))
+(var mix (u32 0))
+(for block 0 500000
+  (put key 12 (u32 block))
+  (for i 0 16 (put s i (get key i)))
+  (for round 0 10
+    (quarter s 0 4 8 12) (quarter s 1 5 9 13) (quarter s 2 6 10 14) (quarter s 3 7 11 15)
+    (quarter s 0 5 10 15) (quarter s 1 6 11 12) (quarter s 2 7 8 13) (quarter s 3 4 9 14))
+  (for i 0 16 (^= mix (+ (get s i) (get key i)))))
+(print mix)

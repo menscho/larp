@@ -1,0 +1,13 @@
+; Single message with a fresh, in-memory demo key.
+(buf key u8 32)
+(random_bytes key)
+(buf message u8 3)
+(put message 0 97) (put message 1 98) (put message 2 99)
+(buf packet u8 31)
+(aes_seal key message packet)
+(wipe message)
+(buf decoded u8 3)
+(assert (aes_open key packet decoded))
+(wipe key)
+(write decoded)
+(wipe decoded)

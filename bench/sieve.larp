@@ -1,0 +1,16 @@
+(fn count_primes ((limit u64)) u64 (!)
+  (buf composite bool 16777216)
+  (assert (<= limit (len composite)))
+  (var n 0)
+  (for p 2 limit
+    (if (get composite p) (continue))
+    (set n (+ n 1))
+    (var j (* p p))
+    (while (< j limit)
+      (put composite j true)
+      (set j (+ j p))))
+  n)
+
+(fn main () i32 (! out)
+  (print (count_primes 16777216))
+  0)

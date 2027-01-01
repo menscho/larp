@@ -1,0 +1,307 @@
+# Larp language reference
+
+Start with the [one-page card](card.md). Read [Using Larp](guide.md) for modules, named types, UTF-8, JSON, application services, workers, advanced UI, agent editing and cross-compilation.
+
+The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
+
+## Short programs
+
+```larp
+(fn sq ((x u64)) u64 (!) (* x x))
+(test nine (== (sq 3) 9))
+(print (sum x (ints) (sq x)))
+```
+
+Types, functions and tests may stand anywhere at the top level. The remaining statements run in order as the body of an implicit `main` with inferred effects and exit status zero. Their variables are not visible in functions. Each statement must return `void`, or be a `copy` or `slot` whose result is not needed. Use an explicit `main` instead when you need a custom exit status or effect limit. A file may use only one entry style.
+
+## Functions and effects
+
+```larp
+(fn twice ((x u64)) u64 (!) (* x 2))
+(fn show ((n u64)) void (! out) (print n))
+(fn main () i32 (show (twice 21)) 0)
+(test answer (== (twice 21) 42))
+```
+
+A parameter is a pair of name and type. Each body evaluates in order and returns its last form. All earlier forms must produce `void` or, like `copy` and `slot`, have a purpose besides their result. A call may refer to a function declared later. The entry point is `main` with no parameters and an `i32` result. Libraries can be checked or tested without an entry point. The entry point cannot be called. Direct and indirect recursion are rejected.
+
+The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault` and `task` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
+
+A test has no parameters, permits no external effects and returns `bool`. Tests are compiled into a separate executable in source order. False, a trap or an abnormal exit stops the run. The normal executable excludes tests and definitions reachable only through tests.
+
+## Values and evaluation
+
+```larp
+(let x 7)
+(var total (i32 0))
+(for i 0 x (set total (+ total (i32 i))))
+(print total)
+```
+
+`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
+
+| Form | Rule |
+| --- | --- |
+| `(if condition yes no)` | Condition is bool. Branches have the same type. A branch that ends with `return`, `exit`, `break` or `continue` fits any type, and a literal beside a statement does nothing |
+| `(if condition action)` | Action returns void |
+| `(cond (c1 body...) (c2 body...) (else body...))` | The first true clause. Without `else` it returns void |
+| `(for i start end body...)` | Evaluate u64 bounds once and visit start up to but excluding end |
+| `(for x b body...)` | Visit the elements of a buffer or view in order |
+| `(for x (ints i64) body...)` | Visit decimal values from stdin |
+| `(for line (lines) body...)` and `(for w (words) body...)` | Visit read-only views of text from stdin |
+| `(for b (chunks) body...)` | Visit read-only byte buffers from stdin |
+| `(for_u64 x scratch body...)` | Bind one unsigned decimal value per iteration until EOF |
+| `(while condition body...)` | Reevaluate before each iteration |
+| `(break)` and `(continue)` | Target nearest active loop |
+| `(return value)` | Leave the function. Without a value in a void function |
+| `(exit status)` | End the program with an `i32` status after writing pending output |
+| `(assert condition)` | False triggers `R_ASSERT` |
+| `(do body...)` | Last value or void for an empty block |
+
+### Sums
+
+| Expression | Result |
+| --- | --- |
+| `(sum i 1 101 (* i i))` | Sum the squares of 1 through 100 |
+| `(sum (ints))` | Sum unsigned decimal values from stdin |
+| `(sum x (ints 1024) (* x x))` | Sum squared input values with 1 KiB of scratch |
+| `(sum (chunks))` | Sum raw byte values, including separators |
+| `(sum b (chunks) (count_eq b 10))` | Count LF bytes |
+| `(sum (slice b lo hi))` | Sum elements at indices from `lo` up to but excluding `hi` |
+
+Ranges evaluate both bounds once. A mapped sum binds its item exactly as `for` does and adds one number per iteration. Unsigned results add modulo 2⁶⁴ in `u64`, signed ones in `i64` and floats in `f64`. Use `do` for multiple steps. `continue` skips the current contribution and `break` returns the accumulated value. Empty sums return zero.
+
+Buffer sums take a name or slice. Unsigned elements and Boolean true counts produce `u64`. Signed sums wrap at `i64` width. Floating-point inputs accumulate in order in `f64`. In speed builds, byte sums can use SSE2, AVX2 or AVX-512BW as allowed by the target. The compiler also recognizes `(for i 0 (len b) (+= n (u64 (get b i))))` over `u8` with a mutable `u64` total. The report counts these sites in `byte_sum_ops`.
+
+### Independent sums
+
+The speed backend recognizes some loops of the form `(for i lo hi (set total (+ total (f i))))`, the equivalent `+=` update and `(sum i lo hi (f i))`. The accumulator and the input and result of `f` must be `u64`. A candidate function has a short setup, a single `while` loop and a final scalar binding. The compiler excludes calls, I/O, buffers, nested loops, `do` blocks and explicit loop exits from this optimization.
+
+The generated program can advance five independent calls at a time on one thread. A group contributes to the sum only after all its calls finish. If a runtime check fails, the program retries the group in order, preserving the original error location. Remaining iterations run one at a time. `--opt size` uses the ordinary loop throughout. The JSON field `batch_ops` counts eligible sites in reachable functions. The [Collatz example](../bench/steps_fast.larp) demonstrates the pattern.
+
+## Numbers
+
+The integer types are `u8`, `u16`, `u32`, `u64` and their signed `i` counterparts. The float types are `f32` and `f64`. Literals default to `u64` for nonnegative integers, `i64` for negative integers, and `f64` for decimals with a point or exponent. Hexadecimal integers use `0x` and have no sign. `'a'` is the ASCII code of a character, a `u8` by default. An expected numeric type can determine a literal's type, for example in a function argument or assignment. A binary operation checks its right operand against its left operand. Use `(i32 x)` or another type name for an explicit conversion.
+
+| Operands | Forms |
+| --- | --- |
+| Same numeric type | `+` `-` `*` `/` `min` `max`, unary `neg` |
+| Same integer type | `%` `&` `\|` `^` `<<` `>>`, unary `bitnot` |
+| Same numeric type or bool | `==` `!=` |
+| Same numeric type | `<` `>` `<=` `>=` |
+| Booleans | `and` `or`, unary `not` |
+| Two or more operands | `+` `-` `*` `&` `\|` `^` `min` `max` `and` `or` |
+| Any integer | `popcnt`, `clz` and `ctz` return a `u64` count |
+
+`popcnt` counts set bits. `clz` and `ctz` count leading and trailing zero bits. All three use the exact width of the argument, including for signed values. On zero both zero-count operations return that width. For example, `(clz (u8 1))` returns 7 and `(popcnt (i8 -1))` returns 8.
+
+Integer addition, subtraction, multiplication and negation wrap at the operand width. Integer casts keep the low bits with two's-complement interpretation. Integer division truncates toward zero. Remainder follows the dividend's sign. Both trap on zero divisors and signed minimum with −1. Shift counts outside the bit width trap. Signed right shift is arithmetic on the supported backend.
+
+`(+! a b)`, `(-! a b)` and `(*! a b)` are the checked versions for integers. If a result does not fit the type, the program traps with `R_OVERFLOW` at the right operand. They take several operands like `+`, and `(set total (+! total x))` is a checked update.
+
+Casts to bool compare with zero. A float converted to an integer must fall within the half-open interval from the destination minimum to one past the maximum before truncation. NaN and infinity trap on conversion to integer. Narrowing a finite `f64` outside the `f32` range also traps, infinity and NaN pass. Floats use host operations with contraction disabled. A literal is rounded once, to the type it takes.
+
+`(abs x)` takes a signed integer or a float. The minimum of a signed type stays itself, as with `neg`. `(sqrt x)` takes a float and is correctly rounded. A negative operand gives NaN.
+
+`min` and `max` return the other operand if one is NaN and order −0 below +0, so their result does not depend on the order of the operands. A printed float is the shortest text that reads back as the same value. NaN prints as `nan`. `(fixed x 2)` as a print item shows 0 to 17 decimals, rounded half to even from the exact value.
+
+## Fixed memory and slices
+
+```larp
+(fn mark ((bytes (rw u8))) void (!)
+  (for i 0 (len bytes) (put bytes i 1)))
+(test alias
+  (buf bytes u8 4)
+  (mark (slice bytes 1 3))
+  (and (== (get bytes 1) 1) (== (get bytes 3) 0)))
+```
+
+`(buf name T count)` declares a zero-initialized, fixed-size array of scalars. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
+
+`(len b)` yields a `u64` length. `(get b i)` reads a scalar. `(put b i x)` writes one, after checking the index and then evaluating `x`. `(+= (get b i) x)` and the other updates change an element in place. They evaluate `b` and `i` once, check the index, read the old value and then evaluate `x`. The index is `u64` and must be less than the length. A slice `(slice b start end)` borrows the half-open range satisfying `0 <= start <= end <= len`. Checks known to fail for literal indices on fixed buffers are diagnosed during checking. Other accesses are guarded at runtime. Zero-length slices are valid.
+
+A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutation. A writable argument must be the sole reference to its underlying buffer for that call. This conservative rule applies even to disjoint slices of one buffer. Borrowed buffers cannot be stored, copied as scalar values or returned. Use a name or an inline slice wherever a buffer operand is required.
+
+`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero. The compiler counts Boolean bits directly and can use hardware vector instructions for byte buffers with `--native`. It also recognizes simple full-range byte counts such as `(for i 0 (len b) (set n (+ n (u64 (== (get b i) 10)))))`. A check report includes the logical number of packed Boolean slots and the number of byte count operations as `packed_bool_elements` and `byte_count_ops`.
+
+Two loop patterns can operate on packed flags. A `for` loop starting with `(if (get flags i) (continue))` or its negation can skip consecutive rejected elements. It rereads flags after each body execution so later mutations remain visible. A loop such as `(while (< j end) (put flags j true) (set j (+ j step)))` can fill regularly spaced flags using a repeating 64-bit mask for small strides or eight independent byte writes for larger strides. The compiler retains ordinary checked operations for the remaining elements. Both optimizations preserve the original loop counter.
+
+`--max-bytes` limits the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 and 2,147,483,647 bytes of declared buffers.
+
+`buffer_bytes` includes private stream scratch. `storage_bytes` reports the static payload after reuse, and `reused_bytes` is the difference. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Each pool uses one physical element type. Packed flags share the `u8` pool. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude alignment and other process memory.
+
+```larp
+(buf b u8 1024) (put b 0 7)
+(buf a u8 1024) (assert (== (get a 0) 0))
+```
+
+This program passes `--max-storage 1024`. The same program fails `--max-bytes 1024` because the declarations total 2048 bytes.
+
+## Keys
+
+```larp
+(dict d 50000)
+(buf n u64 50000)
+(for w (words) (+= (get n (slot d w)) 1))
+(for i 0 (len d) (print (key d i) " " (get n i)))
+```
+
+`(dict name keys bytes)` declares an empty table of at most `keys` distinct keys with at most `bytes` in total. Both are positive integer literals. The byte count defaults to 16 per key. A dict follows the scope, lifetime and budget rules of a buffer. It cannot be passed to a function.
+
+Each key gets the next position, beginning at 0. Values live in ordinary buffers at the same position, so one dict can serve any number of columns of any type, and a loop over positions visits keys in the order of their first use.
+
+| Form | Result |
+| --- | --- |
+| `(slot d key)` | The position of a key. A new key is added. A full table traps with `R_DICT` |
+| `(find d key)` | The position, or `(len d)` if the key is missing |
+| `(key d i)` | A read-only byte view of the key at a position |
+| `(len d)` | The number of keys |
+
+A key is a text, a `u8` view or an integer. An integer counts as its 64-bit value in eight little-endian bytes, so `(i8 -1)` and `-1` are the same key and `1` differs from `"1"`. Keys cannot be removed. The hash has no secret seed. An attacker who controls the keys can make lookups slow, never wrong.
+
+To list keys by value, sort numbers that hold both parts: `(put order i (| (<< (get n i) 32) i))`.
+
+## Counting, searching and transforming
+
+```larp
+(print (count ms (ints) (>= ms 200)))
+```
+
+`count` accepts a buffer, a stream, or a start and exclusive end, followed by a Boolean predicate. The binding is the current element, number, chunk or range index. The result is a `u64` count of true results. Empty inputs produce zero. A chunk counts as one item. For a count of individual bytes in a stream, use `(sum b (chunks) (count_eq b 10))`.
+
+`(find_eq b value)` evaluates the buffer and value once. It returns the first matching zero-based index as `u64`, or `(len b)` if the value is absent. Indices are relative to the selected slice. Floating-point comparisons use ordinary equality. For byte buffers, speed builds can use SSE2 on x64 and wider instructions with `--native`. A recognized first-match loop also uses this search and leaves its existing destination unchanged on a miss.
+
+```larp
+(buf bytes u8 256)
+(let n (read bytes))
+(let end (find_eq (slice bytes 0 n) 10))
+(let kept (filter c (slice bytes 0 end) (!= c 13)))
+(map c (slice bytes 0 kept) (if (and (>= c 97) (<= c 122)) (- c 32) c))
+(write bytes kept)
+```
+
+`map` replaces each element of a writable buffer or slice with an expression of the same type. `filter` moves selected values to the beginning in order and returns the length of the compacted prefix. Use that prefix, since the tail can still contain old data. The original buffer length stays fixed. Both visit in index order, snapshot the current element and evaluate the expression once per visited item. Explicit mutations inside an expression can affect later iterations. `continue` skips a contribution or write. `break` stops the operation and retains the partial result. The [streaming filter](../examples/filter.larp) illustrates processing more than one read.
+
+`(sort b)` orders a buffer or slice of any scalar type in place, ascending. NaN comes last and −0 before +0.
+
+## Parsing text
+
+```larp
+(result Num i64)
+(for w (words)
+  (let r (parse Num w))
+  (if (is_ok r) (print (unwrap r)) (eprint w " failed with " (error r))))
+```
+
+`(parse T view)` reads the whole view as a number of type `T` and traps with `R_PARSE` if it cannot. `(parse Name view)` with a declared result type returns error 1 for malformed text and 2 for a value outside the type. Integers are decimal digits with an optional minus sign for signed types. Floats also take a fraction and an exponent and round once.
+
+Two forms take a text apart without copying it. Both count from 0, return a read-only view and give an empty view past the end.
+
+| Form | Result |
+| --- | --- |
+| `(word text i)` | The i-th word. Words are separated by runs of spaces, tabs, CRs and LFs |
+| `(part text ',' i)` | The i-th piece between single separator bytes. Pieces can be empty. There is no quoting |
+
+```larp
+(dict d 1000) (buf sum i64 1000)
+(for line (lines)
+  (assert (and (> (len (word line 1)) 0) (== (len (word line 2)) 0)))
+  (+= (get sum (slot d (word line 0))) (parse i64 (word line 1))))
+(for i 0 (len d) (print (key d i) " " (get sum i)))
+```
+
+Each call searches from the start of the text, so a loop over very many pieces of one text is slow. Use `(words)` or `(ints)` for long input.
+
+`(arg_count)` and `(arg i)` give the program arguments as read-only UTF-8 views. They have the `args` effect.
+
+## Cryptography
+
+Windows 10 and later provide the [CNG algorithm handles](https://learn.microsoft.com/en-us/windows/win32/seccng/cng-algorithm-pseudo-handles) used here. Every operand marked as bytes accepts a `u8` buffer or slice. No input is implicitly decoded from hex. Provider errors trap with `R_CRYPTO`. API-internal memory belongs to Windows and is outside the static buffer report.
+
+```larp
+(buf digest u8 32)
+(sha256 (chunks 8192) digest)
+(print_hex digest)
+```
+
+- `(sha256 data dst)` and `(hmac_sha256 key data dst)` write exactly 32 bytes to a separate writable buffer. Data can be bytes, a JSON string encoded as UTF-8 without a terminator, or `(chunks [capacity])`. The latter consumes stdin to EOF for one digest and requires `in`. HMAC keys are byte buffers. An output cannot share a root with any input, even via disjoint slices. [BCryptHash](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcrypthash) handles one-shot inputs. [BCryptHashData](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcrypthashdata) accepts consecutive chunks.
+- `(random_bytes dst)` fills a writable byte view using the [Windows system RNG](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom). It requires `random`. `(print_hex bytes)` writes lowercase hexadecimal and LF with the `out` effect.
+- `(wipe bytes)` overwrites the selected writable bytes with zeros using volatile writes. Other copies, registers, UI text, OS buffers and previously printed output are outside its scope.
+
+### Authenticated messages
+
+```larp
+(buf key u8 32)
+(random_bytes key)
+(buf msg u8 3)
+(put msg 0 97) (put msg 1 98) (put msg 2 99)
+(buf packet u8 31)
+(aes_seal key msg packet)
+(wipe msg)
+(buf decoded u8 3)
+(if (aes_open key packet decoded) (write decoded))
+(wipe decoded)
+(wipe key)
+```
+
+`(aes_seal key plaintext [aad] packet)` uses Windows AES-256-GCM and requires `random`. Each call obtains a fresh 12-byte random nonce. The exact output format is `nonce || ciphertext || 16-byte authentication tag`. The optional associated-data buffer is authenticated separately and must be supplied again when opening. It is absent from the packet. This is a one-message API. The destination length is exactly the plaintext length plus 28 bytes.
+
+`(aes_open key packet [aad] plaintext)` returns `true` only on successful authentication. On an authentication mismatch it clears the output and returns `false`. Check the result before using the plaintext. Length errors are separate and cause `E_LENGTH` or `R_BOUNDS`. The key must be 32 bytes. Both the key and the writable destination must have roots separate from each other and the other operands. Slices of length zero are valid for empty payloads. Encryption and decryption call [BCryptEncrypt](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptencrypt) and [BCryptDecrypt](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptdecrypt).
+
+The example key is temporary. Real applications need independent key storage, rotation and a per-key usage limit appropriate to randomly generated nonces. Never reuse a nonce under a key. See [Microsoft's guidance](https://learn.microsoft.com/en-us/windows/win32/secbp/best-practices-for-the-security-apis). Larp supplies no password derivation, replay protection or transport protocol. The new bindings are experimental and have had interoperability testing only.
+
+## Native windows
+
+A `window` runs one Windows dialog until closed. The compiler generates a static UTF-16 dialog template and the OS creates the controls. The `ui` effect is inferred through calls. A program with UI and no `in` or `out` effects uses the Windows GUI subsystem. Standard stream effects keep a console. UI builds use Windows 10 version 1703 or later for [per-monitor DPI awareness](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocessdpiawarenesscontext). Default speed builds include a [visual styles manifest](https://learn.microsoft.com/en-us/windows/win32/controls/cookbook-overview). Size builds use classic controls.
+
+```larp
+(var done 0)
+(window "Tasks"
+  (label title "Completed tasks")
+  (output total "0")
+  (row (button add "&Add one") (button reset "&Reset"))
+  (on add (+= done 1) (show total done))
+  (on reset (set done 0) (show total done)))
+```
+
+A window needs a literal title and one or more controls. Each control takes a unique local identifier and a literal caption. `label` displays text, `input` is a single-line text edit, `output` is a selectable read-only field and `button` triggers a handler. Put one to four controls in a `row` to split the width evenly. Other controls occupy their own row. The fixed layout supports at most 64 controls and 65,534 bytes of template data. Choose a number of rows and caption lengths that fit the target display.
+
+- Each button needs one `(on button actions...)` handler. An optional `(on start actions...)` runs when the window opens. `start` is reserved as a control name. Handlers return void. They can mutate surrounding variables. A local buffer starts zeroed on every event. `(close)` requests closure after the current action. Escape and the title-bar close button also close the window.
+- `(show id value)` accepts a text literal, integer or Boolean. `(show_hex id bytes)` displays up to 128 bytes. Both target a label, output or button. `(read_text input dst)` writes UTF-8 to a writable byte buffer without a terminator, and returns the byte count as `u64`. Use `(slice dst 0 n)`. Empty input yields zero. Insufficient capacity traps with `R_BOUNDS`.
+- Text literals for controls are limited to 1,024 UTF-16 code units, with no NUL or leading U+FFFF. Input is limited to 1,024 UTF-16 units. A 3,072-byte buffer accommodates any valid text of that size. The [fingerprint example](../examples/fingerprint.larp) handles Unicode. The edit control retains its own copy.
+- The [event loop](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage) blocks when idle and uses [dialog keyboard navigation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-isdialogmessagew). All actions run on the same thread. Long computations can block input. A basic window runs alone. Use the 0.5 windows group for multiple simultaneous dialogs. `break` and `continue` cannot target loops outside the handler. GUI failures trap with `R_UI`. A GUI-only process can lack a standard error handle.
+
+## Streams and diagnostics
+
+`(read b)` reads up to the length of a writable byte buffer from standard input. It returns a `u64` byte count, with zero at EOF. Use a nonempty buffer for reading. A successful read may fill only a prefix. `(write b n)` writes exactly the first n bytes to standard output. `(write b)` writes the entire buffer or slice. `(print a b ...)` evaluates all items, then writes them without separators and ends the line with LF. An item is a scalar, a text, a `u8` view or `(fixed x digits)`. `eprint` writes to standard error. Text is UTF-8, including embedded NUL.
+
+`(ints)` and `(chunks)` are stream sources for `for`, `count` and `sum`. Each reserves one private buffer and consumes stdin until EOF or a loop exit. The optional positive literal sets the byte capacity, 65536 by default. A small one saves memory and costs more system calls. Each chunk exposes only the nonempty prefix actually read. It can be sliced or passed as `ro`. The loop cannot perform another input operation, even through a function call. `break` discards unread buffered input. The number syntax and traps are the same as for `for_u64`.
+
+```larp
+(for b (chunks 16384) (write b))
+```
+
+With a type, as in `(ints i64)`, each value must fit it, or the program traps with `R_DECIMAL`. Signed types accept a leading minus. Without a type, values wrap modulo 2⁶⁴.
+
+`(lines)` yields each line without its LF or CRLF, `(words)` each run of bytes between spaces, tabs, CRs and LFs. The view is valid until the next iteration. The optional literal is the longest item allowed, 1048576 bytes by default. A longer one traps with `R_LINE` or `R_WORD`. The limit also sets the size of the private buffer, which has at least 8192 bytes. Only the parts in use become resident.
+
+The explicit equivalent of `(print (sum (ints)))` lets a program provide its own scratch.
+
+```larp
+(fn main () i32 (! in out)
+  (buf input u8 8192)
+  (var sum 0)
+  (for_u64 x input (set sum (+ sum x)))
+  (print sum)
+  0)
+```
+
+`for_u64` reads ASCII decimal tokens separated by one or more spaces, tabs, CRs or LFs. Leading and trailing whitespace is allowed. Each immutable loop binding holds one `u64`. Values wrap modulo 2⁶⁴, even across reads. The last number can end at EOF. An invalid byte, including a sign, triggers `R_DECIMAL`. An empty scratch slice triggers `R_BOUNDS`.
+
+The loop requires the `in` effect and a writable `u8` buffer or slice. Its body cannot access the borrowed buffer or perform other input, even through function calls. `continue` skips to the next token. `break` discards the unread portion of the current chunk, so use `read` directly if later input must resume at an exact byte. `--opt size` favors a simpler scanner. On AVX2 hosts, `--native` speed builds can locate separators in 64-byte blocks and convert up to 16 digits in parallel. Invalid characters are reported only when consumed.
+
+`check` reports up to ten errors, at most one per function, each with a stable code and half-open byte offsets in the original UTF-8 file. An error in an imported file names that file. `usage` shows the form that was expected, `similar` a likely name and `fix` a replacement that the compiler has checked. Lines and byte columns start at one. File, CLI and project-wide errors may have the zero-length span `[0,0)`. Status is 0 for successful compiler commands, 1 for compilation or test failure and 2 for invalid command syntax. `run` forwards the child status.
+
+Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
+
+The [JSON contract](spec.json) documents the line protocol. `serve` accepts one request per line up to 26 MiB, replies in order and recovers after invalid input. `open` and `apply` edit one document, `run` evaluates a program, `validate` gives a pass/fail response, `check` adds resource and function reports and `compact` canonical source. See [Editing with an agent](guide.md#editing-with-an-agent). The server starts no processes, opens no files and runs programs only in its evaluator, with limits on steps, output and storage.

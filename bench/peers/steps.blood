@@ -1,0 +1,19 @@
+namespace peers.steps
+
+@overflow(wrap)
+fn steps(start: u64) -> u64 {
+    let x = start
+    let n: u64 = 0
+    while x > 1 {
+        x = if (x & 1) == 0 { x >> 1 } else { x * 3 + 1 }
+        n += 1
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for i in 1u64..1000001u64 { total += steps(i) }
+    std.sys.Stdio.write_out("$total\n")?
+}

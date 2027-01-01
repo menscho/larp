@@ -1,0 +1,7 @@
+(var n 0)
+(window "Larp Counter"
+  (label title "Completed tasks")
+  (output total "0")
+  (row (button add "&Add one") (button reset "&Reset"))
+  (on add (+= n 1) (show total n))
+  (on reset (set n 0) (show total n)))

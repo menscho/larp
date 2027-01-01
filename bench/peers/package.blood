@@ -1,0 +1,6 @@
+Package {
+    name: "peers"
+    version: "0.1.0"
+    ffi: Ffi {}
+    entry: "peers.steps.main"
+}

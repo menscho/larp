@@ -1,0 +1,4 @@
+(buf token u8 32)
+(random_bytes token)
+(print_hex token)
+(wipe token)

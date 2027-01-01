@@ -1,0 +1,9 @@
+(fn main () i32 (! in out)
+  (buf chunk u8 524288)
+  (var n 0)
+  (while true
+    (let used (read chunk))
+    (if (== used 0) (break))
+    (set n (+ n (count_eq (slice chunk 0 used) 10))))
+  (print n)
+  0)

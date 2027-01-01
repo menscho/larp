@@ -1,0 +1,26 @@
+{
+  "counter-speed": {
+    "exe_bytes": 3584,
+    "idle_cycles_500ms": 124320,
+    "peak_working_set_bytes": 11341824,
+    "peak_commit_bytes": 1675264
+  },
+  "counter-size": {
+    "exe_bytes": 3072,
+    "idle_cycles_500ms": 112110,
+    "peak_working_set_bytes": 11087872,
+    "peak_commit_bytes": 1605632
+  },
+  "fingerprint-speed": {
+    "exe_bytes": 5632,
+    "idle_cycles_500ms": 122840,
+    "peak_working_set_bytes": 11714560,
+    "peak_commit_bytes": 1687552
+  },
+  "fingerprint-size": {
+    "exe_bytes": 4096,
+    "idle_cycles_500ms": 175010,
+    "peak_working_set_bytes": 11350016,
+    "peak_commit_bytes": 1662976
+  }
+}

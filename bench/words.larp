@@ -1,0 +1,7 @@
+; Distinct words and the highest frequency, with room for 131072 words.
+(dict d 131072) (buf n u32 131072) (var top 0)
+(for w (words 64)
+  (let i (slot d w))
+  (+= (get n i) 1)
+  (set top (max top (u64 (get n i)))))
+(print (len d) " " top)

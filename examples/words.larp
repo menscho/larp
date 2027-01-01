@@ -1,0 +1,16 @@
+; The most frequent words on stdin, for up to 100000 distinct ones.
+; A number that holds the count above the reversed position sorts both at once.
+(fn rank ((count u64) (at u64)) u64 (!) (| (<< count 32) (- 0xffffffff at)))
+(fn place ((rank u64)) u64 (!) (- 0xffffffff (& rank 0xffffffff)))
+
+(test ties (and (> (rank 2 9) (rank 1 0)) (> (rank 2 0) (rank 2 1))))
+(test back (== (place (rank 7 123)) 123))
+
+(dict d 100000 1600000)
+(buf n u64 100000)
+(for w (words) (+= (get n (slot d w)) 1))
+(for i 0 (len d) (set (get n i) (rank (get n i) i)))
+(sort (slice n 0 (len d)))
+(for i 0 (min 10 (len d))
+  (let r (get n (- (len d) i 1)))
+  (print (key d (place r)) " " (>> r 32)))

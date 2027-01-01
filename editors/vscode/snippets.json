@@ -1,0 +1,152 @@
+{
+  "Sum decimal input": {
+    "prefix": "add",
+    "body": [
+      "(print (sum (ints)))"
+    ]
+  },
+  "Stream raw bytes": {
+    "prefix": "chunks",
+    "body": [
+      "(for ${1:b} (chunks) ${2:(write $1)})"
+    ]
+  },
+  "Sum a range": {
+    "prefix": "sum",
+    "body": [
+      "(sum ${1:i} ${2:0} ${3:100} ${4:(* $1 $1)})"
+    ]
+  },
+  "Native entry": {
+    "prefix": "main",
+    "body": [
+      "(fn main () i32 (! out)",
+      "  (print \"${1:larp}\")",
+      "  0)"
+    ]
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "(fn ${1:f} ((${2:x} ${3:u64})) $3 (!)",
+      "  ${4:$2})"
+    ]
+  },
+  "Test": {
+    "prefix": "test",
+    "body": [
+      "(test ${1:name} (== ${2:expression} ${3:expected}))"
+    ]
+  },
+  "Stream unsigned integers": {
+    "prefix": "for_u64",
+    "body": [
+      "(buf ${1:input} u8 ${2:8192})",
+      "(for_u64 ${3:x} $1",
+      "  ${4:(print $3)})"
+    ]
+  },
+  "Counted loop": {
+    "prefix": "for",
+    "body": [
+      "(for ${1:i} 0 (len ${2:data})",
+      "  ${3:(put $2 $1 0)})"
+    ]
+  },
+  "Count matching numbers": {
+    "prefix": "count",
+    "body": [
+      "(print (count ${1:x} (ints) (>= $1 ${2:200})))"
+    ]
+  },
+  "Search a buffer": {
+    "prefix": "find_eq",
+    "body": [
+      "(find_eq ${1:bytes} ${2:10})"
+    ]
+  },
+  "Transform in place": {
+    "prefix": "map",
+    "body": [
+      "(map ${1:x} ${2:data} ${3:(+ $1 1)})"
+    ]
+  },
+  "Keep a prefix": {
+    "prefix": "filter",
+    "body": [
+      "(let ${1:n} (filter ${2:x} ${3:data} ${4:(!= $2 0)}))"
+    ]
+  },
+  "Hash stdin": {
+    "prefix": "sha256",
+    "body": [
+      "(buf ${1:digest} u8 32)",
+      "(sha256 (chunks) $1)",
+      "(print_hex $1)"
+    ]
+  },
+  "Native counter": {
+    "prefix": "window",
+    "body": [
+      "(var n 0)",
+      "(window \"Larp Counter\"",
+      "  (label title \"Completed tasks\")",
+      "  (output total \"0\")",
+      "  (row (button add \"&Add one\") (button reset \"&Reset\"))",
+      "  (on add (+= n 1) (show total n))",
+      "  (on reset (set n 0) (show total n)))"
+    ]
+  },
+  "Resizable desktop app": {
+    "prefix": "app",
+    "body": [
+      "(app \"${1:Dashboard}\"",
+      "  (size 580 240)",
+      "  (theme dark)",
+      "  (label title \"${2:Memory}\")",
+      "  (meter ram (sys_ram))",
+      "  (button \"Exit\" (close))",
+      "  (every 1000 (refresh)))"
+    ]
+  },
+  "Typed result": {
+    "prefix": "result",
+    "body": [
+      "(result ${1:Outcome} ${2:u64})"
+    ]
+  },
+  "Named record": {
+    "prefix": "struct",
+    "body": [
+      "(struct ${1:Point} (x ${2:u64}) (y $2))"
+    ]
+  },
+  "Parallel sum": {
+    "prefix": "parallel_sum",
+    "body": [
+      "(parallel_sum ${1:work} ${2:0} ${3:1000} ${4:4})"
+    ]
+  },
+  "Count by key": {
+    "prefix": "dict",
+    "body": [
+      "(dict ${1:d} ${2:10000}) (buf ${3:n} u64 $2)",
+      "(for ${4:w} (words) (+= (get $3 (slot $1 $4)) 1))",
+      "(for ${5:i} 0 (len $1) (print (key $1 $5) \" \" (get $3 $5)))"
+    ]
+  },
+  "Read lines": {
+    "prefix": "lines",
+    "body": [
+      "(for ${1:line} (lines)",
+      "  ${2:(print $1)})"
+    ]
+  },
+  "Choose between conditions": {
+    "prefix": "cond",
+    "body": [
+      "(cond (${1:c} ${2:a})",
+      "      (else ${3:b}))"
+    ]
+  }
+}

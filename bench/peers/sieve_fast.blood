@@ -1,0 +1,26 @@
+namespace peers.sieve_fast
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let odd = Vec.filled(1048576, 0u8)
+    odd[0] = 1
+    let p: u64 = 3
+    while p * p < 16777216 {
+        let i = p >> 1
+        if (odd[i >> 3] & (1u8 << (i & 7).to_u8())) == 0 {
+            let j = (p * p) >> 1
+            while j < 8388608 {
+                odd[j >> 3] |= 1u8 << (j & 7).to_u8()
+                j += p
+            }
+        }
+        p += 2
+    }
+    let bytes = odd.view_of()
+    let crossed: u64 = 0
+    for i in 0u64..131072u64 {
+        crossed += std.bytes.load_u64_le(bytes, i * 8).popcount()
+    }
+    let total = 8388609u64 - crossed
+    std.sys.Stdio.write_out("$total\n")?
+}

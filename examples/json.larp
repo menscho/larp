@@ -1,0 +1,8 @@
+(let doc "{\"label\":\"Hello, \\u03bb\"}")
+(buf raw u8 256)
+(buf message u8 256)
+(let end (json_get doc "label" raw))
+(assert (<= end (len raw)))
+(let n (json_unquote (slice raw 0 end) message))
+(assert (<= n (len message)))
+(write message n)

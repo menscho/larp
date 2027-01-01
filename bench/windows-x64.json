@@ -1,0 +1,330 @@
+{
+  "cpu": "AMD Ryzen 5 7500F 6-Core Processor",
+  "os": "Windows-11-10.0.26300-SP0",
+  "rounds": 11,
+  "larp": "larp 0.1.0",
+  "zig": "0.16.0",
+  "config": "Zig cc -O3 -march=native, same C runtime and entry, 1 warmup per language, alternating order",
+  "cases": {
+    "steps": {
+      "source": "bench/steps.larp",
+      "expected": "131434424",
+      "input_bytes": 0,
+      "larp_buffer_bytes": 0,
+      "larp": {
+        "median": {
+          "cpu_ms": 93.75,
+          "cycles": 345562610,
+          "peak_working_set_bytes": 3391488,
+          "wall_ms": 100.5014,
+          "binary_bytes": 3072
+        },
+        "samples": [
+          {
+            "cpu_ms": 93.75,
+            "cycles": 350829190,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 102.0436
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 336763640,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 98.464
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 351771210,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 104.1084
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 363755140,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 105.1278
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 345562610,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 101.0139
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 328027570,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 95.0409
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 339649270,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 97.0914
+          },
+          {
+            "cpu_ms": 109.375,
+            "cycles": 350473250,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 100.5014
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 339299250,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 97.3303
+          },
+          {
+            "cpu_ms": 109.375,
+            "cycles": 353574590,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 100.6648
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 339750280,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 99.7031
+          }
+        ]
+      },
+      "c": {
+        "median": {
+          "cpu_ms": 93.75,
+          "cycles": 354009710,
+          "peak_working_set_bytes": 3391488,
+          "wall_ms": 102.2129,
+          "binary_bytes": 3072
+        },
+        "samples": [
+          {
+            "cpu_ms": 109.375,
+            "cycles": 369401340,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 109.0152
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 346410280,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 99.4813
+          },
+          {
+            "cpu_ms": 109.375,
+            "cycles": 354896600,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 103.9539
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 364290530,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 106.4675
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 356129070,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 103.8671
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 343296360,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 98.6679
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 343733330,
+            "peak_working_set_bytes": 3387392,
+            "wall_ms": 99.3909
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 342548960,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 99.7133
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 354009710,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 102.2129
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 358144090,
+            "peak_working_set_bytes": 3395584,
+            "wall_ms": 102.8917
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 345267720,
+            "peak_working_set_bytes": 3391488,
+            "wall_ms": 99.8584
+          }
+        ]
+      }
+    },
+    "lines": {
+      "source": "examples/lines.larp",
+      "expected": "1048576",
+      "input_bytes": 268435456,
+      "larp_buffer_bytes": 65536,
+      "larp": {
+        "median": {
+          "cpu_ms": 78.125,
+          "cycles": 255641140,
+          "peak_working_set_bytes": 3461120,
+          "wall_ms": 74.2182,
+          "binary_bytes": 3584
+        },
+        "samples": [
+          {
+            "cpu_ms": 78.125,
+            "cycles": 249879870,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 73.4703
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 259714840,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 76.9806
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 255641140,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 74.2182
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 199675680,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 60.5209
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 325945580,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 94.9974
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 198079870,
+            "peak_working_set_bytes": 3457024,
+            "wall_ms": 59.0838
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 275643710,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 80.3807
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 299843190,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 85.6357
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 327217270,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 93.7384
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 245041380,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 71.592
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 247050110,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 71.693
+          }
+        ]
+      },
+      "c": {
+        "median": {
+          "cpu_ms": 78.125,
+          "cycles": 259853590,
+          "peak_working_set_bytes": 3461120,
+          "wall_ms": 75.7362,
+          "binary_bytes": 3584
+        },
+        "samples": [
+          {
+            "cpu_ms": 62.5,
+            "cycles": 245194190,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 72.5531
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 248692540,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 73.8994
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 257912570,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 74.5911
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 222959410,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 64.8153
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 272158680,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 80.4154
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 321579210,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 93.0454
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 326369970,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 94.4297
+          },
+          {
+            "cpu_ms": 93.75,
+            "cycles": 302080210,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 88.8519
+          },
+          {
+            "cpu_ms": 78.125,
+            "cycles": 275852760,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 81.0651
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 250926970,
+            "peak_working_set_bytes": 3461120,
+            "wall_ms": 73.1679
+          },
+          {
+            "cpu_ms": 62.5,
+            "cycles": 259853590,
+            "peak_working_set_bytes": 3465216,
+            "wall_ms": 75.7362
+          }
+        ]
+      }
+    }
+  }
+}

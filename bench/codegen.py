@@ -1,0 +1,84 @@
+"""Code quality of Larp's own generator against the C route through Clang.
+
+    python bench/codegen.py                     all programs, 7 rounds
+    python bench/codegen.py chacha steps -r 21  some programs, more rounds
+    python bench/codegen.py --json out.json
+
+Both executables must print the same. The score is the median ratio of CPU
+cycles, own generator divided by Clang, over paired rounds. Below 1 Larp's own
+generator wins. Each round runs both programs on one processor, one at a time.
+"""
+import argparse
+import json
+from math import exp, log
+from pathlib import Path
+from statistics import median
+import subprocess as sp
+import sys
+import tempfile
+
+from compare import LARP, ROOT, sample
+from race import SOURCES, inputs, pin
+
+KERNELS = {p.stem: p for p in sorted((ROOT / "bench/kernels").glob("*.larp"))}
+STREAMS = {k: ROOT / SOURCES[k] for k in ("steps", "steps_fast", "sieve", "sieve_fast", "sum", "sum_fast",
+                                           "lines", "lines_fast", "sort", "words")}
+PROGRAMS = {**KERNELS, **STREAMS}
+
+
+def cached(name):
+    """Input files are large, so all checkouts on this computer share them."""
+    path = Path(tempfile.gettempdir()) / f"larp-input-{name.partition('_')[0]}.bin"
+    note = path.with_suffix(".txt")
+    if not note.exists():
+        with path.open("wb") as f:
+            want = inputs(name, f)
+        note.write_text(str(want))
+    return path, f"{note.read_text()}\n".encode()
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("programs", nargs="*", help=" ".join(PROGRAMS))
+    cli.add_argument("-r", "--rounds", type=int, default=7)
+    cli.add_argument("--cpu", type=int, default=4)
+    cli.add_argument("--flags", nargs="*", default=[], help="options for the C route, such as --native")
+    cli.add_argument("--json", type=Path)
+    opt = cli.parse_args()
+    for name in opt.programs:
+        if name not in PROGRAMS:
+            cli.error(f"unknown program {name}")
+    rows = {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        for name in opt.programs or PROGRAMS:
+            exes = {"own": Path(folder) / f"{name}-own.exe", "clang": Path(folder) / f"{name}-clang.exe"}
+            for key, flags in (("own", ["--backend", "fast"]), ("clang", ["--backend", "cc", *opt.flags])):
+                sp.run([LARP, "build", PROGRAMS[name], "--fresh", "-o", exes[key], *flags], check=True,
+                       stdin=sp.DEVNULL, stdout=sp.DEVNULL)
+            if name in STREAMS:
+                path, want = cached(name)
+            else:
+                path = Path(folder) / "empty"
+                path.touch()
+                want = sp.run([exes["clang"]], stdin=sp.DEVNULL, capture_output=True, check=True).stdout
+            pin(opt.cpu)
+            with path.open("rb") as src:
+                runs = {k: [] for k in exes}
+                for i in range(opt.rounds):
+                    for key in (exes if i % 2 else reversed(exes)):
+                        runs[key].append(sample(exes[key], src, want)["cycles"])
+            ratio = median(a / b for a, b in zip(runs["own"], runs["clang"]))
+            rows[name] = {"ratio": round(ratio, 3), "own_mcycles": round(median(runs["own"]) / 1e6, 1),
+                          "clang_mcycles": round(median(runs["clang"]) / 1e6, 1),
+                          "own_bytes": exes["own"].stat().st_size, "clang_bytes": exes["clang"].stat().st_size}
+            r = rows[name]
+            print(f"{name:12} {ratio:6.2f}   {r['own_mcycles']:8.1f} {r['clang_mcycles']:8.1f} Mcycles"
+                  f"   {r['own_bytes']:6} {r['clang_bytes']:6} B", flush=True)
+    mean = exp(sum(log(r["ratio"]) for r in rows.values()) / len(rows))
+    print(f"{'mean':12} {mean:6.2f}   worst {max(rows, key=lambda n: rows[n]['ratio'])}")
+    if opt.json:
+        opt.json.write_text(json.dumps({"rounds": opt.rounds, "mean": round(mean, 4), "programs": rows}, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

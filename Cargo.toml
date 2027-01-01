@@ -1,0 +1,33 @@
+[package]
+name = "larp"
+version = "0.6.0"
+edition = "2024"
+description = "Native compiler for the Larp programming language"
+publish = false
+
+[dependencies]
+memchr = "2"
+serde_json = "1.0"
+tempfile = "3.27"
+
+# Do not keep full debug symbols and incremental state for every test binary.
+# CARGO_PROFILE_DEV_DEBUG=2 and CARGO_INCREMENTAL=1 opt back in.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+strip = true
+codegen-units = 1
+panic = "abort"
+
+# Libraries only carry requests and temporary files.
+[profile.release.package."*"]
+opt-level = "s"
+
+# Optional smaller compiler for deployments with tight disk limits.
+[profile.small]
+inherits = "release"
+opt-level = "s"

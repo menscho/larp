@@ -1,0 +1,26 @@
+(fn square ((x u64)) u64 (!) (* x x))
+
+(app "Larp Studio"
+  (size 680 580)
+  (theme 0x182634 0xe7f4ff)
+  (canvas graphic
+    (rect 28 76 72 114 0x286471)
+    (rect 90 60 134 114 0x318092)
+    (rect 152 67 196 114 0x389099)
+    (rect 214 47 258 114 0x33a6a4)
+    (rect 276 31 320 114 0x3ac4b2)
+    (line 50 61 112 44 0xeff4fc)
+    (line 112 44 174 51 0xeff4fc)
+    (line 174 51 236 30 0xeff4fc)
+    (line 236 30 298 17 0xeff4fc)
+    (ellipse 298 17 5 5 0xf2bc59))
+  (row
+    (list entries "Square a number" "Input" "Output")
+    (tree project "Sources" "App" "Runtime"))
+  (table readings "Sample|Value" "Input|144" "Output|20736")
+  (row (button run "Square 144") (button done "Close"))
+  (output result "Ready")
+  (on entries (show result (selection entries)))
+  (on run (if (start_job square 144) (show result "Working")))
+  (on_result value (show result value))
+  (on done (close)))

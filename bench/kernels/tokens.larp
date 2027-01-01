@@ -1,0 +1,23 @@
+; Scan generated text with a small state machine and count names, numbers and signs.
+(buf text u8 1048576)
+(var s (u32 1))
+(for i 0 (len text)
+  (set s (+ (* s 1664525) 1013904223))
+  (let k (>> s 26))
+  (put text i (cond ((< k 26) (u8 (+ k 97))) ((< k 36) (u8 (+ k 22))) ((< k 54) (u8 32)) (else (u8 43)))))
+(var names 0) (var numbers 0) (var signs 0) (var total 0)
+(for round 0 20
+  (var i 0)
+  (while (< i (len text))
+    (let c (get text i))
+    (cond
+      ((and (>= c 'a') (<= c 'z'))
+        (+= names 1)
+        (while (and (< i (len text)) (>= (get text i) 'a') (<= (get text i) 'z')) (+= i 1)))
+      ((and (>= c '0') (<= c '9'))
+        (var v 0)
+        (while (and (< i (len text)) (>= (get text i) '0') (<= (get text i) '9'))
+          (set v (+ (* v 10) (u64 (- (get text i) '0')))) (+= i 1))
+        (+= numbers 1) (+= total v))
+      (else (if (!= c ' ') (+= signs 1)) (+= i 1)))))
+(print names " " numbers " " signs " " total)

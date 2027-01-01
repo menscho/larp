@@ -1,0 +1,14 @@
+; Points of a 600 by 600 grid that stay bounded for 200 steps.
+(var inside 0)
+(for py 0 600
+  (for px 0 600
+    (let cx (- (/ (f64 px) 200.0) 2.0))
+    (let cy (- (/ (f64 py) 300.0) 1.0))
+    (var x 0.0) (var y 0.0) (var n 0)
+    (while (and (< n 200) (<= (+ (* x x) (* y y)) 4.0))
+      (let t (+ (- (* x x) (* y y)) cx))
+      (set y (+ (* 2.0 x y) cy))
+      (set x t)
+      (+= n 1))
+    (if (== n 200) (+= inside 1))))
+(print inside)

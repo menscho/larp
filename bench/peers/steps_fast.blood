@@ -1,0 +1,22 @@
+namespace peers.steps_fast
+
+@overflow(wrap)
+fn steps(start: u64) -> u64 {
+    assert start > 0
+    let n = start.trailing_zeros()
+    let x = start >> n
+    while x > 1 {
+        let y = x * 3 + 1
+        let k = y.trailing_zeros()
+        x = y >> k
+        n += 1 + k
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for i in 1u64..1000001u64 { total += steps(i) }
+    std.sys.Stdio.write_out("$total\n")?
+}

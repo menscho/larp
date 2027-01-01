@@ -1,0 +1,8 @@
+; Count requests that took at least 200 milliseconds.
+(fn slow ((ms u64)) u64 (!)
+  (if (>= ms 200) 1 0))
+
+(test below (== (slow 199) 0))
+(test boundary (== (slow 200) 1))
+
+(print (sum ms (ints) (slow ms)))

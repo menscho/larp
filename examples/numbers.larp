@@ -1,0 +1,6 @@
+(fn main () i32 (! in out)
+  (buf input u8 8192)
+  (var total 0)
+  (for_u64 x input (set total (+ total x)))
+  (print total)
+  0)

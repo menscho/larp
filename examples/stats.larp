@@ -1,0 +1,13 @@
+; Count, mean and standard deviation of the numbers on stdin (Welford).
+(result Real f64)
+(var n 0.0) (var mean 0.0) (var squares 0.0)
+(for w (words 64)
+  (let r (parse Real w))
+  (if (not (is_ok r)) (do (eprint "not a number: " w) (exit 2)))
+  (let d (- (unwrap r) mean))
+  (+= n 1.0)
+  (+= mean (/ d n))
+  (+= squares (* d (- (unwrap r) mean))))
+(if (== n 0.0)
+  (print "no data")
+  (print "n=" n " mean=" (fixed mean 3) " deviation=" (fixed (sqrt (/ squares n)) 3)))

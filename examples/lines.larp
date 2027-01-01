@@ -1,0 +1,25 @@
+(fn count ((chunk (ro u8))) u64 (!)
+  (var n 0)
+  (for i 0 (len chunk)
+    (set n (+ n (u64 (== (get chunk i) 10)))))
+  n)
+
+(fn main () i32 (! in out)
+  (buf chunk u8 65536)
+  (var n 0)
+  (while true
+    (let used (read chunk))
+    (if (== used 0) (break))
+    (set n (+ n (count (slice chunk 0 used)))))
+  (print n)
+  0)
+
+(test partial
+  (buf a u8 8)
+  (put a 0 10)
+  (put a 5 10)
+  (and (== (count (slice a 0 5)) 1) (== (count a) 2)))
+
+(test empty
+  (buf a u8 8)
+  (== (count (slice a 0 0)) 0))

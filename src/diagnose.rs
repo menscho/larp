@@ -1,0 +1,380 @@
+//! Turn a checker error into advice: usage, a likely name, a verified repair.
+use crate::{
+    advisor::SPEC,
+    program,
+    syntax::{self, Error, Form, Node},
+    types::*,
+};
+use serde_json::{Value, json};
+
+/// Common names from other languages and what they are called here.
+const ALIASES: &[(&str, &str)] = &[
+    ("=", "=="),
+    ("eq", "=="),
+    ("eq?", "=="),
+    ("equal", "=="),
+    ("!==", "!="),
+    ("not=", "!="),
+    ("/=", "!="),
+    ("mod", "%"),
+    ("rem", "%"),
+    ("modulo", "%"),
+    ("div", "/"),
+    ("quot", "/"),
+    ("xor", "^"),
+    ("shl", "<<"),
+    ("shr", ">>"),
+    ("&&", "and"),
+    ("||", "or"),
+    ("!", "not"),
+    ("inc", "+="),
+    ("inc!", "+="),
+    ("set!", "set"),
+    ("setq", "set"),
+    ("assign", "set"),
+    ("begin", "do"),
+    ("progn", "do"),
+    ("block", "do"),
+    ("when", "if"),
+    ("switch", "cond"),
+    ("case", "cond"),
+    ("match", "cond"),
+    ("println", "print"),
+    ("printf", "print"),
+    ("echo", "print"),
+    ("puts", "print"),
+    ("display", "print"),
+    ("eprintln", "eprint"),
+    ("length", "len"),
+    ("size", "len"),
+    ("array", "buf"),
+    ("vec", "buf"),
+    ("buffer", "buf"),
+    ("alloc", "buf"),
+    ("map", "dict"),
+    ("hashmap", "dict"),
+    ("hash_map", "dict"),
+    ("hash", "dict"),
+    ("table", "dict"),
+    ("intern", "slot"),
+    ("insert", "slot"),
+    ("lookup", "find"),
+    ("contains", "find"),
+    ("split", "part"),
+    ("field_at", "part"),
+    ("nth", "get"),
+    ("aref", "get"),
+    ("at", "get"),
+    ("store", "put"),
+    ("aset", "put"),
+    ("loop", "while"),
+    ("foreach", "for"),
+    ("define", "let"),
+    ("def", "let"),
+    ("const", "let"),
+    ("defun", "fn"),
+    ("defn", "fn"),
+    ("func", "fn"),
+    ("function", "fn"),
+    ("popcount", "popcnt"),
+    ("ret", "return"),
+    ("quit", "exit"),
+    ("readline", "lines"),
+    ("argv", "arg"),
+    ("argc", "arg_count"),
+    ("int", "i64"),
+    ("uint", "u64"),
+    ("usize", "u64"),
+    ("isize", "i64"),
+    ("byte", "u8"),
+    ("char", "u8"),
+    ("float", "f64"),
+    ("double", "f64"),
+    ("boolean", "bool"),
+];
+
+/// Edits to turn one name into the other, counting a swap of neighbors once.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len().abs_diff(b.len()) > 3 {
+        return usize::MAX;
+    }
+    let mut rows = [
+        vec![0; b.len() + 1],
+        (0..=b.len()).collect(),
+        vec![0; b.len() + 1],
+    ];
+    for i in 1..=a.len() {
+        rows[2][0] = i;
+        for j in 1..=b.len() {
+            let same = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (rows[1][j - 1] + same)
+                .min(rows[1][j] + 1)
+                .min(rows[2][j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(rows[0][j - 2] + 1);
+            }
+            rows[2][j] = v;
+        }
+        rows.rotate_left(1);
+    }
+    rows[1][b.len()]
+}
+
+/// The one candidate that is clearly closest.
+fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = match name.len() {
+        0..=2 => return None,
+        3..=5 => 1,
+        6..=9 => 2,
+        _ => 3,
+    };
+    let (mut best, mut found) = (limit + 1, None);
+    for c in all {
+        let d = distance(name, c);
+        if d < best {
+            (best, found) = (d, Some(c));
+        } else if d == best && found != Some(c) {
+            found = None;
+        }
+    }
+    found.filter(|c| *c != name)
+}
+
+fn spec() -> Value {
+    serde_json::from_str(SPEC).unwrap()
+}
+
+/// The innermost form around a position, with an operator name.
+fn around<'a>(nodes: &'a [Node<'a>], start: u32, end: u32) -> Option<&'a Node<'a>> {
+    for n in nodes {
+        if n.span.start <= start
+            && end <= n.span.end
+            && let Form::List(items) = &n.form
+        {
+            let inner = around(items, start, end);
+            return inner.or_else(|| n.call().is_ok().then_some(n));
+        }
+    }
+    None
+}
+
+/// The declared names inside a form: parameters, bindings and loop items.
+fn names<'a>(n: &'a Node<'a>, out: &mut Vec<&'a str>) {
+    let Form::List(items) = &n.form else { return };
+    if let Ok((op, args)) = n.call() {
+        let binds = matches!(
+            op,
+            "let" | "var" | "buf" | "dict" | "for" | "sum" | "count" | "for_u64"
+        );
+        let id = match (op, args) {
+            ("map", [_, _, id, ..]) => Some(id),
+            _ if binds => args.first(),
+            _ => None,
+        };
+        out.extend(id.and_then(|id| id.name().ok()));
+        if let ("fn", [_, params, ..]) = (op, args)
+            && let Form::List(params) = &params.form
+        {
+            for p in params.iter().filter_map(|p| p.list().ok()?.first()) {
+                out.extend(p.name().ok());
+            }
+        }
+    }
+    for n in items.iter() {
+        names(n, out);
+    }
+}
+
+fn signature(nodes: &[Node], op: &str) -> Option<String> {
+    let f = nodes.iter().find_map(|n| match n.call() {
+        Ok(("fn", [id, rest @ ..])) if id.is(op) => Some(rest),
+        _ => None,
+    })?;
+    let [params, ret, ..] = f else { return None };
+    let mut text = format!("({op}");
+    for p in params.list().ok()?.iter() {
+        text.push(' ');
+        p.compact(&mut text);
+    }
+    text.push_str(") -> ");
+    ret.compact(&mut text);
+    Some(text)
+}
+
+fn usage(op: &str) -> Option<String> {
+    let spec = spec();
+    if let Some(text) = spec["forms"][op].as_str() {
+        return Some(text.into());
+    }
+    let groups = spec["operators"].as_object()?;
+    groups.iter().find_map(|(_, group)| {
+        let text = match group.get(op) {
+            Some(text) => text,
+            None if group["names"].as_array()?.iter().any(|n| n == op) => &group["usage"],
+            None => return None,
+        };
+        Some(text.as_str()?.replace("OP", op))
+    })
+}
+
+/// Another name for the text at the error, if one is clearly meant.
+fn similar(nodes: &[Node], e: &Error, name: &str) -> Option<String> {
+    let functions = nodes.iter().filter_map(|n| match n.call() {
+        Ok(("fn", [id, ..])) => id.name().ok(),
+        _ => None,
+    });
+    if e.code == "E_FN" {
+        let record = nodes
+            .iter()
+            .any(|n| matches!(n.call(), Ok(("struct", [id, ..])) if id.is(name)));
+        if record {
+            return Some(format!("new {name}"));
+        }
+        let alias = ALIASES.iter().find(|a| a.0 == name).map(|a| a.1);
+        let spec = spec();
+        let forms = spec["forms"].as_object()?.keys().map(String::as_str);
+        let types = [
+            "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
+        ];
+        let all = functions.chain(forms).chain(types);
+        return alias.or_else(|| nearest(name, all)).map(Into::into);
+    }
+    let mut known = Vec::new();
+    for n in nodes {
+        let script = !matches!(n.call(), Ok(("fn" | "test", _)));
+        if script || (n.span.start <= e.span.start && e.span.end <= n.span.end) {
+            names(n, &mut known);
+        }
+    }
+    nearest(name, known.into_iter()).map(Into::into)
+}
+
+/// Where a repair would go. The caller verifies it by compiling.
+fn repair(
+    e: &Error,
+    src: &str,
+    nodes: Option<&[Node]>,
+    similar: Option<&str>,
+) -> Option<(usize, usize, String)> {
+    let (a, b) = (e.span.start as usize, e.span.end as usize);
+    let text = src.get(a..b)?;
+    Some(match e.code {
+        "E_PAREN" if e.message.starts_with("missing") => (src.len(), src.len(), "\n)".into()),
+        "E_PAREN" => (a, b, String::new()),
+        "E_MUT" => {
+            fn binding(nodes: &[Node], id: &str, at: u32) -> Option<u32> {
+                for n in nodes {
+                    if let Ok(("let", [key, _])) = n.call()
+                        && key.is(id)
+                        && key.span.start < at
+                    {
+                        return Some(n.list().ok()?[0].span.start);
+                    }
+                    if let Form::List(v) = &n.form
+                        && let Some(i) = binding(v, id, at)
+                    {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+            let start = binding(nodes?, text, e.span.start)? as usize;
+            (start, start + 3, "var".into())
+        }
+        "E_FN" => {
+            // The span covers the whole call.
+            let head = a + text.find(|c: char| c != '(' && !c.is_whitespace())?;
+            let end = src[head..].find(|c: char| c.is_whitespace() || "();\"".contains(c))?;
+            (head, head + end, similar?.into())
+        }
+        "E_NAME" => (a, b, similar?.into()),
+        _ => return None,
+    })
+}
+
+pub fn count(e: &Error) -> usize {
+    1 + e.more.len()
+}
+
+fn advise(e: &Error, src: &str, nodes: Option<&[Node]>, total: usize) -> Value {
+    let mut diag = e.json(src);
+    let at = nodes.and_then(|n| around(n, e.span.start, e.span.end));
+    let op = at.and_then(|n| n.call().ok()).map(|c| c.0);
+    let mut guess = None;
+    match (e.code, nodes, op) {
+        ("E_ARITY" | "E_LIST", Some(nodes), Some(op)) => {
+            if let Some(text) = signature(nodes, op).or_else(|| usage(op)) {
+                diag["usage"] = json!(text);
+            }
+        }
+        ("E_FN", Some(nodes), Some(op)) => guess = similar(nodes, e, op),
+        ("E_NAME", Some(nodes), _) if e.message.starts_with("unknown binding") => {
+            let name = src.get(e.span.start as usize..e.span.end as usize);
+            let outer = |n: &Node| {
+                matches!(n.call(), Ok(("let" | "var" | "buf" | "dict", [id, ..]))
+                    if id.span.end <= e.span.start && name.is_some_and(|name| id.is(name)))
+            };
+            if nodes.iter().any(outer) {
+                diag["message"] = json!(format!(
+                    "'{}' belongs to the top-level statements, pass it as a parameter",
+                    name.unwrap_or_default()
+                ));
+            } else {
+                guess = name.and_then(|name| similar(nodes, e, name));
+            }
+        }
+        _ => {}
+    }
+    let layout = (e.code == "E_PAREN")
+        .then(|| syntax::misfit(src))
+        .flatten()
+        .and_then(|at| match e.message.starts_with("missing") {
+            true => Some((at, at, ")".into())),
+            false => (src.as_bytes()[at - 1] == b')').then(|| (at - 1, at, String::new())),
+        });
+    let last = repair(e, src, nodes, guess.as_deref());
+    for (lo, hi, text) in layout.into_iter().chain(last) {
+        let mut repaired = src.to_owned();
+        repaired.replace_range(lo..hi, &text);
+        let left = match syntax::parse(&repaired) {
+            Ok(nodes) => program::compile(&nodes, program::Goal::Validate, None, None)
+                .map_or_else(|e| count(&e), |_| 0),
+            Err(_) => usize::MAX,
+        };
+        if left < total {
+            diag["fix"] = json!({"start":lo,"end":hi,"replacement":text});
+            break;
+        }
+    }
+    if let Some(name) = guess {
+        if let Some(text) = nodes
+            .and_then(|n| signature(n, &name))
+            .or_else(|| usage(&name))
+            && e.code == "E_FN"
+        {
+            diag["usage"] = json!(text);
+        }
+        diag["similar"] = json!(name);
+    }
+    diag
+}
+
+/// Every reported error, the first one first.
+pub fn all(e: &Error, src: &str) -> Vec<Value> {
+    let nodes = syntax::parse(src).ok();
+    let total = count(e);
+    std::iter::once(e)
+        .chain(&e.more)
+        .map(|e| advise(e, src, nodes.as_deref(), total))
+        .collect()
+}
+
+/// A type error that names the conversion, when there is one.
+pub fn mismatch(expected: Ty, found: Ty) -> String {
+    let mut text = format!("expected {expected}, found {found}");
+    if expected.numeric() && (found.numeric() || found == Ty::Bool) {
+        text.push_str(&format!(", convert with ({expected} VALUE)"));
+    }
+    text
+}

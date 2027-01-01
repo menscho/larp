@@ -1,0 +1,17 @@
+namespace peers.sort
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = Vec.filled(4194304, 0u32)
+    let x: u64 = 88172645463325252
+    for i in 0..v.len() {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        v[i] = (x >> 32).to_u32()
+    }
+    v.sort()
+    let sum: u64 = 0
+    for i in 0..v.len() { sum += (i + 1) * v[i].to_u64() }
+    std.sys.Stdio.write_out("$sum\n")?
+}

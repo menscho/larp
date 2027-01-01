@@ -1,0 +1,25 @@
+namespace peers.sum
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.os.from_raw(0)
+    defer std.os.close(move fd)?
+    let data = Vec.filled(8192, 0u8)
+    let value: u64 = 0
+    let total: u64 = 0
+    while true {
+        let n = fd.read(mut data)?
+        if n == 0 { break }
+        for c in data.view_of()[..n] {
+            if c >= 48 && c <= 57 {
+                value = value * 10 + (c - 48).to_u64()
+            } else {
+                assert c == 10 || c == 13 || c == 32 || c == 9
+                total += value
+                value = 0
+            }
+        }
+    }
+    total += value
+    std.sys.Stdio.write_out("$total\n")?
+}

@@ -1,0 +1,28 @@
+; The most prefix reversals over all permutations of ten numbers.
+(buf p u8 16) (buf q u8 16) (buf c u64 16)
+(for i 0 10 (put p i (u8 i)))
+(var most 0) (var check (i64 0)) (var turn 0) (var r 10) (var run true)
+(while run
+  (while (!= r 1) (put c (- r 1) r) (-= r 1))
+  (for i 0 10 (put q i (get p i)))
+  (var flips 0)
+  (while (!= (get q 0) 0)
+    (var lo 0) (var hi (u64 (get q 0)))
+    (while (< lo hi)
+      (let t (get q lo))
+      (put q lo (get q hi)) (put q hi t)
+      (+= lo 1) (-= hi 1))
+    (+= flips 1))
+  (set most (max most flips))
+  (if (== (% turn 2) 0) (+= check (i64 flips)) (-= check (i64 flips)))
+  (+= turn 1)
+  (var next true)
+  (while next
+    (if (== r 10) (do (set run false) (set next false))
+      (do
+        (let first (get p 0))
+        (for i 0 r (put p i (get p (+ i 1))))
+        (put p r first)
+        (-= (get c r) 1)
+        (if (> (get c r) 0) (set next false) (+= r 1))))))
+(print check " " most)

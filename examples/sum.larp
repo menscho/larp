@@ -1,0 +1,43 @@
+(fn digit ((c u8)) bool (!)
+  (and (>= c 48) (<= c 57)))
+
+(fn separator ((c u8)) bool (!)
+  (or (or (== c 10) (== c 13)) (or (== c 32) (== c 9))))
+
+(fn scan ((state (rw u64)) (src (ro u8))) void (!)
+  (var sum (get state 0))
+  (var value (get state 1))
+  (for i 0 (len src)
+    (let c (get src i))
+    (if (digit c)
+      (set value (+ (* value 10) (u64 (- c 48))))
+      (do
+        (assert (separator c))
+        (set sum (+ sum value))
+        (set value 0))))
+  (put state 0 sum)
+  (put state 1 value))
+
+(fn main () i32 (! in out)
+  (buf bytes u8 8192)
+  (buf state u64 2)
+  (while true
+    (let n (read bytes))
+    (if (== n 0) (break))
+    (scan state (slice bytes 0 n)))
+  (print (+ (get state 0) (get state 1)))
+  0)
+
+(test split_number
+  (buf bytes u8 4)
+  (put bytes 0 49)
+  (put bytes 1 50)
+  (put bytes 2 32)
+  (put bytes 3 55)
+  (buf state u64 2)
+  (scan state (slice bytes 0 1))
+  (scan state (slice bytes 1 4))
+  (and (== (get state 0) 12) (== (get state 1) 7)))
+
+(test whitespace
+  (and (separator 13) (and (separator 9) (not (separator 33)))))

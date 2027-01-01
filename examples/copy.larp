@@ -1,0 +1,7 @@
+(fn main () i32 (! in out)
+  (buf block u8 16384)
+  (while true
+    (let n (read block))
+    (if (== n 0) (break))
+    (write block n))
+  0)

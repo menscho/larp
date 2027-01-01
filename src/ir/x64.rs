@@ -1,0 +1,1760 @@
+//! Turn a register program into x64 machine code without an external compiler.
+//!
+//! Calls cannot recurse, so callees are compiled first and callers know which
+//! registers a call really changes. Values get one location for their whole
+//! life: hot, short lives choose first, and the rest stays in the frame.
+use super::asm::*;
+use super::*;
+use crate::link::{self, Object, Section, Symbol};
+use crate::memory::HashMap;
+
+static HOST: &[u8] = include_bytes!("host.obj");
+
+/// A closed interval of instruction halves: 2k + 2 reads and 2k + 3 writes.
+type Span = (u32, u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loc {
+    /// Never read.
+    Gone,
+    R(u8),
+    X(u8),
+    /// A frame slot.
+    S(u32),
+    /// The shared area for arguments and results beyond the registers.
+    A(u32),
+    K(u64),
+}
+
+const INT_ARGS: [u8; 7] = [RCX, RDX, 8, 9, 10, 11, RAX];
+const INT_RETS: [u8; 7] = [RAX, RDX, RCX, 8, 9, 10, 11];
+/// Registers that hold values, those that calls may change first. rax, rcx,
+/// rdx and xmm0 to xmm2 stay free for single instructions.
+const INTS: [u8; 12] = [8, 9, 10, 11, 6, 7, 3, 5, 12, 13, 14, 15];
+const FLOATS: [u8; 13] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const HOST_CHANGES: u32 = 0x0f00 | 0x3f << 16;
+const MAX_FRAME: u32 = 64 << 10;
+
+/// The bit of a register in a change mask. Float registers follow at 16.
+fn bit(l: Loc) -> u32 {
+    match l {
+        Loc::R(r) => 1 << r,
+        Loc::X(x) => 1 << (16 + x),
+        _ => 0,
+    }
+}
+fn saved(l: Loc) -> bool {
+    match l {
+        Loc::R(r) => !matches!(r, 0..=2 | 8..=11),
+        Loc::X(x) => x > 5,
+        _ => false,
+    }
+}
+
+struct Gen<'a> {
+    m: &'a Module,
+    a: Asm,
+    /// Start of each function, and what a call to it changes.
+    starts: Vec<usize>,
+    changes: Vec<u32>,
+    stack: Vec<u32>,
+    calls: Vec<(usize, u32)>,
+    /// Jumps to the trap with this number.
+    traps: Vec<(u64, u64)>,
+    consts: Vec<u8>,
+    seen: HashMap<u64, u32>,
+    area: u32,
+    symbols: Vec<&'static str>,
+    popcnt: bool,
+    // The current function.
+    local: Vec<u32>,
+    locs: Vec<Loc>,
+    frame: u32,
+    keep: Vec<Loc>,
+    slots: u32,
+}
+
+// Symbols of the generated object, before the services by name.
+const DATA: u32 = 0;
+const STORAGE: u32 = 1;
+const CONSTS: u32 = 2;
+const TEXTS: u32 = 3;
+const AREA: u32 = 4;
+const FIXED: u32 = 5;
+
+fn reads(op: &Op, mut f: impl FnMut(Reg)) {
+    let mut one = |s: &Src| {
+        if let Src::R(r) = s {
+            f(*r);
+        }
+    };
+    match op {
+        Op::Set { s, .. } => one(s),
+        Op::Un { a, .. } | Op::Cast { a, .. } => one(a),
+        Op::Bin { a, b, .. } | Op::Guard { a, b, .. } | Op::Branch { a, b, .. } => {
+            one(a);
+            one(b);
+        }
+        Op::Load { base, i, .. } => {
+            one(base);
+            one(i);
+        }
+        Op::Store { base, i, v, .. } => {
+            one(base);
+            one(i);
+            one(v);
+        }
+        Op::Call { args, .. } | Op::Host { args, .. } => args.iter().for_each(one),
+        Op::Ret { v } => v.iter().for_each(one),
+        Op::Exit { v } => one(v),
+        Op::Jump { .. } | Op::Addr { .. } | Op::Trap { .. } => {}
+    }
+}
+fn writes(op: &Op, mut f: impl FnMut(Reg)) {
+    match op {
+        Op::Set { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => f(*d),
+        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
+        _ => {}
+    }
+}
+/// Operations that matter only through their single result.
+fn pure(op: &Op) -> Option<Reg> {
+    match op {
+        Op::Set { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => Some(*d),
+        _ => None,
+    }
+}
+fn target(op: &Op) -> Option<usize> {
+    match op {
+        Op::Jump { to } | Op::Branch { to, .. } => Some(*to as usize),
+        _ => None,
+    }
+}
+fn stops(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Jump { .. } | Op::Ret { .. } | Op::Trap { .. } | Op::Exit { .. }
+    )
+}
+
+/// Write a result directly into the variable that receives it next.
+fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) {
+    let mut uses = vec![0u8; names];
+    let mut marked = vec![false; ops.len() + 1];
+    for op in ops.iter() {
+        reads(op, |r| uses[local(r)] = uses[local(r)].saturating_add(1));
+        writes(op, |r| uses[local(r)] = uses[local(r)].saturating_add(16));
+        if let Some(t) = target(op) {
+            marked[t] = true;
+        }
+    }
+    for k in 1..ops.len() {
+        let Op::Set { d, s: Src::R(s) } = ops[k] else {
+            continue;
+        };
+        if marked[k] || uses[local(s)] != 17 || pure(&ops[k - 1]) != Some(s) {
+            continue;
+        }
+        match &mut ops[k - 1] {
+            Op::Set { d: t, .. }
+            | Op::Un { d: t, .. }
+            | Op::Cast { d: t, .. }
+            | Op::Bin { d: t, .. }
+            | Op::Load { d: t, .. }
+            | Op::Addr { d: t, .. } => *t = d,
+            _ => unreachable!(),
+        }
+        ops[k] = Op::Set { d, s: Src::R(d) };
+    }
+}
+
+impl Gen<'_> {
+    fn symbol(&mut self, name: &'static str) -> u32 {
+        let at = self
+            .symbols
+            .iter()
+            .position(|s| *s == name)
+            .unwrap_or_else(|| {
+                self.symbols.push(name);
+                self.symbols.len() - 1
+            });
+        FIXED + at as u32
+    }
+    fn at(&self, r: Reg) -> Loc {
+        self.locs[self.local[r as usize] as usize]
+    }
+    fn src(&self, s: Src) -> Loc {
+        match s {
+            Src::R(r) => self.at(r),
+            Src::K(k) => Loc::K(k),
+        }
+    }
+    fn rm(&self, l: Loc) -> Rm {
+        match l {
+            Loc::R(r) | Loc::X(r) => Rm::Reg(r),
+            Loc::S(s) => Rm::Mem(RSP, None, (32 + 8 * s) as i32),
+            Loc::A(a) => Rm::Sym(AREA, 8 * a as i32),
+            Loc::K(_) | Loc::Gone => unreachable!(),
+        }
+    }
+
+    // Integer operands.
+    fn load(&mut self, d: u8, l: Loc) {
+        match l {
+            Loc::K(k) => self.a.imm(d, k),
+            Loc::X(x) => self.a.float_bits(true, d, x),
+            Loc::Gone => {}
+            _ => self.a.load(d, self.rm(l)),
+        }
+    }
+    /// The register that holds a value, or `tmp` after loading it there.
+    fn int(&mut self, s: Src, tmp: u8) -> u8 {
+        match self.src(s) {
+            Loc::R(r) => r,
+            l => {
+                self.load(tmp, l);
+                tmp
+            }
+        }
+    }
+    /// An operand to read in place. Constants go through `tmp`.
+    fn operand(&mut self, s: Src, tmp: u8) -> Rm {
+        match self.src(s) {
+            Loc::K(k) => {
+                self.a.imm(tmp, k);
+                Rm::Reg(tmp)
+            }
+            l => self.rm(l),
+        }
+    }
+    /// Where to compute an integer result: its register, or rax.
+    fn out(&self, d: Reg) -> u8 {
+        if let Loc::R(r) = self.at(d) { r } else { RAX }
+    }
+    fn done(&mut self, d: Reg, from: u8) {
+        match self.at(d) {
+            Loc::R(r) => self.a.load(r, Rm::Reg(from)),
+            Loc::S(_) => self.a.store(self.rm(self.at(d)), from),
+            _ => {}
+        }
+    }
+    fn small(&self, s: Src) -> Option<i32> {
+        match s {
+            Src::K(k) => i32::try_from(k as i64).ok(),
+            Src::R(_) => None,
+        }
+    }
+
+    // Float operands.
+    fn constant(&mut self, bits: u64) -> Rm {
+        let consts = &mut self.consts;
+        let at = *self.seen.entry(bits).or_insert_with(|| {
+            consts.extend_from_slice(&bits.to_le_bytes());
+            consts.len() as u32 - 8
+        });
+        Rm::Sym(CONSTS, at as i32)
+    }
+    fn load_float(&mut self, f: u8, d: u8, l: Loc) {
+        match l {
+            Loc::K(0) => self.a.bits(0x57, d, d),
+            Loc::K(k) => {
+                let c = self.constant(k);
+                self.a.load_float(f, d, c);
+            }
+            Loc::R(r) => self.a.bits_float(d, r),
+            Loc::Gone => {}
+            _ => self.a.load_float(f, d, self.rm(l)),
+        }
+    }
+    fn float(&mut self, f: u8, s: Src, tmp: u8) -> u8 {
+        match self.src(s) {
+            Loc::X(x) => x,
+            l => {
+                self.load_float(f, tmp, l);
+                tmp
+            }
+        }
+    }
+    fn float_operand(&mut self, s: Src) -> Rm {
+        match self.src(s) {
+            Loc::K(k) => self.constant(k),
+            l => self.rm(l),
+        }
+    }
+    fn float_out(&self, d: Reg) -> u8 {
+        if let Loc::X(x) = self.at(d) { x } else { 0 }
+    }
+    fn float_done(&mut self, f: u8, d: Reg, from: u8) {
+        match self.at(d) {
+            Loc::X(x) => self.a.load_float(f, x, Rm::Reg(from)),
+            Loc::S(_) => self.a.store_float(f, self.rm(self.at(d)), from),
+            _ => {}
+        }
+    }
+
+    /// Copy several values at once, as if all sources were read first.
+    fn copy(&mut self, moves: &[(Loc, Loc)]) {
+        let mut regs: Vec<(Loc, Loc)> = Vec::new();
+        let (mut late, mut wide) = (Vec::new(), Vec::new());
+        for &(d, s) in moves {
+            match (d, s) {
+                (Loc::Gone, _) | (_, Loc::Gone) => {}
+                _ if d == s => {}
+                (Loc::S(_) | Loc::A(_), Loc::R(r)) => self.a.store(self.rm(d), r),
+                (Loc::S(_) | Loc::A(_), Loc::X(x)) => self.a.store_float(0xf2, self.rm(d), x),
+                (Loc::S(_) | Loc::A(_), _) => wide.push((d, s)),
+                (Loc::R(_), Loc::R(_)) | (Loc::X(_), Loc::X(_)) => regs.push((d, s)),
+                _ => late.push((d, s)),
+            }
+        }
+        // Memory to memory needs rax, which is free on one side of a call.
+        let busy = moves.iter().any(|m| m.1 == Loc::R(RAX));
+        let through = |g: &mut Self| {
+            for &(d, s) in &wide {
+                g.load(RAX, s);
+                g.a.store(g.rm(d), RAX);
+            }
+        };
+        if !busy {
+            through(self);
+        }
+        while !regs.is_empty() {
+            if let Some(i) = regs.iter().position(|m| !regs.iter().any(|n| n.1 == m.0)) {
+                match regs.swap_remove(i) {
+                    (Loc::R(d), Loc::R(s)) => self.a.load(d, Rm::Reg(s)),
+                    (Loc::X(d), Loc::X(s)) => self.a.load_float(0xf2, d, Rm::Reg(s)),
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            // Only cycles remain. A swap settles one member of a cycle.
+            let (d, s) = regs.swap_remove(0);
+            match (d, s) {
+                (Loc::R(d), Loc::R(s)) => self.a.swap(d, s),
+                (Loc::X(d), Loc::X(s)) => {
+                    for (x, y) in [(d, s), (s, d), (d, s)] {
+                        self.a.bits(0x57, x, y);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            for m in &mut regs {
+                if m.1 == d {
+                    m.1 = s;
+                }
+            }
+            regs.retain(|m| m.0 != m.1);
+        }
+        if busy {
+            through(self);
+        }
+        for (d, s) in late {
+            match d {
+                Loc::R(r) => self.load(r, s),
+                Loc::X(x) => self.load_float(0xf2, x, s),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Set the flags from a comparison and return its condition. Equality of
+    /// floats also needs the parity flag, which the caller handles.
+    fn compare(&mut self, op: Bin, ty: Ty, a: Src, b: Src) -> u8 {
+        if let Ty::F(n) = ty {
+            let f = if n == 64 { 0xf2 } else { 0xf3 };
+            // Unordered operands set the carry flag, so test for "above".
+            let (a, b, c) = match op {
+                Bin::Gt => (a, b, cc::A),
+                Bin::Ge => (a, b, cc::AE),
+                Bin::Lt => (b, a, cc::A),
+                Bin::Le => (b, a, cc::AE),
+                Bin::Ne => (a, b, cc::NE),
+                _ => (a, b, cc::E),
+            };
+            let x = self.float(f, a, 0);
+            let y = self.float_operand(b);
+            self.a.compare_float(f, x, y);
+            return c;
+        }
+        let (a, b, op) = if matches!(a, Src::K(_)) {
+            let mirrored = match op {
+                Bin::Lt => Bin::Gt,
+                Bin::Le => Bin::Ge,
+                Bin::Gt => Bin::Lt,
+                Bin::Ge => Bin::Le,
+                same => same,
+            };
+            (b, a, mirrored)
+        } else {
+            (a, b, op)
+        };
+        if let Some(k) = self.small(b) {
+            match self.src(a) {
+                Loc::R(r) if k == 0 => self.a.test(r, r),
+                Loc::K(v) => {
+                    self.a.imm(RAX, v);
+                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(RAX), k);
+                }
+                l => self.a.alu_imm(true, Alu::Cmp, self.rm(l), k),
+            }
+        } else {
+            let x = self.int(a, RAX);
+            let y = self.operand(b, RCX);
+            self.a.alu(true, Alu::Cmp, x, y);
+        }
+        let signed = matches!(ty, Ty::I(_));
+        match op {
+            Bin::Eq => cc::E,
+            Bin::Ne => cc::NE,
+            Bin::Lt if signed => cc::L,
+            Bin::Le if signed => cc::LE,
+            Bin::Gt if signed => cc::G,
+            Bin::Ge if signed => cc::GE,
+            Bin::Lt => cc::B,
+            Bin::Le => cc::BE,
+            Bin::Gt => cc::A,
+            _ => cc::AE,
+        }
+    }
+    /// Jumps that are taken when the comparison equals `when`.
+    fn test(&mut self, op: Bin, ty: Ty, a: Src, b: Src, when: bool) -> Vec<usize> {
+        let c = self.compare(op, ty, a, b);
+        if !ty.float() || !matches!(op, Bin::Eq | Bin::Ne) {
+            return vec![self.a.branch(if when { c } else { c ^ 1 })];
+        }
+        if (op == Bin::Ne) == when {
+            // Different or unordered.
+            return vec![self.a.branch(cc::P), self.a.branch(cc::NE)];
+        }
+        let skip = self.a.branch(cc::P);
+        let hit = self.a.branch(cc::E);
+        self.a.here(skip);
+        vec![hit]
+    }
+
+    fn bin(&mut self, op: Bin, ty: Ty, d: Reg, a: Src, b: Src) {
+        if op.compares() {
+            let c = self.compare(op, ty, a, b);
+            if ty.float() && matches!(op, Bin::Eq | Bin::Ne) {
+                let (parity, join) = if op == Bin::Eq {
+                    (cc::NP, Alu::And)
+                } else {
+                    (cc::P, Alu::Or)
+                };
+                self.a.setcc(c, RAX);
+                self.a.setcc(parity, RCX);
+                self.a.alu(false, join, RAX, Rm::Reg(RCX));
+            } else {
+                self.a.setcc(c, RAX);
+            }
+            let t = self.out(d);
+            self.a.extend(t, Rm::Reg(RAX), 8, false);
+            return self.done(d, t);
+        }
+        if let Ty::F(n) = ty {
+            return self.float_bin(op, if n == 64 { 0xf2 } else { 0xf3 }, d, a, b);
+        }
+        let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
+        let wide = bits == 64;
+        // A constant goes last where the order does not matter.
+        let free = !matches!(op, Bin::Sub | Bin::Div | Bin::Rem | Bin::Shl | Bin::Shr);
+        let (a, b) = if free && matches!(a, Src::K(_)) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        match op {
+            Bin::Div | Bin::Rem => return self.divide(op, ty, d, a, b),
+            Bin::Shl | Bin::Shr => {
+                let shift = match op {
+                    Bin::Shl => Shift::Shl,
+                    _ if signed => Shift::Sar,
+                    _ => Shift::Shr,
+                };
+                // Canonical values shift right as 64-bit numbers.
+                let whole = wide || op == Bin::Shr;
+                let mut t = self.out(d);
+                if let Src::K(n) = b {
+                    let l = self.src(a);
+                    self.load(t, l);
+                    self.a.shift(whole, shift, t, Some(n as u8 & 63));
+                } else {
+                    let n = self.src(b);
+                    self.load(RCX, n);
+                    t = if n == Loc::R(t) { RAX } else { t };
+                    let l = self.src(a);
+                    self.load(t, l);
+                    self.a.shift(whole, shift, t, None);
+                }
+                if op == Bin::Shl && !wide {
+                    self.a.extend(t, Rm::Reg(t), bits, signed);
+                }
+                return self.done(d, t);
+            }
+            Bin::Min | Bin::Max => {
+                let y = self.int(b, RCX);
+                let mut t = self.out(d);
+                let mut x = self.src(a);
+                let mut y = y;
+                if t == y {
+                    if let Loc::R(r) = x {
+                        (x, y) = (Loc::R(y), r);
+                    } else {
+                        t = RAX;
+                    }
+                }
+                self.load(t, x);
+                self.a.alu(true, Alu::Cmp, t, Rm::Reg(y));
+                let c = match (op, signed) {
+                    (Bin::Min, true) => cc::G,
+                    (Bin::Min, false) => cc::A,
+                    (_, true) => cc::L,
+                    _ => cc::B,
+                };
+                self.a.cmov(c, t, Rm::Reg(y));
+                return self.done(d, t);
+            }
+            _ => {}
+        }
+        // Bitwise results of canonical operands are canonical already.
+        let logic = matches!(op, Bin::And | Bin::Or | Bin::Xor);
+        let whole = wide || logic;
+        let t = self.out(d);
+        let imm = self.small(b);
+        let x = self.src(a);
+        match (op, x, self.src(b), imm) {
+            (Bin::Add, Loc::R(x), Loc::R(y), _) if x != t && y != t => {
+                self.a.lea(whole, t, Rm::Mem(x, Some((y, 0)), 0));
+            }
+            (Bin::Add, Loc::R(x), _, Some(k)) if x != t => {
+                self.a.lea(whole, t, Rm::Mem(x, None, k))
+            }
+            (Bin::Sub, Loc::R(x), _, Some(k)) if x != t && k != i32::MIN => {
+                self.a.lea(whole, t, Rm::Mem(x, None, -k));
+            }
+            (Bin::Mul, _, Loc::K(k), _) if k.is_power_of_two() => {
+                self.load(t, x);
+                self.a
+                    .shift(whole, Shift::Shl, t, Some(k.trailing_zeros() as u8));
+            }
+            (Bin::Mul, Loc::R(x), Loc::K(k @ (3 | 5 | 9)), _) => {
+                self.a.lea(
+                    whole,
+                    t,
+                    Rm::Mem(x, Some((x, (k - 1).trailing_zeros() as u8)), 0),
+                );
+            }
+            (Bin::Mul, Loc::R(_) | Loc::S(_), _, Some(k)) => {
+                let x = self.rm(x);
+                self.a.imul_imm(whole, t, x, k);
+            }
+            _ => {
+                let alu = match op {
+                    Bin::Add => Some(Alu::Add),
+                    Bin::Sub => Some(Alu::Sub),
+                    Bin::And => Some(Alu::And),
+                    Bin::Or => Some(Alu::Or),
+                    Bin::Xor => Some(Alu::Xor),
+                    _ => None,
+                };
+                // Update a frame slot in place.
+                if let (Some(alu), Loc::S(_), true) = (alu, x, whole && self.at(d) == x) {
+                    let place = self.rm(x);
+                    if let Some(k) = imm {
+                        self.a.alu_imm(true, alu, place, k);
+                    } else {
+                        let y = self.int(b, RCX);
+                        self.a.alu_to(alu, place, y);
+                    }
+                    return;
+                }
+                let (mut x, mut y, mut t) = (x, self.src(b), t);
+                if y == Loc::R(t) && x != y {
+                    if free && matches!(x, Loc::R(_)) {
+                        (x, y) = (y, x);
+                    } else {
+                        t = RAX;
+                    }
+                }
+                if let (Some(k), Some(alu)) = (imm, alu) {
+                    self.load(t, x);
+                    self.a.alu_imm(whole, alu, Rm::Reg(t), k);
+                } else {
+                    let y = if let Loc::K(k) = y {
+                        self.a.imm(RCX, k);
+                        Rm::Reg(RCX)
+                    } else {
+                        self.rm(y)
+                    };
+                    self.load(t, x);
+                    match alu {
+                        Some(alu) => self.a.alu(whole, alu, t, y),
+                        None => self.a.imul(whole, t, y),
+                    }
+                }
+                if !whole && (bits < 32 || signed) {
+                    self.a.extend(t, Rm::Reg(t), bits, signed);
+                }
+                return self.done(d, t);
+            }
+        }
+        if !whole && (bits < 32 || signed) {
+            self.a.extend(t, Rm::Reg(t), bits, signed);
+        }
+        self.done(d, t);
+    }
+
+    fn divide(&mut self, op: Bin, ty: Ty, d: Reg, a: Src, b: Src) {
+        let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
+        if let (Src::K(k), Src::R(_)) = (b, a) {
+            let by = if signed { (k as i64).unsigned_abs() } else { k };
+            if by > 1 && by <= 1 << 63 {
+                return self.divide_by(op, d, a, by, signed.then_some((k as i64) < 0), bits);
+            }
+        }
+        let wide = bits == 64;
+        let y = self.operand(b, RCX);
+        let x = self.src(a);
+        self.load(RAX, x);
+        if signed {
+            self.a.sign(wide);
+        } else {
+            self.a.alu(false, Alu::Xor, RDX, Rm::Reg(RDX));
+        }
+        self.a.unary(wide, if signed { 7 } else { 6 }, y);
+        let from = if op == Bin::Div { RAX } else { RDX };
+        if signed && !wide {
+            let t = self.out(d);
+            self.a.extend(t, Rm::Reg(from), bits, true);
+            return self.done(d, t);
+        }
+        self.done(d, from);
+    }
+
+    /// Multiply by a scaled reciprocal. `negative` is set for signed types.
+    fn divide_by(&mut self, op: Bin, d: Reg, a: Src, by: u64, negative: Option<bool>, bits: u8) {
+        let x = self.operand(a, RCX);
+        let power = by.is_power_of_two();
+        let k = by.trailing_zeros() as u8;
+        if negative.is_none() && power {
+            let t = self.out(d);
+            self.a.load(t, x);
+            if op == Bin::Div {
+                self.a.shift(true, Shift::Shr, t, Some(k));
+            } else if let Ok(mask) = i32::try_from(by - 1) {
+                self.a.alu_imm(false, Alu::And, Rm::Reg(t), mask);
+            } else {
+                self.a.shift(true, Shift::Shl, t, Some(64 - k));
+                self.a.shift(true, Shift::Shr, t, Some(64 - k));
+            }
+            return self.done(d, t);
+        }
+        if negative.is_some() && power {
+            // Round toward zero by adding by - 1 to negative values.
+            self.a.load(RDX, x);
+            self.a.shift(true, Shift::Sar, RDX, Some(63));
+            self.a.shift(true, Shift::Shr, RDX, Some(64 - k));
+            self.a.alu(true, Alu::Add, RDX, x);
+            self.a.shift(true, Shift::Sar, RDX, Some(k));
+        } else {
+            if negative.is_some() {
+                self.a.load(RCX, x);
+                self.a.shift(true, Shift::Sar, RCX, Some(63));
+                self.a.load(RAX, x);
+                self.a.alu(true, Alu::Xor, RAX, Rm::Reg(RCX));
+                self.a.alu(true, Alu::Sub, RAX, Rm::Reg(RCX));
+            }
+            // With 2^s <= by, m = 2^(64+s) / by + 1 is exact when m * by
+            // exceeds 2^(64+s) by at most 2^s, and always below 2^63.
+            let s = if bits <= 32 { 0 } else { by.ilog2() };
+            let scale = 1u128 << (64 + s);
+            let m = scale / u128::from(by) + 1;
+            let near = m * u128::from(by) - scale <= 1 << s;
+            let simple = bits <= 32 || negative.is_some() || near;
+            if simple {
+                // rax already holds the magnitude of a signed value.
+                let magnitude = negative.is_some();
+                self.a.imm(if magnitude { RDX } else { RAX }, m as u64);
+                self.a
+                    .unary(true, 4, if magnitude { Rm::Reg(RDX) } else { x });
+                self.a.shift(true, Shift::Shr, RDX, Some(s as u8));
+            } else {
+                // One more bit of precision, added back without overflow.
+                let m = (1u128 << (64 + s + 1)) / u128::from(by) + 1;
+                self.a.imm(RAX, m as u64);
+                self.a.unary(true, 4, x);
+                self.a.load(RAX, x);
+                self.a.alu(true, Alu::Sub, RAX, Rm::Reg(RDX));
+                self.a.shift(true, Shift::Shr, RAX, Some(1));
+                self.a.alu(true, Alu::Add, RDX, Rm::Reg(RAX));
+                self.a.shift(true, Shift::Shr, RDX, Some(s as u8));
+            }
+            if negative.is_some() {
+                self.a.alu(true, Alu::Xor, RDX, Rm::Reg(RCX));
+                self.a.alu(true, Alu::Sub, RDX, Rm::Reg(RCX));
+            }
+        }
+        if op == Bin::Div {
+            if negative == Some(true) {
+                self.a.unary(true, 3, Rm::Reg(RDX));
+            }
+            return self.done(d, RDX);
+        }
+        // The remainder does not depend on the divisor's sign.
+        if let Ok(by) = i32::try_from(by) {
+            self.a.imul_imm(true, RAX, Rm::Reg(RDX), by);
+        } else {
+            self.a.imm(RAX, by);
+            self.a.imul(true, RAX, Rm::Reg(RDX));
+        }
+        self.a.load(RDX, x);
+        self.a.alu(true, Alu::Sub, RDX, Rm::Reg(RAX));
+        self.done(d, RDX);
+    }
+
+    fn float_bin(&mut self, op: Bin, f: u8, d: Reg, a: Src, b: Src) {
+        if matches!(op, Bin::Min | Bin::Max) {
+            let x = self.float(f, a, 2);
+            let y = self.float(f, b, 1);
+            let pick = if op == Bin::Min { 0x5d } else { 0x5f };
+            self.a.compare_float(f, x, Rm::Reg(y));
+            let odd = self.a.branch(cc::P);
+            // Each order returns its second operand for equal values, so
+            // combining the bits of both settles the sign of zero.
+            self.a.load_float(f, 0, Rm::Reg(x));
+            self.a.sse(f, pick, 0, Rm::Reg(y));
+            self.a.load_float(f, 1, Rm::Reg(y));
+            self.a.sse(f, pick, 1, Rm::Reg(x));
+            self.a.bits(if op == Bin::Min { 0x56 } else { 0x54 }, 0, 1);
+            let end = self.a.jump();
+            // One is NaN: take the other.
+            self.a.here(odd);
+            self.a.load_float(f, 0, Rm::Reg(y));
+            self.a.compare_float(f, x, Rm::Reg(x));
+            let done = self.a.branch(cc::P);
+            self.a.load_float(f, 0, Rm::Reg(x));
+            self.a.here(done);
+            self.a.here(end);
+            return self.float_done(f, d, 0);
+        }
+        let code = match op {
+            Bin::Add => 0x58,
+            Bin::Mul => 0x59,
+            Bin::Sub => 0x5c,
+            _ => 0x5e,
+        };
+        let (mut a, mut b) = (a, b);
+        let t = self.float_out(d);
+        if self.src(b) == Loc::X(t) && matches!(op, Bin::Add | Bin::Mul) {
+            (a, b) = (b, a);
+        }
+        let t = if self.src(b) == Loc::X(t) && self.src(a) != Loc::X(t) {
+            0
+        } else {
+            t
+        };
+        let x = self.src(a);
+        let y = self.float_operand(b);
+        self.load_float(f, t, x);
+        self.a.sse(f, code, t, y);
+        self.float_done(f, d, t);
+    }
+
+    fn un(&mut self, op: Un, ty: Ty, d: Reg, a: Src) {
+        let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
+        if let Ty::F(n) = ty {
+            let f = if n == 64 { 0xf2 } else { 0xf3 };
+            let x = self.float(f, a, 0);
+            let t = self.float_out(d);
+            if op == Un::Sqrt {
+                self.a.sse(f, 0x51, t, Rm::Reg(x));
+                return self.float_done(f, d, t);
+            }
+            // Flip or clear the sign bit.
+            let sign = 1u64 << (n - 1);
+            let neg = op == Un::Neg;
+            self.a.imm(RAX, if neg { sign } else { sign - 1 });
+            self.a.bits_float(1, RAX);
+            self.a.load_float(f, t, Rm::Reg(x));
+            self.a.bits(if neg { 0x57 } else { 0x54 }, t, 1);
+            return self.float_done(f, d, t);
+        }
+        let t = self.out(d);
+        if matches!(op, Un::Neg | Un::Not) {
+            let l = self.src(a);
+            self.load(t, l);
+            if ty == Ty::Bool {
+                self.a.alu_imm(false, Alu::Xor, Rm::Reg(t), 1);
+            } else {
+                self.a
+                    .unary(true, if op == Un::Neg { 3 } else { 2 }, Rm::Reg(t));
+                if bits < 64 {
+                    self.a.extend(t, Rm::Reg(t), bits, signed);
+                }
+            }
+            return self.done(d, t);
+        }
+        let x = self.operand(a, RCX);
+        if op == Un::Abs {
+            self.a.load(RAX, x);
+            self.a.unary(true, 3, Rm::Reg(RAX));
+            self.a.cmov(cc::S, RAX, x);
+            if bits < 64 {
+                self.a.extend(RAX, Rm::Reg(RAX), bits, signed);
+            }
+            return self.done(d, RAX);
+        }
+        // Count over the value's own bits, without its sign extension.
+        self.a.extend(RDX, x, bits, false);
+        match op {
+            Un::Ctz => {
+                self.a.imm(RCX, bits.into());
+                self.a.scan(0xbc, RAX, Rm::Reg(RDX));
+                self.a.cmov(cc::E, RAX, Rm::Reg(RCX));
+            }
+            Un::Clz => {
+                self.a.imm(RCX, u64::MAX);
+                self.a.scan(0xbd, RAX, Rm::Reg(RDX));
+                self.a.cmov(cc::E, RAX, Rm::Reg(RCX));
+                self.a.unary(true, 3, Rm::Reg(RAX));
+                self.a
+                    .alu_imm(true, Alu::Add, Rm::Reg(RAX), i32::from(bits) - 1);
+            }
+            _ if self.popcnt => self.a.popcnt(RAX, Rm::Reg(RDX)),
+            _ => {
+                // Add neighboring fields of 1, 2 and 4 bits, then all bytes.
+                let mask = |g: &mut Self, r: u8, m: u64| {
+                    g.a.imm(RCX, m);
+                    g.a.alu(true, Alu::And, r, Rm::Reg(RCX));
+                };
+                self.a.load(RAX, Rm::Reg(RDX));
+                self.a.shift(true, Shift::Shr, RAX, Some(1));
+                mask(self, RAX, 0x5555_5555_5555_5555);
+                self.a.alu(true, Alu::Sub, RDX, Rm::Reg(RAX));
+                self.a.load(RAX, Rm::Reg(RDX));
+                self.a.shift(true, Shift::Shr, RDX, Some(2));
+                mask(self, RAX, 0x3333_3333_3333_3333);
+                mask(self, RDX, 0x3333_3333_3333_3333);
+                self.a.alu(true, Alu::Add, RDX, Rm::Reg(RAX));
+                self.a.load(RAX, Rm::Reg(RDX));
+                self.a.shift(true, Shift::Shr, RAX, Some(4));
+                self.a.alu(true, Alu::Add, RAX, Rm::Reg(RDX));
+                mask(self, RAX, 0x0f0f_0f0f_0f0f_0f0f);
+                self.a.imm(RCX, 0x0101_0101_0101_0101);
+                self.a.imul(true, RAX, Rm::Reg(RCX));
+                self.a.shift(true, Shift::Shr, RAX, Some(56));
+            }
+        }
+        self.done(d, RAX);
+    }
+
+    fn cast(&mut self, from: Ty, to: Ty, d: Reg, a: Src) {
+        let (bits, signed) = (to.bits(), matches!(to, Ty::I(_)));
+        let prefix = |t: Ty| if t == Ty::F(64) { 0xf2 } else { 0xf3 };
+        let f = prefix(if from.float() { from } else { to });
+        match (from.float(), to) {
+            (true, Ty::F(_)) => {
+                let x = self.float(f, a, 0);
+                if from == to {
+                    return self.float_done(f, d, x);
+                }
+                let t = self.float_out(d);
+                self.a.sse(f, 0x5a, t, Rm::Reg(x));
+                self.float_done(prefix(to), d, t);
+            }
+            (true, Ty::Bool) => {
+                self.bin(Bin::Ne, from, d, a, Src::K(0));
+            }
+            (true, _) => {
+                let x = self.float(f, a, 0);
+                self.a.float_to_int(f, RAX, Rm::Reg(x));
+                if to == U64 {
+                    // Values from 2^63 up convert after moving them down.
+                    let edge = if f == 0xf2 {
+                        0x43e0 << 48
+                    } else {
+                        0x5f00 << 16
+                    };
+                    let edge = self.constant(edge);
+                    self.a.compare_float(f, x, edge);
+                    let end = self.a.branch(cc::B);
+                    self.a.load_float(f, 1, Rm::Reg(x));
+                    self.a.sse(f, 0x5c, 1, edge);
+                    self.a.float_to_int(f, RAX, Rm::Reg(1));
+                    self.a.imm(RCX, 1 << 63);
+                    self.a.alu(true, Alu::Xor, RAX, Rm::Reg(RCX));
+                    self.a.here(end);
+                } else if bits < 64 {
+                    self.a.extend(RAX, Rm::Reg(RAX), bits, signed);
+                }
+                self.done(d, RAX);
+            }
+            (_, Ty::F(_)) => {
+                let t = self.float_out(d);
+                let x = self.int(a, RAX);
+                // The conversion keeps the upper half, a false dependency.
+                self.a.bits(0x57, t, t);
+                if from != U64 {
+                    self.a.int_to_float(f, t, Rm::Reg(x));
+                } else {
+                    self.a.test(x, x);
+                    let high = self.a.branch(cc::S);
+                    self.a.int_to_float(f, t, Rm::Reg(x));
+                    let end = self.a.jump();
+                    self.a.here(high);
+                    // Halve, keep the lost bit for rounding, then double.
+                    self.a.load(RCX, Rm::Reg(x));
+                    self.a.load(RDX, Rm::Reg(x));
+                    self.a.shift(true, Shift::Shr, RCX, Some(1));
+                    self.a.alu_imm(false, Alu::And, Rm::Reg(RDX), 1);
+                    self.a.alu(true, Alu::Or, RCX, Rm::Reg(RDX));
+                    self.a.int_to_float(f, t, Rm::Reg(RCX));
+                    self.a.sse(f, 0x58, t, Rm::Reg(t));
+                    self.a.here(end);
+                }
+                self.float_done(f, d, t);
+            }
+            (_, Ty::Bool) => self.bin(Bin::Ne, from, d, a, Src::K(0)),
+            _ => {
+                let fits = bits == 64
+                    || match (from, to) {
+                        (Ty::Bool, _) => true,
+                        (Ty::U(n), Ty::U(m)) | (Ty::I(n), Ty::I(m)) => n <= m,
+                        (Ty::U(n), Ty::I(m)) => n < m,
+                        _ => false,
+                    };
+                let t = self.out(d);
+                match self.src(a) {
+                    Loc::K(k) => self.a.imm(t, extend(to, k)),
+                    l if fits => self.load(t, l),
+                    l => self.a.extend(t, self.rm(l), bits, signed),
+                }
+                self.done(d, t);
+            }
+        }
+    }
+
+    /// base + i * size, using at most the two given registers.
+    fn memory(&mut self, ty: Ty, base: Src, i: Src, t: u8, u: u8) -> Rm {
+        let n = size(ty);
+        let b = self.int(base, t);
+        match i {
+            Src::K(k) => match i32::try_from(k.wrapping_mul(n)) {
+                Ok(at) => Rm::Mem(b, None, at),
+                Err(_) => {
+                    self.a.imm(u, k.wrapping_mul(n));
+                    Rm::Mem(b, Some((u, 0)), 0)
+                }
+            },
+            Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
+        }
+    }
+
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        let kind = |ty: Ty| match ty {
+            Ty::I(_) => 1,
+            Ty::F(_) => 2,
+            _ => 0,
+        };
+        let mut extra = Vec::new();
+        let name = match h {
+            Host::Write => "host_write",
+            Host::PutU => "host_put_u",
+            Host::PutI => "host_put_i",
+            Host::PutB => "host_put_b",
+            Host::PutF(Ty::F(32)) => "host_put_f32",
+            Host::PutF(_) => "host_put_f64",
+            Host::PutS => "host_put_s",
+            Host::PutFixed => "host_put_fixed",
+            Host::Read => "host_read",
+            Host::Digits(None) => "host_digits",
+            Host::Digits(Some(ty)) => {
+                extra.push(ty.bits().into());
+                if kind(ty) == 1 {
+                    "host_digits_i"
+                } else {
+                    "host_digits_u"
+                }
+            }
+            Host::Line => "host_line",
+            Host::Word => "host_word",
+            Host::Parse(ty) => {
+                extra.push(ty.bits().into());
+                ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
+            }
+            Host::Sort(ty) => {
+                extra.extend([u64::from(ty.bits()), kind(ty)]);
+                "host_sort"
+            }
+            Host::ArgCount => "host_arg_count",
+            Host::Arg => "host_arg",
+            Host::Count8 => "host_count8",
+            Host::Find8 => "host_find8",
+            Host::Sum8 => "host_sum8",
+            Host::Zero => "host_zero",
+            Host::Copy => "host_copy",
+            Host::Equal => "host_equal",
+            Host::Dict => "host_dict",
+            Host::Slot => "host_slot",
+            Host::Key => "host_key",
+            Host::Cut => "host_cut",
+            Host::Utf8 => "host_utf8",
+            Host::Hex => "host_hex",
+            Host::Flush => "host_flush",
+        };
+        let moves: Vec<_> = args
+            .iter()
+            .map(|s| self.src(*s))
+            .chain(extra.into_iter().map(Loc::K))
+            .enumerate()
+            .map(|(i, l)| (Loc::R(INT_ARGS[i]), l))
+            .collect();
+        self.copy(&moves);
+        let f = self.symbol(name);
+        self.a.call_symbol(f);
+        let more = self.symbol("host_more");
+        for (i, d) in d.iter().enumerate() {
+            match (i, self.at(*d)) {
+                (_, Loc::Gone) => {}
+                (0, Loc::X(x)) => self.a.bits_float(x, RAX),
+                (0, _) => self.done(*d, RAX),
+                (_, Loc::R(r)) => self.a.load(r, Rm::Sym(more, 8 * (i as i32 - 1))),
+                (_, Loc::X(x)) => self
+                    .a
+                    .load_float(0xf2, x, Rm::Sym(more, 8 * (i as i32 - 1))),
+                _ => {
+                    self.a.load(RCX, Rm::Sym(more, 8 * (i as i32 - 1)));
+                    self.done(*d, RCX);
+                }
+            }
+        }
+    }
+
+    /// Fixed places for a list of values, by type.
+    fn places(&mut self, types: impl Iterator<Item = bool>, ints: &[u8; 7]) -> Vec<Loc> {
+        let (mut i, mut x, mut a) = (0usize, 0, 0);
+        let places = types
+            .map(|float| {
+                if float && x < 6 {
+                    x += 1;
+                    Loc::X(x - 1)
+                } else if !float && i < 7 {
+                    i += 1;
+                    Loc::R(ints[i - 1])
+                } else {
+                    a += 1;
+                    Loc::A(a - 1)
+                }
+            })
+            .collect();
+        self.area = self.area.max(a);
+        places
+    }
+
+    fn leave(&mut self) {
+        for (i, l) in self.keep.clone().into_iter().enumerate() {
+            let at = Rm::Mem(RSP, None, (32 + 8 * self.slots) as i32 + 16 * i as i32);
+            match l {
+                Loc::R(r) => self.a.load(r, at),
+                Loc::X(x) => self.a.restore(x, at),
+                _ => {}
+            }
+        }
+        if self.frame != 0 {
+            self.a
+                .alu_imm(true, Alu::Add, Rm::Reg(RSP), self.frame as i32);
+        }
+        self.a.code.push(0xc3);
+    }
+
+    fn function(&mut self, index: usize) -> Option<()> {
+        let f = &self.m.funcs[index];
+        // Number this function's registers from zero.
+        let mut names = Vec::new();
+        for r in &f.params {
+            self.local[*r as usize] = names.len() as u32;
+            names.push(*r);
+        }
+        let mut ops = f.ops.clone();
+        for op in &ops {
+            let mut name = |r: Reg| {
+                if self.local[r as usize] == u32::MAX {
+                    self.local[r as usize] = names.len() as u32;
+                    names.push(r);
+                }
+            };
+            reads(op, &mut name);
+            writes(op, &mut name);
+        }
+        let local = |r: Reg| self.local[r as usize] as usize;
+        join(&mut ops, names.len(), local);
+        let float: Vec<bool> = names
+            .iter()
+            .map(|r| self.m.regs[*r as usize].float())
+            .collect();
+
+        // Blocks, and how deeply loops nest around each instruction.
+        let n = ops.len();
+        let mut heads = vec![false; n + 1];
+        let mut nest = vec![0i32; n + 1];
+        let mut loops = vec![false; n + 1];
+        heads[0] = true;
+        for (k, op) in ops.iter().enumerate() {
+            if let Some(t) = target(op) {
+                heads[t] = true;
+                heads[k + 1] = true;
+                if t <= k {
+                    nest[t] += 1;
+                    nest[k + 1] -= 1;
+                    loops[t] = true;
+                }
+            } else if stops(op) {
+                heads[k + 1] = true;
+            }
+        }
+        for k in 1..=n {
+            nest[k] += nest[k - 1];
+        }
+        let starts: Vec<usize> = (0..n).filter(|k| heads[*k]).collect();
+        let mut block = vec![0; n + 1];
+        for (b, w) in starts.iter().enumerate() {
+            block[*w] = b;
+        }
+        let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
+
+        // Live registers at the start of each block, to a fixed point. Code
+        // whose result nobody reads does not keep its operands alive.
+        let words = names.len().div_ceil(64).max(1);
+        let mut live = vec![0u64; words * starts.len()];
+        let mut now = vec![0u64; words];
+        let set = |v: &mut [u64], i: usize| v[i / 64] |= 1 << (i % 64);
+        let clear = |v: &mut [u64], i: usize| v[i / 64] &= !(1 << (i % 64));
+        let has = |v: &[u64], i: usize| v[i / 64] >> (i % 64) & 1 != 0;
+        let after = |live: &[u64], now: &mut [u64], b: usize| {
+            now.fill(0);
+            let last = end(b) - 1;
+            let mut join = |b: usize| {
+                for (x, y) in now.iter_mut().zip(&live[b * words..][..words]) {
+                    *x |= y;
+                }
+            };
+            if let Some(t) = target(&ops[last]) {
+                join(block[t]);
+            }
+            if !stops(&ops[last]) && last + 1 < n {
+                join(b + 1);
+            }
+        };
+        loop {
+            let mut same = true;
+            for b in (0..starts.len()).rev() {
+                after(&live, &mut now, b);
+                for op in ops[starts[b]..end(b)].iter().rev() {
+                    if pure(op).is_some_and(|d| !has(&now, local(d))) {
+                        continue;
+                    }
+                    writes(op, |r| clear(&mut now, local(r)));
+                    reads(op, |r| set(&mut now, local(r)));
+                }
+                let old = &mut live[b * words..][..words];
+                if *old != *now {
+                    old.copy_from_slice(&now);
+                    same = false;
+                }
+            }
+            if same {
+                break;
+            }
+        }
+
+        // One interval per register, with its expected number of accesses.
+        const NONE: Span = (u32::MAX, 0);
+        let mut spans = vec![NONE; names.len()];
+        let mut heat = vec![0f32; names.len()];
+        let mut dead = vec![false; n];
+        let grow = |s: &mut Span, at: u32| *s = (s.0.min(at), s.1.max(at));
+        for (b, &start) in starts.iter().enumerate() {
+            after(&live, &mut now, b);
+            let (first, last) = (start as u32, end(b) as u32);
+            for (w, word) in now.iter().enumerate() {
+                let mut word = *word;
+                while word != 0 {
+                    let i = 64 * w + word.trailing_zeros() as usize;
+                    grow(&mut spans[i], 2 * last + 1);
+                    word &= word - 1;
+                }
+            }
+            for k in (starts[b]..end(b)).rev() {
+                let op = &ops[k];
+                if pure(op).is_some_and(|d| !has(&now, local(d))) {
+                    dead[k] = true;
+                    continue;
+                }
+                let heavy = 8f32.powi(nest[k].min(8));
+                let at = 2 * k as u32 + 2;
+                writes(op, |r| {
+                    let i = local(r);
+                    // A result that nobody reads needs no place.
+                    if has(&now, i) {
+                        grow(&mut spans[i], at + 1);
+                        heat[i] += heavy;
+                    }
+                    clear(&mut now, i);
+                });
+                reads(op, |r| {
+                    let i = local(r);
+                    grow(&mut spans[i], at);
+                    heat[i] += heavy;
+                    set(&mut now, i);
+                });
+            }
+            for (w, word) in now.iter().enumerate() {
+                let mut word = *word;
+                while word != 0 {
+                    let i = 64 * w + word.trailing_zeros() as usize;
+                    grow(&mut spans[i], 2 * first + 1);
+                    word &= word - 1;
+                }
+            }
+        }
+
+        // A service writes all its results, even one that no path reads from
+        // here. Only a value without any reader may do without a place.
+        for (k, op) in ops.iter().enumerate() {
+            if pure(op).is_none() {
+                writes(op, |r| {
+                    let s = &mut spans[local(r)];
+                    if *s != NONE {
+                        grow(s, 2 * k as u32 + 3);
+                    }
+                });
+            }
+        }
+
+        // What calls change, by position.
+        let mut calls: Vec<(u32, u32)> = Vec::new();
+        for (k, op) in ops.iter().enumerate() {
+            match op {
+                Op::Call { f, .. } => calls.push((2 * k as u32 + 2, self.changes[*f as usize])),
+                Op::Host { .. } => calls.push((2 * k as u32 + 2, HOST_CHANGES)),
+                _ => {}
+            }
+        }
+        let params: Vec<bool> = f.params.iter().map(|r| float[local(*r)]).collect();
+        let places = self.places(params.iter().copied(), &INT_ARGS);
+        let local = |r: Reg| self.local[r as usize] as usize;
+
+        // A register that a value would like to share, to save a move.
+        let mut wish: Vec<Option<Loc>> = vec![None; names.len()];
+        let mut friend: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+        for (r, p) in f.params.iter().zip(&places) {
+            wish[local(*r)] = Some(*p);
+        }
+        for op in &ops {
+            let pair = match op {
+                Op::Set { d, s: Src::R(s) } => Some((*d, *s)),
+                Op::Bin {
+                    d,
+                    a: Src::R(s),
+                    op,
+                    ..
+                } if !op.compares() => Some((*d, *s)),
+                Op::Cast {
+                    d, a: Src::R(s), ..
+                } => Some((*d, *s)),
+                _ => None,
+            };
+            if let Some((x, y)) = pair
+                && x != y
+                && float[local(x)] == float[local(y)]
+            {
+                friend[local(x)].push(local(y));
+                friend[local(y)].push(local(x));
+            }
+            let Op::Call { args, f, .. } = op else {
+                continue;
+            };
+            let types: Vec<bool> = self.m.funcs[*f as usize]
+                .params
+                .iter()
+                .map(|r| self.m.regs[*r as usize].float())
+                .collect();
+            let (mut i, mut x) = (0, 0);
+            for (s, float) in args.iter().zip(types) {
+                let k = if float { &mut x } else { &mut i };
+                *k += 1;
+                if let Src::R(r) = s {
+                    let place = if float {
+                        Loc::X(*k as u8 - 1)
+                    } else {
+                        Loc::R(*INT_ARGS.get(*k - 1).unwrap_or(&0))
+                    };
+                    wish[local(*r)].get_or_insert(place);
+                }
+            }
+        }
+
+        // Hot values with short lives choose first.
+        let mut order = Vec::new();
+        for i in 0..names.len() {
+            if spans[i] != NONE {
+                // The bits of positive floats order like the numbers.
+                let worth = heat[i] / (spans[i].1 - spans[i].0 + 8) as f32;
+                order.push((u64::from(!worth.to_bits()), i as u64));
+            }
+        }
+        arrange(&mut order);
+        let mut taken: Vec<Vec<Span>> = vec![Vec::new(); 32];
+        let mut locs = vec![Loc::Gone; names.len()];
+        let mut slots: Vec<Vec<Span>> = Vec::new();
+        let mut used = 0u32;
+        let clash = |taken: &[Span], s: Span| {
+            let i = taken.partition_point(|t| t.1 < s.0);
+            taken.get(i).is_some_and(|t| t.0 <= s.1)
+        };
+        let insert = |taken: &mut Vec<Span>, s: Span| {
+            let i = taken.partition_point(|t| t.1 < s.0);
+            taken.insert(i, s);
+        };
+        for (_, i) in order {
+            let i = i as usize;
+            let s = spans[i];
+            // Calls inside the interval, not at its ends, change registers.
+            let from = calls.partition_point(|c| c.0 < s.0);
+            let lost = calls[from..]
+                .iter()
+                .take_while(|c| c.0 < s.1)
+                .fold(0, |m, c| m | c.1);
+            let index = |l: Loc| bit(l).trailing_zeros() as usize;
+            let free = |l: &Loc| bit(*l) & lost == 0 && !clash(&taken[index(*l)], s);
+            let pool = |l: &Loc| match l {
+                Loc::R(r) => !float[i] && INTS.contains(r),
+                Loc::X(x) => float[i] && *x > 2,
+                _ => false,
+            };
+            let near = friend[i]
+                .iter()
+                .map(|f| locs[*f])
+                .chain(wish[i])
+                .filter(pool)
+                .find(free);
+            let best = near.or_else(|| {
+                // Prefer registers that need no saving, or are saved already.
+                let all: Vec<Loc> = if float[i] {
+                    FLOATS.iter().map(|x| Loc::X(*x)).collect()
+                } else {
+                    INTS.iter().map(|r| Loc::R(*r)).collect()
+                };
+                let cheap = |l: &Loc| !saved(*l) || used & bit(*l) != 0;
+                all.iter().copied().filter(cheap).find(free).or_else(|| {
+                    // Saving costs two memory accesses.
+                    all.iter().copied().filter(|_| heat[i] > 2.0).find(free)
+                })
+            });
+            locs[i] = best.unwrap_or_else(|| {
+                let k = slots.iter().position(|t| !clash(t, s)).unwrap_or_else(|| {
+                    slots.push(Vec::new());
+                    slots.len() - 1
+                });
+                insert(&mut slots[k], s);
+                Loc::S(k as u32)
+            });
+            if let Some(l) = best {
+                insert(&mut taken[index(l)], s);
+                used |= bit(l);
+            }
+        }
+
+        self.keep = (0..16)
+            .map(Loc::R)
+            .chain((0..16).map(Loc::X))
+            .filter(|l| saved(*l) && used & bit(*l) != 0)
+            .collect();
+        self.slots = (slots.len() as u32).next_multiple_of(2);
+        let calling = ops
+            .iter()
+            .any(|o| matches!(o, Op::Call { .. } | Op::Host { .. } | Op::Exit { .. }));
+        let bytes = 8 * self.slots + 16 * self.keep.len() as u32;
+        // Calls need shadow space, and a stack aligned to 16 bytes.
+        self.frame = if bytes == 0 && !calling {
+            0
+        } else {
+            32 + bytes + 8
+        };
+        if self.frame > MAX_FRAME {
+            return None;
+        }
+        let returned: Vec<bool> = f.returns.iter().map(|t| t.float()).collect();
+        let rets = self.places(returned.into_iter(), &INT_RETS);
+        let volatile = |m: u32| m & HOST_CHANGES;
+        let mut changes = volatile(used);
+        let mut below = 0;
+        for l in places.iter().chain(&rets) {
+            changes |= volatile(bit(*l));
+        }
+        for (_, m) in &calls {
+            changes |= m;
+        }
+        for op in &ops {
+            if let Op::Call { f, .. } = op {
+                below = below.max(self.stack[*f as usize]);
+            }
+        }
+        self.changes[index] = changes;
+        self.stack[index] = below + self.frame + 8;
+        self.locs = locs;
+
+        // Prologue.
+        self.a.align(16);
+        self.starts[index] = self.a.code.len();
+        if self.frame != 0 {
+            // Touch each page in order, so that the guard page can grow.
+            for page in 1..=self.frame / 4096 {
+                self.a
+                    .alu_imm(true, Alu::Or, Rm::Mem(RSP, None, -(4096 * page as i32)), 0);
+            }
+            self.a
+                .alu_imm(true, Alu::Sub, Rm::Reg(RSP), self.frame as i32);
+        }
+        for (i, l) in self.keep.clone().into_iter().enumerate() {
+            let at = Rm::Mem(RSP, None, (32 + 8 * self.slots) as i32 + 16 * i as i32);
+            match l {
+                Loc::R(r) => self.a.store(at, r),
+                Loc::X(x) => self.a.save(at, x),
+                _ => {}
+            }
+        }
+        // A parameter that only unreachable code reads has no claim to its
+        // place at the entry. Its copy could hit one that is needed.
+        let moves: Vec<_> = f
+            .params
+            .iter()
+            .zip(&places)
+            .enumerate()
+            .filter(|(i, _)| has(&live, *i))
+            .map(|(_, (r, p))| (self.at(*r), *p))
+            .collect();
+        self.copy(&moves);
+
+        let mut spots = vec![0; n + 1];
+        let mut jumps: Vec<(usize, usize)> = Vec::new();
+        for k in 0..n {
+            // A loop whose test repeats at its end starts after that test.
+            let tested = |k: usize| loops[k] && matches!(ops[k], Op::Branch { .. });
+            if loops[k] && !tested(k) || k > 0 && tested(k - 1) {
+                self.a.align(16);
+            }
+            spots[k] = self.a.code.len();
+            if dead[k] {
+                continue;
+            }
+            match &ops[k] {
+                Op::Set { d, s } => {
+                    if *s == Src::R(*d) {
+                        continue;
+                    }
+                    let (to, from) = (self.at(*d), self.src(*s));
+                    match (to, from) {
+                        (Loc::S(_), Loc::K(v)) if i32::try_from(v as i64).is_ok() => {
+                            self.a.store_imm(8, self.rm(to), v as i32);
+                        }
+                        _ => self.copy(&[(to, from)]),
+                    }
+                }
+                Op::Bin { op, ty, d, a, b } => self.bin(*op, *ty, *d, *a, *b),
+                Op::Un { op, ty, d, a } => self.un(*op, *ty, *d, *a),
+                Op::Cast { from, to, d, a } => self.cast(*from, *to, *d, *a),
+                Op::Guard { op, ty, a, b, trap } => {
+                    for at in self.test(*op, *ty, *a, *b, false) {
+                        self.traps.push((u64::from(*trap), at as u64));
+                    }
+                }
+                Op::Jump { to } => {
+                    let to = *to as usize;
+                    // Repeat the test of a loop at its end.
+                    if let Some(Op::Branch {
+                        op,
+                        ty,
+                        a,
+                        b,
+                        when,
+                        to: out,
+                    }) = ops.get(to)
+                        && to <= k
+                    {
+                        for at in self.test(*op, *ty, *a, *b, !when) {
+                            jumps.push((at, to + 1));
+                        }
+                        if *out as usize != k + 1 {
+                            jumps.push((self.a.jump(), *out as usize));
+                        }
+                    } else if to != k + 1 {
+                        jumps.push((self.a.jump(), to));
+                    }
+                }
+                Op::Branch {
+                    op,
+                    ty,
+                    a,
+                    b,
+                    when,
+                    to,
+                } => {
+                    for at in self.test(*op, *ty, *a, *b, *when) {
+                        jumps.push((at, *to as usize));
+                    }
+                }
+                Op::Addr { d, at, data } => {
+                    let t = self.out(*d);
+                    self.a.lea(
+                        true,
+                        t,
+                        Rm::Sym(if *data { DATA } else { STORAGE }, *at as i32),
+                    );
+                    self.done(*d, t);
+                }
+                Op::Load { ty, d, base, i } => {
+                    let from = self.memory(*ty, *base, *i, RCX, RDX);
+                    if let Ty::F(n) = ty {
+                        let f = if *n == 64 { 0xf2 } else { 0xf3 };
+                        let t = self.float_out(*d);
+                        self.a.load_float(f, t, from);
+                        self.float_done(f, *d, t);
+                    } else {
+                        let t = self.out(*d);
+                        let bits = 8 * size(*ty) as u8;
+                        self.a.extend(t, from, bits, matches!(ty, Ty::I(_)));
+                        self.done(*d, t);
+                    }
+                }
+                Op::Store { ty, base, i, v } => {
+                    let to = self.memory(*ty, *base, *i, RCX, RDX);
+                    let bytes = size(*ty) as u8;
+                    let from = self.src(*v);
+                    match (from, self.small(*v)) {
+                        (Loc::X(x), _) => {
+                            let f = if bytes == 8 { 0xf2 } else { 0xf3 };
+                            self.a.store_float(f, to, x);
+                        }
+                        (Loc::K(k), _) if bytes < 8 => self.a.store_imm(bytes, to, k as i32),
+                        (_, Some(k)) => self.a.store_imm(bytes, to, k),
+                        _ => {
+                            let r = self.int(*v, RAX);
+                            self.a.store_low(bytes, to, r);
+                        }
+                    }
+                }
+                Op::Call { f, args, d } => {
+                    let callee = &self.m.funcs[*f as usize];
+                    let types: Vec<bool> = callee
+                        .params
+                        .iter()
+                        .map(|r| self.m.regs[*r as usize].float())
+                        .collect();
+                    let places = self.places(types.into_iter(), &INT_ARGS);
+                    let moves: Vec<_> = places
+                        .into_iter()
+                        .zip(args.iter().map(|s| self.src(*s)))
+                        .collect();
+                    self.copy(&moves);
+                    let at = self.a.call();
+                    self.calls.push((at, *f));
+                    let types: Vec<bool> = callee.returns.iter().map(|t| t.float()).collect();
+                    let places = self.places(types.into_iter(), &INT_RETS);
+                    let moves: Vec<_> = d.iter().map(|r| self.at(*r)).zip(places).collect();
+                    self.copy(&moves);
+                }
+                Op::Host { h, args, d } => self.host(*h, args, d),
+                Op::Ret { v } => {
+                    let moves: Vec<_> = rets
+                        .iter()
+                        .copied()
+                        .zip(v.iter().map(|s| self.src(*s)))
+                        .collect();
+                    self.copy(&moves);
+                    self.leave();
+                }
+                Op::Trap { trap } => {
+                    let at = self.a.jump();
+                    self.traps.push((u64::from(*trap), at as u64));
+                }
+                Op::Exit { v } => {
+                    let v = self.src(*v);
+                    self.load(RCX, v);
+                    let f = self.symbol("host_exit");
+                    self.a.call_symbol(f);
+                }
+            }
+        }
+        spots[n] = self.a.code.len();
+        for (at, to) in jumps {
+            self.a.point(at, spots[to]);
+        }
+        Some(())
+    }
+}
+
+/// Options that the generated startup code carries.
+pub struct Config {
+    pub max_output: Option<u64>,
+    /// Use the population count instruction.
+    pub popcnt: bool,
+}
+
+/// None when the program needs more stack than a default thread offers, or
+/// when the linker declines.
+pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
+    let mut g = Gen {
+        m,
+        a: Asm::default(),
+        starts: vec![usize::MAX; m.funcs.len()],
+        changes: vec![0; m.funcs.len()],
+        stack: vec![0; m.funcs.len()],
+        calls: Vec::new(),
+        traps: Vec::new(),
+        consts: Vec::new(),
+        seen: HashMap::default(),
+        area: 0,
+        symbols: Vec::new(),
+        popcnt: config.popcnt,
+        local: vec![u32::MAX; m.regs.len()],
+        locs: Vec::new(),
+        frame: 0,
+        keep: Vec::new(),
+        slots: 0,
+    };
+    // The entry point comes first and never returns.
+    g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 40);
+    let args = m.funcs.iter().flat_map(|f| &f.ops).any(|o| {
+        matches!(
+            o,
+            Op::Host {
+                h: Host::Arg | Host::ArgCount,
+                ..
+            }
+        )
+    });
+    if args || config.max_output.is_some() {
+        g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
+        g.a.imm(RDX, args.into());
+        let f = g.symbol("host_start");
+        g.a.call_symbol(f);
+    }
+    let at = g.a.call();
+    g.calls.push((at, m.entry));
+    g.a.load(RCX, Rm::Reg(RAX));
+    let f = g.symbol("host_exit");
+    g.a.call_symbol(f);
+
+    // Callees before callers.
+    let mut order = Vec::new();
+    let mut state = vec![0u8; m.funcs.len()];
+    let mut pending = vec![m.entry as usize];
+    while let Some(&i) = pending.last() {
+        if state[i] == 0 {
+            state[i] = 1;
+            for op in &m.funcs[i].ops {
+                if let Op::Call { f, .. } = op
+                    && state[*f as usize] == 0
+                {
+                    pending.push(*f as usize);
+                }
+            }
+        } else {
+            pending.pop();
+            if state[i] == 1 {
+                state[i] = 2;
+                order.push(i);
+            }
+        }
+    }
+    for i in order {
+        g.function(i)?;
+    }
+    if g.stack[m.entry as usize] > 700 << 10 {
+        return None;
+    }
+    for (at, f) in std::mem::take(&mut g.calls) {
+        g.a.point(at, g.starts[f as usize]);
+    }
+
+    // One short block per trap that code can reach.
+    let mut texts = Vec::new();
+    let mut traps = std::mem::take(&mut g.traps);
+    arrange(&mut traps);
+    let mut ends = Vec::new();
+    let mut last = None;
+    for (id, at) in traps {
+        if last.is_none_or(|(seen, _)| seen != id) {
+            last = Some((id, g.a.code.len()));
+            let text = &m.traps[id as usize];
+            g.a.lea(true, RCX, Rm::Sym(TEXTS, texts.len() as i32));
+            g.a.imm(RDX, text.len() as u64 + 1);
+            ends.push(g.a.jump());
+            texts.extend_from_slice(text.as_bytes());
+            texts.push(b'\n');
+        }
+        g.a.point(at as usize, last.unwrap().1);
+    }
+    for at in &ends {
+        g.a.here(*at);
+    }
+    if !ends.is_empty() {
+        g.a.alu_imm(true, Alu::And, Rm::Reg(RSP), -16);
+        g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 32);
+        let f = g.symbol("host_trap");
+        g.a.call_symbol(f);
+    }
+
+    let mut object = Object::default();
+    let mut code = Section::new(link::TEXT, g.a.code, 16);
+    code.relocs = g.a.relocs;
+    let zero = |size: u32| {
+        let mut s = Section::new(link::BSS, Vec::new(), 16);
+        s.size = size;
+        s
+    };
+    let sections = [
+        code,
+        Section::new(link::RDATA, &m.data[..], 16),
+        zero(m.storage),
+        Section::new(link::RDATA, g.consts, 8),
+        Section::new(link::RDATA, texts, 1),
+        zero(8 * g.area),
+    ];
+    object.sections.extend(sections);
+    // The fixed symbols name the sections after the code.
+    for k in 0..FIXED {
+        object.symbols.push(Symbol {
+            name: "",
+            section: Some(k + 1),
+            value: 0,
+            public: false,
+        });
+    }
+    for name in g.symbols {
+        object.symbols.push(Symbol {
+            name,
+            section: None,
+            value: 0,
+            public: true,
+        });
+    }
+    object.symbols.push(Symbol {
+        name: "start",
+        section: Some(0),
+        value: 0,
+        public: true,
+    });
+    link::link(&[object, Object::parse(HOST)?], "start")
+}

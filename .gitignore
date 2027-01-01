@@ -1,0 +1,11 @@
+/target/
+/bench/peers/target/
+/bin/
+/out/
+/larp.exe
+/larp
+*.pdb
+*.obj
+*.vsix
+__pycache__/
+!/src/ir/host.obj

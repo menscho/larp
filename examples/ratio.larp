@@ -1,0 +1,13 @@
+(struct Reading (total u64) (samples u64))
+(result Average u64)
+
+(fn average ((r Reading)) Average (!)
+  (if (== (field r samples) 0)
+    (err Average 1)
+    (ok Average (/ (field r total) (field r samples)))))
+
+(test empty (== (error (average (new Reading 3 0))) 1))
+(test measured (== (unwrap (average (new Reading 21 3))) 7))
+
+(let r (average (new Reading 84 2)))
+(if (is_ok r) (print (unwrap r)) (print "No samples"))

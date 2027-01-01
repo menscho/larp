@@ -1,0 +1,42 @@
+namespace peers.sieve_words
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let odd = Vec.filled(131072, 0u64)
+    odd[0] = 1
+    let p: u64 = 3
+    while p * p < 16777216 {
+        let i = p >> 1
+        if (odd[i >> 6] & (1u64 << (i & 63))) == 0 {
+            let j = (p * p) >> 1
+            if p <= 32 {
+                let base = ((j + 63) >> 6) << 6
+                while j < base {
+                    odd[j >> 6] |= 1u64 << (j & 63)
+                    j += p
+                }
+                let mask: u64 = 0
+                while j < base + 64 {
+                    mask |= 1u64 << (j - base)
+                    j += p
+                }
+                let phase = 64u64 % p
+                let first = base >> 6
+                for k in first..131072u64 {
+                    odd[k] |= mask
+                    mask = (mask >> phase) | (mask << (p - phase))
+                }
+            } else {
+                while j < 8388608 {
+                    odd[j >> 6] |= 1u64 << (j & 63)
+                    j += p
+                }
+            }
+        }
+        p += 2
+    }
+    let crossed: u64 = 0
+    for word in odd.view_of() { crossed += word.popcount() }
+    let total = 8388609u64 - crossed
+    std.sys.Stdio.write_out("$total\n")?
+}

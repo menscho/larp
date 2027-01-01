@@ -1,0 +1,4 @@
+(fn squares ((end u64)) u64 (!) (sum i 1 end (* i i)))
+(test empty (== (squares 1) 0))
+(test three (== (squares 4) 14))
+(print (squares 101))

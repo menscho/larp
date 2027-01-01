@@ -1,0 +1,14 @@
+(app "Dashboard"
+  (size 620 330)
+  (theme dark)
+  (column
+    (text "System monitor")
+    (row (text "Processor usage (%)") (label cpu_value "Sampling"))
+    (meter cpu (sys_cpu))
+    (row (text "Memory usage (%)") (label ram_value ""))
+    (meter ram (sys_ram))
+    (button "Exit" (close)))
+  (on start (show ram_value (sys_ram)))
+  (every 1000 (refresh)
+    (show cpu_value (sys_cpu))
+    (show ram_value (sys_ram))))

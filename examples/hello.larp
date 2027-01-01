@@ -1,0 +1,6 @@
+(fn square ((x u64)) u64 (!) (* x x))
+(fn main () i32 (! out)
+  (print "larp")
+  (print (square 12))
+  0)
+(test square_12 (== (square 12) 144))

@@ -1,0 +1,8 @@
+; Sort 4194304 pseudorandom integers and print a position-dependent checksum.
+(buf v u32 4194304)
+(var x 88172645463325252)
+(for i 0 (len v)
+  (^= x (<< x 13)) (^= x (>> x 7)) (^= x (<< x 17))
+  (put v i (u32 (>> x 32))))
+(sort v)
+(print (sum i 0 (len v) (* (+ i 1) (u64 (get v i)))))

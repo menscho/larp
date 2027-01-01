@@ -1,0 +1,7 @@
+(buf data u8 8192)
+(while true
+  (let n (read data))
+  (if (== n 0) (break))
+  (let kept (filter c (slice data 0 n) (and (>= c 97) (<= c 122))))
+  (map c (slice data 0 kept) (- c 32))
+  (write data kept))

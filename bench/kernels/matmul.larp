@@ -1,0 +1,9 @@
+; Multiply two 300 by 300 matrices, rows first so that the inner loop can vectorize.
+(buf a f64 90000) (buf b f64 90000) (buf c f64 90000)
+(for i 0 90000 (put a i (f64 (% (* i 7) 13))) (put b i (f64 (% (* i 5) 11))))
+(for i 0 300
+  (for k 0 300
+    (let s (get a (+ (* i 300) k)))
+    (for j 0 300
+      (+= (get c (+ (* i 300) j)) (* s (get b (+ (* k 300) j)))))))
+(print (sum c) " " (get c 12345))

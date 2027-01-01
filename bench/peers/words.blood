@@ -1,0 +1,24 @@
+namespace peers.words
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let counts: Map<str, u64> = Map.new()
+    let bytes = std.bytes.of_str(text)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if std.bytes.is_space(bytes[i]) {
+            if i > start { add(mut counts, text[start..i]) }
+            start = i + 1
+        }
+    }
+    if start < bytes.len() { add(mut counts, text[start..bytes.len()]) }
+    let top: u64 = 0
+    for n in counts.values_view() { top = std.num.max(top, n) }
+    std.sys.Stdio.write_out("${counts.len()} $top\n")?
+}
+
+@inline
+priv fn add(mut counts: Map<str, u64>, word: view str) {
+    let at = counts.ensure_str(word, 0u64)
+    counts.with_value_mut(at) { n => n += 1 }
+}

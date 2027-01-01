@@ -1,0 +1,15 @@
+namespace peers.lines
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.os.from_raw(0)
+    defer std.os.close(move fd)?
+    let data = Vec.filled(65536, 0u8)
+    let total: u64 = 0
+    while true {
+        let n = fd.read(mut data)?
+        if n == 0 { break }
+        total += std.bytes.count_byte(data.view_of()[..n], 10)
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}

@@ -1,0 +1,627 @@
+{
+ "note": "Larp 0.6 after the first changes, same tasks. Later changes of the compiler have not been measured.",
+ "model": "haiku",
+ "date": "2027-01-01",
+ "samples": 2,
+ "repairs": 4,
+ "summary": {
+  "larp": {
+   "stages": 28,
+   "accepted": 27,
+   "first_correct": 23,
+   "first_builds": 24,
+   "attempts": 32,
+   "input_tokens": 97020,
+   "output_tokens": 78216,
+   "tokens_per_accepted": 6490,
+   "usd": 0.0549,
+   "errors": 0
+  }
+ },
+ "runs": [
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "latency",
+   "kind": "stream",
+   "stage": 0,
+   "input": 2889,
+   "output": 804,
+   "usd": 0.0012052999999999999,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(var count 0)\n(var big 0)\n(var mx 0)\n(for x (ints u64)\n  (+= count 1)\n  (cond ((>= x 200) (+= big 1)))\n  (set mx (max mx x)))\n(cond ((== count 0) (print \"no samples\"))\n      (else (print count) (print big) (print mx)))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "longest",
+   "kind": "stream",
+   "stage": 0,
+   "input": 2893,
+   "output": 1008,
+   "usd": 0.0012249,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": false,
+   "accepted": false,
+   "log": [
+    {
+     "source": "(var best 0)\n(var at 0)\n(var k 0)\n(for line (lines)\n  (+= k 1)\n  (let m (if (== (len line) 0) 0 (if (== (get line (- (len line) 1)) 13) (- (len line) 1) (len line))))\n  (if (> m best) (do (set best m) (set at k))))\n(print best \" \" at)\n",
+     "problem": "hidden case 0"
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "deviation",
+   "kind": "numeric",
+   "stage": 0,
+   "input": 2910,
+   "output": 1370,
+   "usd": 0.0014127,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(var n 0)\n(var mean 0.0)\n(var m2 0.0)\n(for w (words)\n  (let x (parse f64 w))\n  (+= n 1)\n  (let d (- x mean))\n  (set mean (+ mean (/ d (f64 n))))\n  (set m2 (+ m2 (* d (- x mean)))))\n(if (== n 0)\n  (print \"no data\")\n  (do\n    (print n)\n    (print (fixed mean 3))\n    (print (fixed (sqrt (/ m2 (f64 n))) 3))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "collatz",
+   "kind": "numeric",
+   "stage": 0,
+   "input": 2894,
+   "output": 2024,
+   "usd": 0.0017356000000000001,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(var n 0)\n(for v (ints u64) (set n v))\n\n(var best 1)\n(var best_steps 0)\n(var x 0)\n(var s 0)\n\n(for i 1 (+ n 1)\n  (set x i)\n  (set s 0)\n  (while (> x 1)\n    (if (== (& x 1) 0)\n      (set x (/ x 2))\n      (set x (+ (* x 3) 1)))\n    (+= s 1))\n  (cond\n    ((> s best_steps)\n      (set best_steps s)\n      (set best i))\n    (else (+= s 0))))\n\n(print best \" \" best_steps)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "frequent",
+   "kind": "keys",
+   "stage": 0,
+   "input": 2925,
+   "output": 1084,
+   "usd": 0.00093017,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 100000)\n(buf n u64 100000)\n(for w (words) (+= (get n (slot d w)) 1))\n(var best 0)\n(var bi 0)\n(for r 0 (min 5 (len d))\n  (set best 0)\n  (set bi 0)\n  (for i 0 (len d)\n    (cond ((> (get n i) best)\n           (do (set best (get n i))\n               (set bi i)))))\n  (print (key d bi) \" \" best)\n  (put n bi 0))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "median",
+   "kind": "buffer",
+   "stage": 0,
+   "input": 5980,
+   "output": 2395,
+   "usd": 0.00244767,
+   "attempts": 2,
+   "first_builds": false,
+   "first_correct": false,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf a i64 200000)\n(var n 0)\n(for x (ints i64)\n  (put a n x)\n  (+= n 1))\n(if (== n 0) (exit 1) 0)\n(let s (slice a 0 n))\n(sort s)\n(let med (get s (/ (- n 1) 2)))\n(var d 1)\n(for i 1 n\n  (if (not (== (get s i) (get s (- i 1)))) (+= d 1) 0))\n(print med \" \" d)\n",
+     "problem": "It does not compile:\n\\main.larp:6:23  E_TYPE  expected void, found u64\n"
+    },
+    {
+     "source": "(buf a i64 200000)\n(var n 0)\n(for x (ints i64)\n  (put a n x)\n  (+= n 1))\n(assert (> n 0))\n(let s (slice a 0 n))\n(sort s)\n(let med (get s (/ (- n 1) 2)))\n(var d 1)\n(for i 1 n\n  (+= d (if (== (get s i) (get s (- i 1))) 0 1)))\n(print med \" \" d)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "life",
+   "kind": "buffer",
+   "stage": 0,
+   "input": 3001,
+   "output": 4735,
+   "usd": 0.0031222000000000003,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf cur u8 4096)\n(buf nxt u8 4096)\n(buf out u8 4160)\n(var w 0) (var ht 0) (var gens 0) (var row 0) (var hdr 0)\n(var total 0) (var self 0) (var nb 0) (var idx 0) (var oc 0) (var yy 0) (var xx 0)\n\n(for line (lines)\n  (if (== hdr 0)\n    (do\n      (set w (parse u64 (word line 0)))\n      (set ht (parse u64 (word line 1)))\n      (set gens (parse u64 (word line 2)))\n      (set hdr 1))\n    (do\n      (for i 0 w\n        (put cur (+ (* row w) i) (if (== (get line i) '#') (u8 1) (u8 0))))\n      (+= row 1))))\n\n(for g 0 gens\n  (for y 0 ht\n    (for x 0 w\n      (set total 0)\n      (for dy 0 3\n        (for dx 0 3\n          (set yy (% (- (+ (+ y ht) dy) 1) ht))\n          (set xx (% (- (+ (+ x w) dx) 1) w))\n          (+= total (u64 (get cur (+ (* yy w) xx))))))\n      (set idx (+ (* y w) x))\n      (set self (u64 (get cur idx)))\n      (set nb (- total self))\n      (if (or (== nb 3) (and (== self 1) (== nb 2)))\n        (put nxt idx (u8 1))\n        (put nxt idx (u8 0)))))\n  (for k 0 (* w ht) (put cur k (get nxt k))))\n\n(for y 0 ht\n  (for x 0 w\n    (if (== (get cur (+ (* y w) x)) (u8 1))\n      (put out oc '#')\n      (put out oc '.'))\n    (+= oc 1))\n  (put out oc (u8 10))\n  (+= oc 1))\n(write (slice out 0 oc))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "backwards",
+   "kind": "adverse",
+   "stage": 0,
+   "input": 2877,
+   "output": 1282,
+   "usd": 0.00101477,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf all u8 16777216)\n(buf st u64 1000001)\n(buf en u64 1000001)\n(var n 0)\n(var k 0)\n(for line (lines 16777216)\n  (put st k n)\n  (+= n (copy line (slice all n (+ n (len line)))))\n  (put en k n)\n  (+= k 1))\n(var i k)\n(while (> i 0)\n  (set i (- i 1))\n  (print (slice all (get st i) (get en i))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "totals",
+   "kind": "keys",
+   "stage": 0,
+   "input": 6192,
+   "output": 2768,
+   "usd": 0.0022609400000000003,
+   "attempts": 2,
+   "first_builds": false,
+   "first_correct": false,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 50000)\n(buf sums i64 50000)\n(var total (i64 0))\n(for line (lines)\n  (let name (word line 0))\n  (cond\n    ((> (len name) 0)\n      (let num (word line 1))\n      (if (== (len num) 0) (exit 2))\n      (if (> (len (word line 2)) 0) (exit 2))\n      (let v (parse i64 num))\n      (+= (get sums (slot d name)) v)\n      (set total (+! total v)))\n    (else 0)))\n(for i 0 (len d) (print (key d i) \" \" (get sums i)))\n(print \"total \" total)\n",
+     "problem": "It does not compile:\n\\main.larp:14:11  E_TYPE  expected void, found u64\n"
+    },
+    {
+     "source": "(dict d 50000)\n(buf sums i64 50000)\n(var total (i64 0))\n(for line (lines)\n  (let name (word line 0))\n  (if (> (len name) 0)\n    (do\n      (let num (word line 1))\n      (if (== (len num) 0) (exit 2))\n      (if (> (len (word line 2)) 0) (exit 2))\n      (let v (parse i64 num))\n      (+= (get sums (slot d name)) v)\n      (set total (+! total v)))))\n(for i 0 (len d) (print (key d i) \" \" (get sums i)))\n(print \"total \" total)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "collatz",
+   "kind": "numeric",
+   "stage": 0,
+   "input": 2896,
+   "output": 1098,
+   "usd": 0.0008652599999999999,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(var n 0)\n(for x (ints u64) (set n x))\n(var best 1)\n(var bests 0)\n(var c 0)\n(var steps 0)\n(for s 1 (+ n 1)\n  (set c s)\n  (set steps 0)\n  (while (not (== c 1))\n    (if (== (% c 2) 0)\n      (set c (/ c 2))\n      (set c (+ (* c 3) 1)))\n    (+= steps 1))\n  (if (> steps bests)\n    (do\n      (set bests steps)\n      (set best s))))\n(print best \" \" bests)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "latency",
+   "kind": "stream",
+   "stage": 0,
+   "input": 2884,
+   "output": 1265,
+   "usd": 0.00104503,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num u64)\n(var n 0)\n(var big 0)\n(var mx 0)\n(for w (words)\n  (let r (parse Num w))\n  (assert (is_ok r))\n  (let v (unwrap r))\n  (+= n 1)\n  (+= big (if (>= v 200) 1 0))\n  (set mx (max mx v)))\n(if (== n 0)\n  (print \"no samples\")\n  (do\n    (print n)\n    (print big)\n    (print mx)))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "deviation",
+   "kind": "numeric",
+   "stage": 0,
+   "input": 2911,
+   "output": 1792,
+   "usd": 0.0012135,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf xs f64 1000000)\n(var n 0)\n(for w (words)\n  (put xs n (parse f64 w))\n  (+= n 1))\n(if (== n 0)\n  (print \"no data\")\n  (do\n    (var total 0.0)\n    (for i 0 n (+= total (get xs i)))\n    (let mean (/ total (f64 n)))\n    (var ss 0.0)\n    (for i 0 n (+= ss (* (- (get xs i) mean) (- (get xs i) mean))))\n    (print n)\n    (print (fixed mean 3))\n    (print (fixed (sqrt (/ ss (f64 n))) 3))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "stock",
+   "kind": "change",
+   "stage": 0,
+   "input": 2931,
+   "output": 1055,
+   "usd": 0.00101967,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 20000)\n(buf c i64 20000)\n(for line (lines)\n  (let cmd (word line 0))\n  (let name (word line 1))\n  (let i (slot d name))\n  (cond\n    ((text_eq cmd \"in\") (+= (get c i) (parse i64 (word line 2))))\n    ((text_eq cmd \"out\") (-= (get c i) (parse i64 (word line 2))))\n    (else (print name \" \" (get c i)))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "stock",
+   "kind": "change",
+   "stage": 1,
+   "input": 3075,
+   "output": 3140,
+   "usd": 0.00211427,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 20000)\n(buf c i64 20000)\n(buf seen u64 20000)\n(buf order u64 20000)\n(var m 0)\n(for line (lines)\n  (let cmd (word line 0))\n  (let name (word line 1))\n  (let i (slot d name))\n  (cond\n    ((text_eq cmd \"in\")\n      (+= (get c i) (parse i64 (word line 2)))\n      (cond\n        ((== (get seen i) 0)\n          (put seen i 1)\n          (put order m i)\n          (+= m 1))))\n    ((text_eq cmd \"out\")\n      (let amt (parse i64 (word line 2)))\n      (cond\n        ((< (get c i) amt)\n          (print \"short \" name))\n        (else\n          (-= (get c i) amt)\n          (cond\n            ((== (get seen i) 0)\n              (put seen i 1)\n              (put order m i)\n              (+= m 1))))))\n    ((text_eq cmd \"list\")\n      (for k 0 m\n        (let j (get order k))\n        (print (key d j) \" \" (get c j))))\n    (else (print name \" \" (get c i)))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "longest",
+   "kind": "stream",
+   "stage": 0,
+   "input": 2896,
+   "output": 944,
+   "usd": 0.00078821,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(var best (i64 -1))\n(var bn 0)\n(var k 0)\n(for line (lines)\n  (+= k 1)\n  (cond ((> (i64 (len line)) best)\n         (set best (i64 (len line)))\n         (set bn k))))\n(print (max best (i64 0)) \" \" bn)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "median",
+   "kind": "buffer",
+   "stage": 0,
+   "input": 2887,
+   "output": 1418,
+   "usd": 0.00111454,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf a i64 200000)\n(var n 0)\n(for x (ints i64) (put a n x) (+= n 1))\n(assert (> n 0))\n(sort (slice a 0 n))\n(var d 1)\n(for i 1 n (cond ((not (== (get a i) (get a (- i 1)))) (+= d 1))))\n(print (get a (/ (- n 1) 2)) \" \" d)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "undo",
+   "kind": "change",
+   "stage": 0,
+   "input": 2896,
+   "output": 2472,
+   "usd": 0.00161657,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num i32)\n(var acc (i64 0))\n(for line (lines)\n  (let c (word line 0))\n  (let x (word line 1))\n  (let r (parse Num x))\n  (cond\n    ((== (len c) 0) (continue))\n    ((> (len (word line 2)) 0) (exit 1))\n    ((== (len x) 0) (exit 1))\n    ((not (is_ok r)) (exit 1))\n    ((text_eq c \"add\") (set acc (+! acc (i64 (unwrap r)))))\n    ((text_eq c \"sub\") (set acc (-! acc (i64 (unwrap r)))))\n    ((text_eq c \"mul\") (set acc (*! acc (i64 (unwrap r)))))\n    (else (exit 1)))\n  (print acc))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "undo",
+   "kind": "change",
+   "stage": 1,
+   "input": 3218,
+   "output": 3828,
+   "usd": 0.0024548699999999996,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num i32)\n(var acc (i64 0))\n(var sp 0)\n(buf hist i64 10001)\n(for line (lines)\n  (let c (word line 0))\n  (let x (word line 1))\n  (cond\n    ((== (len c) 0) (continue))\n    ((> (len (word line 2)) 0) (exit 1))\n    ((text_eq c \"undo\")\n      (cond\n        ((> (len x) 0) (exit 1))\n        ((> sp 0) (-= sp 1) (set acc (get hist sp)))\n        (else (+= sp 0))))\n    (else\n      (do\n        (let r (parse Num x))\n        (cond\n          ((== (len x) 0) (exit 1))\n          ((not (is_ok r)) (exit 1))\n          ((text_eq c \"add\")\n            (put hist sp acc) (+= sp 1)\n            (set acc (+! acc (i64 (unwrap r)))))\n          ((text_eq c \"sub\")\n            (put hist sp acc) (+= sp 1)\n            (set acc (-! acc (i64 (unwrap r)))))\n          ((text_eq c \"mul\")\n            (put hist sp acc) (+= sp 1)\n            (set acc (*! acc (i64 (unwrap r)))))\n          (else (exit 1))))))\n  (print acc))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "frequent",
+   "kind": "keys",
+   "stage": 0,
+   "input": 2927,
+   "output": 1838,
+   "usd": 0.00131753,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 100000)\n(buf n u64 100000)\n(buf used u8 100000)\n(for w (words) (+= (get n (slot d w)) 1))\n(let k (min 5 (len d)))\n(var bi 0)\n(var bc 0)\n(for r 0 k\n  (set bi 0)\n  (set bc 0)\n  (for i 0 (len d)\n    (cond ((and (== (get used i) 0) (> (get n i) bc))\n           (set bi i)\n           (set bc (get n i)))))\n  (put used bi 1)\n  (print (key d bi) \" \" (get n bi)))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "totals",
+   "kind": "keys",
+   "stage": 0,
+   "input": 2968,
+   "output": 2810,
+   "usd": 0.00172927,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num i64)\n(dict d 50000)\n(buf s i64 50000)\n(var total (i64 0))\n(for line (lines)\n  (if (> (len (word line 0)) 0)\n    (if (or (== (len (word line 1)) 0) (> (len (word line 2)) 0))\n      (exit 2)\n      (do\n        (let r (parse Num (word line 1)))\n        (if (not (is_ok r))\n          (exit 2)\n          (do\n            (let v (unwrap r))\n            (let i (slot d (word line 0)))\n            (+= (get s i) v)\n            (set total (+ total v)))))\n      )\n    (assert true)))\n(for i 0 (len d)\n  (print (key d i) \" \" (get s i)))\n(print \"total \" total)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "life",
+   "kind": "buffer",
+   "stage": 0,
+   "input": 3000,
+   "output": 3936,
+   "usd": 0.0022953800000000005,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf cur u8 4096)\n(buf nxt u8 4096)\n(var W 0)\n(var H 0)\n(var N 0)\n(var row 0)\n(var first 1)\n(for line (lines)\n  (if (== first 1)\n    (do\n      (set first 0)\n      (set W (parse u64 (word line 0)))\n      (set H (parse u64 (word line 1)))\n      (set N (parse u64 (word line 2))))\n    (do\n      (for col 0 W (put cur (+ (* row W) col) (get line col)))\n      (+= row 1))))\n(var cnt 0)\n(for gen 0 N\n  (for r 0 H\n    (for c 0 W\n      (set cnt 0)\n      (for dr 0 3\n        (for dc 0 3\n          (if (not (and (== dr 1) (== dc 1)))\n            (do\n              (let rr (% (- (+ r H dr) 1) H))\n              (let cc (% (- (+ c W dc) 1) W))\n              (+= cnt (if (== (get cur (+ (* rr W) cc)) '#') 1 0))))))\n      (let alive (== (get cur (+ (* r W) c)) '#'))\n      (put nxt (+ (* r W) c)\n        (if (or (== cnt 3) (and alive (== cnt 2))) '#' '.'))))\n  (copy (slice nxt 0 (* W H)) (slice cur 0 (* W H))))\n(for r 0 H\n  (print (slice cur (* r W) (+ (* r W) W))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "stock",
+   "kind": "change",
+   "stage": 0,
+   "input": 2932,
+   "output": 1213,
+   "usd": 0.0009928100000000002,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 20000)\n(buf n i64 20000)\n(for line (lines)\n  (let cmd (word line 0))\n  (let name (word line 1))\n  (if (text_eq cmd \"show\")\n    (print name \" \" (get n (slot d name)))\n    (do\n      (let k (i64 (parse u64 (word line 2))))\n      (if (text_eq cmd \"in\")\n        (+= (get n (slot d name)) k)\n        (-= (get n (slot d name)) k)))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "stock",
+   "kind": "change",
+   "stage": 1,
+   "input": 3079,
+   "output": 2051,
+   "usd": 0.00164467,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(dict d 20000)\n(buf n i64 20000)\n(buf seen u8 20000)\n(buf order u64 20000)\n(var m 0)\n(for line (lines)\n  (let cmd (word line 0))\n  (let name (word line 1))\n  (if (text_eq cmd \"list\")\n    (for i 0 m\n      (let s (get order i))\n      (print (key d s) \" \" (get n s)))\n    (do\n      (let s (slot d name))\n      (if (text_eq cmd \"show\")\n        (print name \" \" (get n s))\n        (do\n          (let k (i64 (parse u64 (word line 2))))\n          (if (or (text_eq cmd \"in\") (>= (get n s) k))\n            (do\n              (if (text_eq cmd \"in\")\n                (+= (get n s) k)\n                (-= (get n s) k))\n              (if (== (get seen s) 0)\n                (do\n                  (put seen s 1)\n                  (put order m s)\n                  (+= m 1))))\n            (print \"short \" name)))))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 0,
+   "task": "formula",
+   "kind": "adverse",
+   "stage": 0,
+   "input": 7039,
+   "output": 11670,
+   "usd": 0.0069637399999999995,
+   "attempts": 2,
+   "first_builds": false,
+   "first_correct": false,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf all u8 200000) (var n 0)\n(for c (chunks) (+= n (copy c (slice all n (+ n (len c))))))\n\n(buf vals i64 100005)\n(buf ops u8 100005)\n(buf st u64 4)\n(put ops 0 0)\n(put st 1 1)\n\n(fn prec ((o u8)) u64\n  (cond ((== o 42) 2) ((or (== o 43) (== o 45)) 1) (else 0)))\n\n(fn reduce ((vals (rw i64)) (ops (rw u8)) (st (rw u64))) void\n  (assert (>= (get st 0) 2))\n  (var o (get ops (- (get st 1) 1)))\n  (var b (get vals (- (get st 0) 1)))\n  (var a (get vals (- (get st 0) 2)))\n  (var r (i64 0))\n  (cond ((== o 43) (set r (+ a b))) ((== o 45) (set r (- a b))) (else (set r (* a b))))\n  (put vals (- (get st 0) 2) r)\n  (-= (get st 0) 1)\n  (-= (get st 1) 1))\n\n(var i 0)\n(var end 0)\n(while (and (< end n) (not (== (get all end) 10)))\n  (+= end 1))\n(var expect 1)\n(var v (i64 0))\n\n(while (< i end)\n  (cond\n    ((or (== (get all i) 32) (== (get all i) 9) (== (get all i) 13))\n      (+= i 1))\n    ((and (>= (get all i) 48) (<= (get all i) 57))\n      (assert (== expect 1))\n      (set v (i64 0))\n      (while (and (< i end) (>= (get all i) 48) (<= (get all i) 57))\n        (set v (+ (* v (i64 10)) (i64 (- (get all i) 48))))\n        (+= i 1))\n      (put vals (get st 0) v)\n      (+= (get st 0) 1)\n      (set expect 0))\n    ((== (get all i) 40)\n      (assert (== expect 1))\n      (put ops (get st 1) 40)\n      (+= (get st 1) 1)\n      (+= i 1))\n    ((== (get all i) 41)\n      (assert (== expect 0))\n      (while (and (> (get st 1) 1) (not (== (get ops (- (get st 1) 1)) 40)))\n        (reduce vals ops st))\n      (assert (> (get st 1) 1))\n      (-= (get st 1) 1)\n      (+= i 1))\n    ((or (== (get all i) 43) (== (get all i) 45) (== (get all i) 42))\n      (assert (== expect 0))\n      (while (and (> (get st 1) 1)\n                  (not (== (get ops (- (get st 1) 1)) 40))\n                  (>= (prec (get ops (- (get st 1) 1))) (prec (get all i))))\n        (reduce vals ops st))\n      (put ops (get st 1) (get all i))\n      (+= (get st 1) 1)\n      (set expect 1)\n      (+= i 1))\n    (else (exit 1))))\n\n(assert (== expect 0))\n(while (> (get st 1) 1)\n  (assert (not (== (get ops (- (get st 1) 1)) 40)))\n  (reduce vals ops st))\n(assert (== (get st 0) 1))\n(print (get vals 0))\n",
+     "problem": "It does not compile:\n\\main.larp:10:1  E_TOP  place types, functions and tests before top-level statements\n"
+    },
+    {
+     "source": "(fn prec ((o u8)) u64\n  (cond ((== o 42) 2) ((or (== o 43) (== o 45)) 1) (else 0)))\n\n(fn reduce ((vals (rw i64)) (ops (rw u8)) (st (rw u64))) void\n  (assert (>= (get st 0) 2))\n  (var o (get ops (- (get st 1) 1)))\n  (var b (get vals (- (get st 0) 1)))\n  (var a (get vals (- (get st 0) 2)))\n  (var r (i64 0))\n  (cond ((== o 43) (set r (+ a b))) ((== o 45) (set r (- a b))) (else (set r (* a b))))\n  (put vals (- (get st 0) 2) r)\n  (-= (get st 0) 1)\n  (-= (get st 1) 1))\n\n(buf all u8 200000) (var n 0)\n(for c (chunks) (+= n (copy c (slice all n (+ n (len c))))))\n\n(buf vals i64 100005)\n(buf ops u8 100005)\n(buf st u64 4)\n(put ops 0 0)\n(put st 1 1)\n\n(var i 0)\n(var end 0)\n(while (and (< end n) (not (== (get all end) 10)))\n  (+= end 1))\n(var expect 1)\n(var v (i64 0))\n\n(while (< i end)\n  (cond\n    ((or (== (get all i) 32) (== (get all i) 9) (== (get all i) 13))\n      (+= i 1))\n    ((and (>= (get all i) 48) (<= (get all i) 57))\n      (assert (== expect 1))\n      (set v (i64 0))\n      (while (and (< i end) (>= (get all i) 48) (<= (get all i) 57))\n        (set v (+ (* v (i64 10)) (i64 (- (get all i) 48))))\n        (+= i 1))\n      (put vals (get st 0) v)\n      (+= (get st 0) 1)\n      (set expect 0))\n    ((== (get all i) 40)\n      (assert (== expect 1))\n      (put ops (get st 1) 40)\n      (+= (get st 1) 1)\n      (+= i 1))\n    ((== (get all i) 41)\n      (assert (== expect 0))\n      (while (and (> (get st 1) 1) (not (== (get ops (- (get st 1) 1)) 40)))\n        (reduce vals ops st))\n      (assert (> (get st 1) 1))\n      (-= (get st 1) 1)\n      (+= i 1))\n    ((or (== (get all i) 43) (== (get all i) 45) (== (get all i) 42))\n      (assert (== expect 0))\n      (while (and (> (get st 1) 1)\n                  (not (== (get ops (- (get st 1) 1)) 40))\n                  (>= (prec (get ops (- (get st 1) 1))) (prec (get all i))))\n        (reduce vals ops st))\n      (put ops (get st 1) (get all i))\n      (+= (get st 1) 1)\n      (set expect 1)\n      (+= i 1))\n    (else (exit 1))))\n\n(assert (== expect 0))\n(while (> (get st 1) 1)\n  (assert (not (== (get ops (- (get st 1) 1)) 40)))\n  (reduce vals ops st))\n(assert (== (get st 0) 1))\n(print (get vals 0))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "backwards",
+   "kind": "adverse",
+   "stage": 0,
+   "input": 2878,
+   "output": 1954,
+   "usd": 0.00129055,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(buf all u8 16777216)\n(var n 0)\n(for c (chunks) (+= n (copy c (slice all n (+ n (len c))))))\n\n(buf s u64 1000001)\n(buf e u64 1000001)\n(var m 0)\n(var st 0)\n(for i 0 n\n  (cond ((== (get all i) '\\n')\n         (put s m st)\n         (put e m i)\n         (+= m 1)\n         (set st (+ i 1)))))\n(cond ((< st n)\n       (put s m st)\n       (put e m n)\n       (+= m 1)))\n\n(var k 0)\n(for j 0 m\n  (set k (- (- m 1) j))\n  (print (slice all (get s k) (get e k))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "undo",
+   "kind": "change",
+   "stage": 0,
+   "input": 2895,
+   "output": 2302,
+   "usd": 0.0015511499999999996,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num i64)\n(var acc (i64 0))\n(for line (lines)\n  (if (== (len (word line 0)) 0)\n    (continue)\n    (do\n      (let r (parse Num (word line 1)))\n      (if (or (not (is_ok r)) (> (len (word line 2)) 0))\n        (exit 1)\n        (cond\n          ((text_eq (word line 0) \"add\") (set acc (+ acc (unwrap r))))\n          ((text_eq (word line 0) \"sub\") (set acc (- acc (unwrap r))))\n          ((text_eq (word line 0) \"mul\") (set acc (* acc (unwrap r))))\n          (else (exit 1))))\n      (print acc))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "undo",
+   "kind": "change",
+   "stage": 1,
+   "input": 3187,
+   "output": 3239,
+   "usd": 0.00208487,
+   "attempts": 1,
+   "first_builds": true,
+   "first_correct": true,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(result Num i64)\n(var acc (i64 0))\n(buf hist i64 10000)\n(var top 0)\n(for line (lines)\n  (if (== (len (word line 0)) 0)\n    (continue)\n    (do\n      (if (text_eq (word line 0) \"undo\")\n        (cond\n          ((> (len (word line 1)) 0) (exit 1))\n          ((> (len (word line 2)) 0) (exit 1))\n          ((> top 0) (do (-= top 1) (set acc (get hist top))))\n          (else (assert (== top 0))))\n        (do\n          (let r (parse Num (word line 1)))\n          (if (or (not (is_ok r)) (> (len (word line 2)) 0))\n            (exit 1)\n            (do\n              (put hist top acc)\n              (+= top 1)\n              (cond\n                ((text_eq (word line 0) \"add\") (set acc (+! acc (unwrap r))))\n                ((text_eq (word line 0) \"sub\") (set acc (-! acc (unwrap r))))\n                ((text_eq (word line 0) \"mul\") (set acc (*! acc (unwrap r))))\n                (else (exit 1)))))))\n      (print acc))))\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  },
+  {
+   "lang": "larp",
+   "sample": 1,
+   "task": "formula",
+   "kind": "adverse",
+   "stage": 0,
+   "input": 6960,
+   "output": 12721,
+   "usd": 0.00739482,
+   "attempts": 2,
+   "first_builds": false,
+   "first_correct": false,
+   "accepted": true,
+   "log": [
+    {
+     "source": "(fn prec ((c u8)) u64\n  (if (== c '*') 2 (if (or (== c '+') (== c '-')) 1 0)))\n\n(fn reduce ((v (rw i64)) (o (rw u8)) (s (rw u64))) void\n  (var op (get o (- (get s 1) 1)))\n  (var b (get v (- (get s 0) 1)))\n  (var a (get v (- (get s 0) 2)))\n  (var r (i64 0))\n  (cond ((== op '+') (set r (+ a b)))\n        ((== op '-') (set r (- a b)))\n        (else (set r (*! a b))))\n  (put v (- (get s 0) 2) r)\n  (-= (get s 0) 1)\n  (-= (get s 1) 1))\n\n(fn evalline ((t (ro u8)) (v (rw i64)) (o (rw u8)) (s (rw u64))) void\n  (var ex true)\n  (var innum false)\n  (for i 0 (len t)\n    (let c (get t i))\n    (let wasnum innum)\n    (set innum false)\n    (cond\n      ((or (== c 32) (== c 9) (== c 13)) (continue))\n      ((and (>= c '0') (<= c '9'))\n        (cond (wasnum\n                (put v (- (get s 0) 1)\n                  (+! (*! (get v (- (get s 0) 1)) 10) (i64 (- c '0')))))\n              (else\n                (assert ex)\n                (put v (get s 0) (i64 (- c '0')))\n                (+= (get s 0) 1)))\n        (set ex false)\n        (set innum true))\n      ((== c '(')\n        (assert ex)\n        (put o (get s 1) '(')\n        (+= (get s 1) 1))\n      ((== c ')')\n        (assert (not ex))\n        (while true\n          (cond ((== (get s 1) 0) (break))\n                ((== (get o (- (get s 1) 1)) '(') (break))\n                (else (reduce v o s))))\n        (assert (> (get s 1) 0))\n        (-= (get s 1) 1)\n        (set ex false))\n      ((or (== c '+') (== c '-') (== c '*'))\n        (assert (not ex))\n        (while true\n          (cond ((== (get s 1) 0) (break))\n                ((== (get o (- (get s 1) 1)) '(') (break))\n                ((< (prec (get o (- (get s 1) 1))) (prec c)) (break))\n                (else (reduce v o s))))\n        (put o (get s 1) c)\n        (+= (get s 1) 1)\n        (set ex true))\n      (else (exit 2)))))\n  (assert (not ex))\n  (while (> (get s 1) 0)\n    (assert (!= (get o (- (get s 1) 1)) '('))\n    (reduce v o s))\n  (assert (== (get s 0) 1))\n  (print (get v 0)))\n\n(buf vs i64 100005)\n(buf os u8 100005)\n(buf sp u64 2)\n(var seen false)\n(for line (lines)\n  (set seen true)\n  (evalline line vs os sp)\n  (break))\n(assert seen)\n",
+     "problem": "It does not compile:\n\\main.larp:64:20  E_PAREN  unexpected ')'\n"
+    },
+    {
+     "source": "(fn prec ((c u8)) u64\n  (if (== c '*') 2 (if (or (== c '+') (== c '-')) 1 0)))\n\n(fn reduce ((v (rw i64)) (o (rw u8)) (s (rw u64))) void\n  (var op (get o (- (get s 1) 1)))\n  (var b (get v (- (get s 0) 1)))\n  (var a (get v (- (get s 0) 2)))\n  (var r (i64 0))\n  (cond ((== op '+') (set r (+ a b)))\n        ((== op '-') (set r (- a b)))\n        (else (set r (*! a b))))\n  (put v (- (get s 0) 2) r)\n  (-= (get s 0) 1)\n  (-= (get s 1) 1))\n\n(fn evalline ((t (ro u8)) (v (rw i64)) (o (rw u8)) (s (rw u64))) void\n  (var ex true)\n  (var innum false)\n  (for i 0 (len t)\n    (let c (get t i))\n    (let wasnum innum)\n    (set innum false)\n    (cond\n      ((or (== c 32) (== c 9) (== c 13)) (continue))\n      ((and (>= c '0') (<= c '9'))\n        (cond (wasnum\n                (put v (- (get s 0) 1)\n                  (+! (*! (get v (- (get s 0) 1)) 10) (i64 (- c '0')))))\n              (else\n                (assert ex)\n                (put v (get s 0) (i64 (- c '0')))\n                (+= (get s 0) 1)))\n        (set ex false)\n        (set innum true))\n      ((== c '(')\n        (assert ex)\n        (put o (get s 1) '(')\n        (+= (get s 1) 1))\n      ((== c ')')\n        (assert (not ex))\n        (while true\n          (cond ((== (get s 1) 0) (break))\n                ((== (get o (- (get s 1) 1)) '(') (break))\n                (else (reduce v o s))))\n        (assert (> (get s 1) 0))\n        (-= (get s 1) 1)\n        (set ex false))\n      ((or (== c '+') (== c '-') (== c '*'))\n        (assert (not ex))\n        (while true\n          (cond ((== (get s 1) 0) (break))\n                ((== (get o (- (get s 1) 1)) '(') (break))\n                ((< (prec (get o (- (get s 1) 1))) (prec c)) (break))\n                (else (reduce v o s))))\n        (put o (get s 1) c)\n        (+= (get s 1) 1)\n        (set ex true))\n      (else (exit 2))))\n  (assert (not ex))\n  (while (> (get s 1) 0)\n    (assert (!= (get o (- (get s 1) 1)) '('))\n    (reduce v o s))\n  (assert (== (get s 0) 1))\n  (print (get v 0)))\n\n(buf vs i64 100005)\n(buf os u8 100005)\n(buf sp u64 2)\n(var seen false)\n(for line (lines)\n  (set seen true)\n  (evalline line vs os sp)\n  (break))\n(assert seen)\n",
+     "problem": null
+    }
+   ],
+   "model": "claude-haiku-5-5"
+  }
+ ]
+}

@@ -1,0 +1,63 @@
+{
+  "name": "Larp",
+  "scopeName": "source.larp",
+  "patterns": [
+    {
+      "name": "comment.line.semicolon.larp",
+      "match": ";.*$"
+    },
+    {
+      "name": "string.quoted.double.larp",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.larp",
+          "match": "\\\\(?:u[0-9a-fA-F]{4}|.)"
+        }
+      ]
+    },
+    {
+      "name": "constant.character.larp",
+      "match": "'(?:\\\\.|[^'\\\\])'"
+    },
+    {
+      "match": "(\\()(fn|test|struct|enum|result)(\\s+)([a-zA-Z_]\\w*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.section.parens.begin.larp"
+        },
+        "2": {
+          "name": "storage.type.function.larp"
+        },
+        "4": {
+          "name": "entity.name.function.larp"
+        }
+      }
+    },
+    {
+      "name": "storage.type.larp",
+      "match": "\\b(?:[iu](?:8|16|32|64)|f(?:32|64)|void|bool|ro|rw)\\b"
+    },
+    {
+      "name": "keyword.control.larp",
+      "match": "(?<=[(\\s])(?:if|cond|else|for|for_u64|while|do|continue|break|return|exit|let|var|buf|dict|set|assert|import|window|app|windows|row|column|on|label|button|input|output)\\b"
+    },
+    {
+      "name": "support.function.larp",
+      "match": "(?<=[(\\s])(?:abs|aes_open|aes_seal|and|arg|arg_count|bitnot|canvas|chunks|close|clz|compress|copy|count|count_eq|ctz|decompress|dir_create|dir_list|eprint|err|error|every|field|file_read|file_write|filter|find|find_eq|fixed|flush|get|hmac_sha256|http_get|image|ints|is_ok|json_get|json_quote|json_unquote|json_valid|key|key_load|key_remove|key_save|len|lines|list|map|max|meter|min|neg|new|not|ok|on_drop|on_result|open_file|or|parallel_sum|parse|part|popcnt|print|print_hex|put|random_bytes|read|read_text|refresh|save_file|selection|sha256|show|show_hex|size|slice|slot|sort|sql_i64|sqrt|start_job|sum|sys_cpu|sys_ram|table|tabs|text_eq|theme|tray|tree|unwrap|utf8_len|utf8_valid|variant|wipe|word|words|write)\\b"
+    },
+    {
+      "name": "constant.language.larp",
+      "match": "\\b(?:true|false)\\b"
+    },
+    {
+      "name": "constant.numeric.larp",
+      "match": "(?<!\\w)-?(?:0x[0-9A-Fa-f]+|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?\\d+)?)\\b"
+    },
+    {
+      "name": "keyword.operator.larp",
+      "match": "[<>!=+*\\-/%&|^]+"
+    }
+  ]
+}

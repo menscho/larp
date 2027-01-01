@@ -1,0 +1,32 @@
+namespace peers.steps_batch
+
+@overflow(wrap)
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let first: u64 = 1
+    while first <= 1000000 {
+        let x: [u64; 5] = [0,0,0,0,0]
+        let n: [u64; 5] = [0,0,0,0,0]
+        for lane in 0u64..5u64 {
+            let start = first + lane
+            n[lane] = start.trailing_zeros()
+            x[lane] = start >> n[lane]
+        }
+        while true {
+            let active = false
+            for lane in 0u64..5u64 {
+                if x[lane] > 1 {
+                    active = true
+                    let y = x[lane] * 3 + 1
+                    let k = y.trailing_zeros()
+                    x[lane] = y >> k
+                    n[lane] += 1 + k
+                }
+            }
+            if !active { break }
+        }
+        for lane in 0u64..5u64 { total += n[lane] }
+        first += 5
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}

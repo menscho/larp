@@ -1,0 +1,48 @@
+{
+  "name": "larp-language",
+  "displayName": "Larp",
+  "description": "Larp source files, language icon, highlighting and native program snippets.",
+  "version": "0.6.0",
+  "publisher": "larp-local",
+  "private": true,
+  "icon": "larp.png",
+  "engines": {
+    "vscode": "^1.86.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "larp",
+        "aliases": [
+          "Larp",
+          "larp"
+        ],
+        "extensions": [
+          ".larp"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./larp.png",
+          "dark": "./larp.png"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "larp",
+        "scopeName": "source.larp",
+        "path": "./larp.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "larp",
+        "path": "./snippets.json"
+      }
+    ]
+  }
+}
