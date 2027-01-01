@@ -2,7 +2,7 @@
 use super::*;
 use crate::records::Shape;
 
-enum Item {
+pub(super) enum Item {
     Text(String),
     Scalar(Value),
     Bytes(Buffer),
@@ -32,7 +32,9 @@ impl<'a> Lower<'a> {
             Ok((op @ ("arg" | "key" | "word" | "part"), _)) => !self.own(op),
             Ok(_) => false,
             Err(_) => match &n.form {
-                Form::Atom(s) => matches!(self.lookup(s), Some(Local::Buf(_))),
+                Form::Atom(s) => {
+                    matches!(self.lookup(s), Some(Local::Buf(_) | Local::List(..)))
+                }
                 Form::Text(_) => true,
                 Form::List(_) => false,
             },
@@ -71,8 +73,7 @@ impl<'a> Lower<'a> {
 
     // Evaluate every item first. A trap in any of them then prints nothing,
     // and the pieces of one line cannot interleave with a callee's output.
-    pub(super) fn print(&mut self, fd: u8, args: &'a [Node<'a>]) -> Result<()> {
-        self.body.effects |= OUTPUT;
+    pub(super) fn items(&mut self, args: &'a [Node<'a>]) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         for x in args {
             items.push(match (&x.form, x.call()) {
@@ -107,6 +108,11 @@ impl<'a> Lower<'a> {
                 }
             });
         }
+        Ok(items)
+    }
+    pub(super) fn print(&mut self, fd: u8, args: &'a [Node<'a>]) -> Result<()> {
+        self.body.effects |= OUTPUT;
+        let items = self.items(args)?;
         self.body.float_print |= items.iter().any(|i| match i {
             Item::Scalar(v) => v.ty.float(),
             Item::Fixed(..) => true,
@@ -250,6 +256,9 @@ impl<'a> Lower<'a> {
 
     pub(super) fn sort(&mut self, a: &'a Node<'a>) -> Result<()> {
         let b = self.buffer(a, true)?;
+        if matches!(b.ty, Ty::Named(_)) {
+            return Err(a.span.err("E_TYPE", "sort orders numbers and bools"));
+        }
         self.body.sorts = true;
         if let Some(bit) = &b.bit {
             self.line(format_args!("l_sort_bits({}, {bit}, {});", b.name, b.len));

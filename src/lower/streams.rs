@@ -142,6 +142,9 @@ impl<'a> Lower<'a> {
             && !self.stream(a)
         {
             let b = self.buffer(a, false)?;
+            if matches!(b.ty, Ty::Named(_)) {
+                return Err(a.span.err("E_TYPE", "sum adds numbers"));
+            }
             return Ok(self.sum_buffer(&b));
         }
         let saved = self.active;

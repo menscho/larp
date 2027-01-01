@@ -100,7 +100,7 @@ impl Walk<'_> {
         };
         for &i in members {
             s.effects |= code[i].effects;
-            s.scratch |= code[i].buffers != 0;
+            s.scratch |= code[i].buffers + code[i].tables != 0;
         }
         for c in calls().filter(|c| !members.contains(&c.target)) {
             let child = self.state[c.target];
@@ -338,8 +338,10 @@ pub fn compile_inner(
             .iter()
             .map(|p| {
                 let ty = match p.mode {
-                    Mode::Read => format!("(ro {})", p.ty),
-                    Mode::Write => format!("(rw {})", p.ty),
+                    Mode::Read => format!("(ro {})", records.name(p.ty)),
+                    Mode::Write => format!("(rw {})", records.name(p.ty)),
+                    Mode::List => format!("(list {})", records.name(p.ty)),
+                    Mode::Dict => "dict".into(),
                     Mode::Value => records.name(p.ty),
                 };
                 json!({"name":p.name,"type":ty})
@@ -357,6 +359,8 @@ pub fn compile_inner(
     // If even unreachable declarations fit, a validation with no storage
     // budget needs neither the reachability walk nor a pool layout.
     let quick = matches!(goal, Goal::Validate | Goal::Facts) && !plan_storage;
+    let fixed = |b: &Body| b.lists.is_empty() && b.tables == 0;
+    let quick = quick && (budget.is_none() || groups == 0 && bodies.iter().all(fixed));
     if quick && bodies.iter().map(|b| b.buffers).sum::<u64>() <= max {
         return Ok(Program {
             facts,
@@ -384,6 +388,8 @@ pub fn compile_inner(
     // The largest activation in each group of functions that call each other.
     let mut frames = vec![0; groups as usize + 1];
     let (mut modern, mut own) = (None, 0);
+    // The most that memory can grow to, and the addresses to reserve for it.
+    let (mut growing, mut space) = (0u64, 0u64);
     let mut batch_ops = 0;
     let mut decimal_input = false;
     let (mut cuts, mut dicts, mut items, mut sorts, mut int_parse, mut float_parse) =
@@ -399,6 +405,25 @@ pub fn compile_inner(
         live[i] = true;
         bytes += bodies[i].buffers;
         let group = state[i].group as usize;
+        modern = modern.or(bodies[i].modern);
+        let (usual, levels) = if group == 0 {
+            (ir::GROWTH, 1)
+        } else {
+            (ir::LOCAL, ir::NEST)
+        };
+        for list in &bodies[i].lists {
+            let most = list.unwrap_or(usual);
+            growing = growing.saturating_add(most * levels);
+            space = space.saturating_add(ir::region(most) * levels);
+        }
+        let tables = bodies[i].tables * ir::TABLE.iter().sum::<u64>();
+        (growing, space) = (growing + tables, space + tables);
+        if group != 0 && tables != 0 {
+            return Err(functions[i].span.err(
+                "E_LENGTH",
+                "a dict in a function that calls itself needs a size, or pass one in",
+            ));
+        }
         if group != 0 {
             modern = modern.or(Some("recursion"));
             own += bodies[i].buffers;
@@ -453,9 +478,25 @@ pub fn compile_inner(
         ));
     }
     let storage: u64 = pools.iter().map(Layout::bytes).sum();
-    let growing = frames.iter().map(|n| n * ir::NEST).sum::<u64>();
+    for frame in frames.iter().filter(|n| **n != 0) {
+        growing = growing.saturating_add(frame * ir::NEST);
+        space = space.saturating_add(ir::region(frame * ir::NEST));
+    }
+    if space > ir::ARENA {
+        let text = "growing memory needs more than 64 TiB of addresses, give lists a limit";
+        return Err(Span::default().err("E_LENGTH", text));
+    }
+    if let Some(limit) = budget
+        && bytes.saturating_add(growing) > limit
+    {
+        let text = format!(
+            "memory can grow to {} bytes, limit {limit}",
+            bytes + growing
+        );
+        return Err(Span::default().err("E_BUDGET", text));
+    }
     if let Some(limit) = storage_limit
-        && storage + growing > limit
+        && storage.saturating_add(growing) > limit
     {
         let text = if growing == 0 {
             format!("buffer storage requires {storage} bytes after reuse, limit {limit}")

@@ -130,6 +130,15 @@ pub enum Host {
     Slot,
     /// dict index -> address length
     Key,
+    /// dict. Prepare an empty dict that grows.
+    Table,
+    /// Like Slot and Key, for a dict of either kind.
+    SlotAny,
+    KeyAny,
+    /// destination value -> length. Write a number as text.
+    Show(Ty),
+    /// destination f64 digits -> length
+    ShowFixed,
     /// address length separator index -> address length
     Cut,
     /// address length -> scalar count or u64 maximum
@@ -256,7 +265,29 @@ pub const NEST: u64 = 100_000;
 /// The most bytes of buffers in one such function.
 pub const ACTIVATION: u64 = 64 << 20;
 /// The most address space that growing memory can reserve.
-pub const ARENA: u64 = 1 << 45;
+pub const ARENA: u64 = 1 << 46;
+/// What a list without a limit can hold, and one in a recursive function.
+pub const GROWTH: u64 = 1 << 30;
+pub const LOCAL: u64 = 32 << 20;
+/// The most bytes that a list with a limit can hold.
+pub const LARGEST: u64 = 1 << 40;
+/// The widest text of a number.
+pub const SHOWN: u64 = 336;
+
+/// Address space for so many bytes that grow.
+pub fn region(bytes: u64) -> u64 {
+    bytes.max(4096).next_power_of_two()
+}
+
+/// A dict that grows keeps its index, the ends of its keys and their bytes in
+/// three regions, one after the other. Its second word is marked.
+pub const TABLE: [u64; 3] = [ENDS, 4 * KEYS, ROOM];
+pub const MARK: u64 = 1 << 63;
+pub const KEYS: u64 = 1 << 26;
+pub const ENDS: u64 = 1 << 30;
+pub const ROOM: u64 = 1 << 30;
+/// The mask of its first index.
+pub const FIRST: u64 = 15;
 
 #[derive(Default)]
 pub struct Func {

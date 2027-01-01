@@ -47,7 +47,7 @@ impl Records {
                         if !used.insert(field) {
                             return Err(key.span.err("E_DUP", "duplicate field"));
                         }
-                        fields.push((field.to_owned(), Ty::scalar(t)?));
+                        fields.push((field.to_owned(), r.stored(t)?));
                     }
                     Shape::Struct(fields)
                 }
@@ -66,7 +66,7 @@ impl Records {
                     let [t] = parts else {
                         return Err(node.span.err("E_TYPE", "expected (result Name scalar)"));
                     };
-                    Shape::Result(Ty::scalar(t)?)
+                    Shape::Result(r.stored(t)?)
                 }
             };
             r.ids.insert(name.into(), Ty::Named(r.items.len() as u16));
@@ -80,6 +80,36 @@ impl Records {
         } else {
             Ty::at(n)
         }
+    }
+    /// A type that a field, a buffer or a list can hold.
+    pub fn stored(&self, n: &Node) -> Result<Ty> {
+        match self.at(n)? {
+            Ty::Unit => Err(n.span.err("E_TYPE", "void cannot be stored")),
+            t => Ok(t),
+        }
+    }
+    /// The scalars of a value in order, each with its offset in memory, and
+    /// the size of the whole. Everything is aligned to its own size.
+    pub fn layout(&self, t: Ty) -> (Vec<(Ty, u64)>, u64) {
+        let (mut parts, mut end, mut align) = (Vec::new(), 0u64, 1);
+        let mut add = |t: Ty| {
+            let (inner, size) = self.layout(t);
+            let wide = inner.iter().map(|p| crate::ir::size(p.0)).max().unwrap();
+            let at = end.next_multiple_of(wide);
+            parts.extend(inner.into_iter().map(|(t, k)| (t, at + k)));
+            (end, align) = (at + size, wide.max(align));
+        };
+        match self.shape(t) {
+            Some(Shape::Struct(fields)) => fields.iter().for_each(|f| add(f.1)),
+            Some(Shape::Result(inner)) => [Ty::Bool, *inner, U64].into_iter().for_each(add),
+            Some(Shape::Enum(_)) => return (vec![(Ty::U(8), 0)], 1),
+            None => return (vec![(t, 0)], crate::ir::size(t)),
+        }
+        (parts, end.next_multiple_of(align))
+    }
+    /// Whether equality and searching make sense.
+    pub fn compares(&self, t: Ty) -> bool {
+        matches!(self.shape(t), None | Some(Shape::Enum(_)))
     }
     pub fn name(&self, t: Ty) -> String {
         if let Ty::Named(k) = t {

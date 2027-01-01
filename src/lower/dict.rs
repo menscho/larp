@@ -8,7 +8,7 @@ impl<'a> Lower<'a> {
             _ => None,
         }
     }
-    fn table(&self, n: &Node) -> Result<(Origin, String)> {
+    pub(super) fn table(&self, n: &Node) -> Result<(Origin, String)> {
         let found = self.as_dict(n).map(|(root, name)| (root, name.to_owned()));
         found.ok_or_else(|| n.span.err("E_BUFFER", "expected the name of a dict"))
     }
@@ -19,10 +19,15 @@ impl<'a> Lower<'a> {
         span: Span,
         plan: Option<&mut Lifetimes>,
     ) -> Result<()> {
+        if let [id] = args {
+            self.modern("dicts that grow");
+            self.body.tables += 1;
+            return self.bind(id, Local::Dict(Origin::Site(id.span.start), String::new()));
+        }
         let (id, count, rest) = match args {
             [id, count] => (id, count, None),
             [id, count, bytes] => (id, count, Some(bytes)),
-            _ => return Err(span.err("E_ARITY", "use (dict name keys [bytes])")),
+            _ => return Err(span.err("E_ARITY", "use (dict name [keys [bytes]])")),
         };
         let size = |n: &Node| {
             let v = n.atom().ok().and_then(int_literal);

@@ -124,7 +124,7 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
   (and (== (get bytes 1) 1) (== (get bytes 3) 0)))
 ```
 
-`(buf name T count)` declares a zero-initialized, fixed-size array of scalars. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
+`(buf name T count)` declares a zero-initialized, fixed-size array of scalars or named values. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
 
 `(len b)` yields a `u64` length. `(get b i)` reads a scalar. `(put b i x)` writes one, after checking the index and then evaluating `x`. `(+= (get b i) x)` and the other updates change an element in place. They evaluate `b` and `i` once, check the index, read the old value and then evaluate `x`. The index is `u64` and must be less than the length. A slice `(slice b start end)` borrows the half-open range satisfying `0 <= start <= end <= len`. Checks known to fail for literal indices on fixed buffers are diagnosed during checking. Other accesses are guarded at runtime. Zero-length slices are valid.
 
@@ -134,7 +134,7 @@ A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutati
 
 Two loop patterns can operate on packed flags. A `for` loop starting with `(if (get flags i) (continue))` or its negation can skip consecutive rejected elements. It rereads flags after each body execution so later mutations remain visible. A loop such as `(while (< j end) (put flags j true) (set j (+ j step)))` can fill regularly spaced flags using a repeating 64-bit mask for small strides or eight independent byte writes for larger strides. The compiler retains ordinary checked operations for the remaining elements. Both optimizations preserve the original loop counter.
 
-`--max-bytes` limits the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
+`--max-bytes` limits growing memory and the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
 
 `buffer_bytes` includes private stream scratch. `storage_bytes` reports the static payload after reuse, and `reused_bytes` is the difference. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Each pool uses one physical element type. Packed flags share the `u8` pool. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude alignment and other process memory.
 
@@ -145,6 +145,52 @@ Two loop patterns can operate on packed flags. A `for` loop starting with `(if (
 
 This program passes `--max-storage 1024`. The same program fails `--max-bytes 1024` because the declarations total 2048 bytes.
 
+## Growing memory
+
+```larp
+(fn squares ((xs (list u64)) (n u64)) void (for i 0 n (push xs (* i i))))
+(list xs u64)
+(squares xs 1000)
+(print (len xs) " " (sum xs) " " (pop xs))
+(list out u8)
+(append out "x = " (get xs 3) ", half " (fixed 0.5 2))
+(print out)
+```
+
+`(list name T)` declares an empty list. Its elements never move, because the program reserves the addresses at the start and the system supplies memory for the parts in use. There is no heap, no garbage collector and nothing to free. Memory that a list has used stays with it until the program ends.
+
+| Form | Meaning |
+| --- | --- |
+| `(push xs v)` | Evaluate `v`, add it at the end and return its position. The position can be ignored |
+| `(pop xs)` | Remove and return the last element, which can be ignored. `R_BOUNDS` if the list is empty |
+| `(append xs item...)` | Add all items, after evaluating them. A `u8` list takes everything that `print` takes, without a line feed. Other lists take buffers and views of their type |
+| `(resize xs n)` | Set the length. New elements are zero |
+| `(clear xs)` | Set the length to zero |
+
+Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
+
+A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where every activation has its own. `(list name T limit)` sets the largest number of elements instead, up to 1 TiB. Exceeding the limit traps with `R_LIST` at the whole form.
+
+A parameter `(xs (list T))` takes the list itself, so the function can change its length. A parameter `(d dict)` takes a dict. Both count as writable, so no other argument of the call can refer to the same one.
+
+Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Trees and graphs are lists whose elements refer to each other by position.
+
+```larp
+(struct Node (value i64) (left u64) (right u64))
+(fn insert ((t (list Node)) (v i64)) void
+  (let new (push t (new Node v 0 0)))
+  (if (== new 0) (return))
+  (var i 0)
+  (while true
+    (let less (< v (field (get t i) value)))
+    (let next (if less (field (get t i) left) (field (get t i) right)))
+    (if (!= next 0) (do (set i next) (continue)))
+    (if less (set (field (get t i) left) new) (set (field (get t i) right) new))
+    (return)))
+```
+
+`growing_bytes` in the report is the most that lists, growing dicts and recursive calls can add to `storage_bytes`. `--max-storage` counts both. `--max-bytes` counts it too. Programs with these features run in the evaluator and with the fast backend.
+
 ## Keys
 
 ```larp
@@ -154,7 +200,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-`(dict name keys bytes)` declares an empty table of at most `keys` distinct keys with at most `bytes` in total. Both are positive integer literals. The byte count defaults to 16 per key. A dict follows the scope, lifetime and budget rules of a buffer. It cannot be passed to a function.
+`(dict name keys bytes)` declares an empty table of at most `keys` distinct keys with at most `bytes` in total. Both are positive integer literals. The byte count defaults to 16 per key. A dict follows the scope, lifetime and budget rules of a buffer. `(dict name)` without sizes grows up to 67 million keys with 1 GiB in total. Functions that call themselves need a size or a dict as a parameter.
 
 Each key gets the next position, beginning at 0. Values live in ordinary buffers at the same position, so one dict can serve any number of columns of any type, and a loop over positions visits keys in the order of their first use.
 
@@ -310,6 +356,6 @@ The loop requires the `in` effect and a writable `u8` buffer or slice. Its body 
 
 `check` reports up to ten errors, at most one per function, each with a stable code and half-open byte offsets in the original UTF-8 file. An error in an imported file names that file. `usage` shows the form that was expected, `similar` a likely name and `fix` a replacement that the compiler has checked. Lines and byte columns start at one. File, CLI and project-wide errors may have the zero-length span `[0,0)`. Status is 0 for successful compiler commands, 1 for compilation or test failure and 2 for invalid command syntax. `run` forwards the child status.
 
-Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_STACK`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
+Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_STACK`, `R_LIST`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
 
 The [JSON contract](spec.json) documents the line protocol. `serve` accepts one request per line up to 26 MiB, replies in order and recovers after invalid input. `open` and `apply` edit one document, `run` evaluates a program, `validate` gives a pass/fail response, `check` adds resource and function reports and `compact` canonical source. See [Editing with an agent](guide.md#editing-with-an-agent). The server starts no processes, opens no files and runs programs only in its evaluator, with limits on steps, output and storage.

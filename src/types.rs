@@ -104,6 +104,8 @@ pub enum Mode {
     Value,
     Read,
     Write,
+    List,
+    Dict,
 }
 
 pub struct Param<'a> {
@@ -124,7 +126,7 @@ impl Param<'_> {
                 format!("uint8_t *restrict p{i}, uint64_t n{i}, uint64_t bit{i}")
             }
             Mode::Read => format!("const {c} *p{i}, uint64_t n{i}"),
-            Mode::Write => format!("{c} *restrict p{i}, uint64_t n{i}"),
+            _ => format!("{c} *restrict p{i}, uint64_t n{i}"),
         }
     }
 }
@@ -265,10 +267,16 @@ impl<'a> Function<'a> {
             }
             let (ty, mode) = match &t.form {
                 Form::List(v) => match v.as_ref() {
-                    [m, ty] if m.is("ro") => (Ty::scalar(ty)?, Mode::Read),
-                    [m, ty] if m.is("rw") => (Ty::scalar(ty)?, Mode::Write),
-                    _ => return Err(t.span.err("E_PARAM", "expected (ro T) or (rw T)")),
+                    [m, ty] if m.is("ro") => (types.stored(ty)?, Mode::Read),
+                    [m, ty] if m.is("rw") => (types.stored(ty)?, Mode::Write),
+                    [m, ty] if m.is("list") => (types.stored(ty)?, Mode::List),
+                    _ => {
+                        return Err(t
+                            .span
+                            .err("E_PARAM", "expected (ro T), (rw T), (list T) or dict"));
+                    }
                 },
+                _ if t.is("dict") => (Ty::U(8), Mode::Dict),
                 _ => {
                     let ty = types.at(t)?;
                     if ty == Ty::Unit {
@@ -416,7 +424,7 @@ pub fn literal(raw: &str, expected: Option<Ty>, span: Span, emit: bool) -> Resul
 /// What a statement before the last one is asked for. The result of an
 /// operation with a purpose of its own can be ignored, others are mistakes.
 pub fn statement(n: &Node) -> Option<Ty> {
-    let heads = ["copy", "slot", "if", "do", "cond"];
+    let heads = ["copy", "slot", "push", "pop", "if", "do", "cond"];
     n.call()
         .is_ok_and(|(op, _)| heads.contains(&op))
         .then_some(Ty::Unit)
