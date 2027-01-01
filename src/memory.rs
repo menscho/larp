@@ -158,6 +158,11 @@ impl Hasher for Quick {
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Quick>>;
 pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Quick>>;
 
+/// For small bounded tables, such as the 64 controls of a window.
+pub fn lookup<T: Copy>(items: &[(&str, T)], name: &str) -> Option<T> {
+    items.iter().find(|e| e.0 == name).map(|e| e.1)
+}
+
 /// Sort small lists in place. For larger ones share a single stable
 /// sort and move each (possibly large) value only along its permutation.
 pub fn sort_by<T>(items: &mut [T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
