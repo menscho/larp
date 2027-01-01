@@ -113,6 +113,14 @@ fn module(p: &Program, opt: &crate::Options) -> Result<crate::ir::Module> {
     Ok(m)
 }
 
+fn mac(target: &str) -> bool {
+    matches!(target, "macos-arm64" | "macos-x64")
+        || (target == "host"
+            && cfg!(all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))
+}
 fn arm(target: &str) -> bool {
     matches!(target, "linux-arm64" | "macos-arm64")
         || (target == "host"
@@ -147,6 +155,7 @@ pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate
         max_output: opt.max_output,
         buffered: p.buffered,
         linux: linux(&opt.target),
+        mac: mac(&opt.target),
         popcnt,
     };
     if arm(&opt.target) {
@@ -281,30 +290,31 @@ pub fn build(
     }
     let linux = linux(&opt.target);
     let arm = arm(&opt.target);
+    let mac = mac(&opt.target);
     if fast
         && opt.backend == "fast"
         && !linux
-        && !arm
+        && !mac
         && !cfg!(all(windows, target_arch = "x86_64"))
     {
         return Err(failure(
             "E_BACKEND",
-            "fast requires Windows x64, Linux x64 or ARM64, or macOS ARM64",
+            "fast requires Windows x64, Linux or macOS",
         ));
     }
-    let auto = (linux || arm) && opt.backend == "auto" && (cross || !opt.tuned);
+    let auto = (linux || mac) && opt.backend == "auto" && (cross || !opt.tuned);
     let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
         module(p, opt)
             .ok()
             .map(|m| crate::ir::wasm::compile(&m, opt.max_output))
-    } else if auto || fast && (linux || arm || windows) && !direct {
+    } else if auto || fast && (linux || mac || windows) && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
             image => image.ok().map(|image| {
                 if linux {
                     crate::elf::file(&image, arm)
-                } else if arm {
-                    crate::macho::file(&image)
+                } else if mac {
+                    crate::macho::file(&image, arm)
                 } else {
                     image.file(p.gui)
                 }

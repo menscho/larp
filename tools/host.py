@@ -30,7 +30,7 @@ def compile_host(source, *flags):
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "generic" if arm else "x86-64",
          "-tune-cpu", "generic",
-         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE and not arm else ["-Oz"]),
+         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE and not arm and "-DL_MAC_X64" not in flags else ["-Oz"]),
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
          *(["-fno-unroll-loops"] if source == SOURCE else []),
          *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
@@ -135,8 +135,9 @@ if __name__ == "__main__":
     if "--test" in sys.argv:
         sys.exit(test_host())
     arm = ("-DL_ARM", "-U_WIN32", "-U_WIN64", "-fno-jump-tables")
-    io = SOURCE.with_name("arm_io.c")
-    for path, new in [(SOURCE.with_name("arm.obj"), compile_host(SOURCE, *arm)),
+    io = SOURCE.with_name("unix_io.c")
+    for path, new in [(SOURCE.with_name("mac.obj"), compile_host(SOURCE, "-DL_MAC_X64", *arm[1:])),
+                      (SOURCE.with_name("arm.obj"), compile_host(SOURCE, *arm)),
                       (SOURCE.with_name("arm_linux.obj"), compile_host(io, *arm, "-DL_LINUX")),
                       (SOURCE.with_name("arm_mac.obj"), compile_host(io, *arm)),
                       (SOURCE.with_suffix(".obj"), compile_host(SOURCE)),

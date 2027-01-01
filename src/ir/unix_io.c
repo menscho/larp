@@ -1,7 +1,12 @@
-﻿/* OS boundary for the common AArch64 runtime. Both platforms use the
-   integer subset of AAPCS64 here. */
+﻿/* Raw Linux system calls and the libSystem boundary for Mach-O. */
 #include <stdint.h>
+#ifdef L_MAC_X64
+#define ABI __attribute__((sysv_abi))
+_Noreturn void start(void);
+#else
+#define ABI
 _Noreturn void start(uint64_t argc, char **argv);
+#endif
 #ifdef L_LINUX
 __attribute__((naked)) void linux_start(void) {
     __asm__("mov x0, #4096\n"   /* rt_sigprocmask(SIG_BLOCK, SIGPIPE) */
@@ -28,26 +33,32 @@ _Noreturn void l_exit(unsigned status) {
     call(94, status, 0, 0);
     __builtin_unreachable();
 }
-int64_t l_syscall(int write, int fd, void *p, uint64_t len) {
+int64_t l_syscall(int write, int fd, const void *p, uint64_t len) {
     int64_t n;
     do { n = call(63 + write, fd, p, len); } while (n == -4);
     return n;
 }
 #else
-#define OS __declspec(dllimport)
+#define OS ABI __declspec(dllimport)
 OS int64_t read(int, void *, uint64_t);
 OS int64_t write(int, const void *, uint64_t);
 OS int *__error(void);
 OS _Noreturn void _exit(int);
 OS void *signal(int, void *);
-_Noreturn void mac_start(int argc, char **argv) {
+ABI _Noreturn void mac_start(int argc, char **argv) {
     signal(13, (void *)1);
+#ifdef L_MAC_X64
+    l_argc = argc;
+    l_argv = argv;
+    start();
+#else
     start(argc, argv);
+#endif
 }
 _Noreturn void l_exit(unsigned status) { _exit(status); }
-int64_t l_syscall(int out, int fd, void *p, uint64_t len) {
+int64_t l_syscall(int out, int fd, const void *p, uint64_t len) {
     int64_t n;
-    do { n = out ? write(fd, p, len) : read(fd, p, len); } while (n < 0 && *__error() == 4);
+    do { n = out ? write(fd, p, len) : read(fd, (void *)p, len); } while (n < 0 && *__error() == 4);
     return n;
 }
 #endif

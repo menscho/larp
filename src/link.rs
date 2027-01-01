@@ -302,7 +302,12 @@ pub struct Image {
 }
 
 pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
-    layout(objects, entry, elf, false)
+    layout(
+        objects,
+        entry,
+        if elf { Format::Elf } else { Format::Pe },
+        false,
+    )
 }
 
 pub const ARM_PAGE: u32 = 65536;
@@ -314,7 +319,12 @@ pub fn arm(code: Object, linux: bool) -> Option<Image> {
     } else {
         (&include_bytes!("ir/arm_mac.obj")[..], "mac_start")
     };
-    layout(&[code, common, Object::parse(io)?], entry, linux, true)
+    layout(
+        &[code, common, Object::parse(io)?],
+        entry,
+        if linux { Format::Elf } else { Format::Mac },
+        true,
+    )
 }
 
 // ARM64 COFF carries the addend inside the instruction. ADRP always
@@ -345,8 +355,29 @@ fn relocate(ins: u32, kind: u16, here: u32, target: u32) -> Option<u32> {
     })
 }
 
-fn layout(objects: &[Object], entry: &str, elf: bool, arm: bool) -> Option<Image> {
-    let mac = arm && !elf;
+pub fn mac_x64(mut code: Object) -> Option<Image> {
+    code.symbols.push(Symbol {
+        name: "start",
+        section: Some(0),
+        value: 0,
+        public: true,
+    });
+    layout(
+        &[code, Object::parse(include_bytes!("ir/mac.obj"))?],
+        "mac_start",
+        Format::Mac,
+        false,
+    )
+}
+
+enum Format {
+    Pe,
+    Elf,
+    Mac,
+}
+fn layout(objects: &[Object], entry: &str, format: Format, arm: bool) -> Option<Image> {
+    let mac = matches!(format, Format::Mac);
+    let elf = matches!(format, Format::Elf);
     let page = if mac {
         MAC_PAGE
     } else if arm {

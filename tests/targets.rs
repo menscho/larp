@@ -140,3 +140,9 @@ fn mac_host_runs_signed_file() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"larp\n144\n");
 }
+
+#[test]
+fn intel_mach_without_zig() {
+    let b = build("macos-x64");
+    assert_eq!(&b[..8], b"\xcf\xfa\xed\xfe\x07\0\0\x01");
+}

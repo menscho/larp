@@ -43,29 +43,33 @@ pub(super) struct Machine {
     pub changes: u32,
     pub x64: bool,
 }
-pub(super) struct Generator<'a, A> {
+pub(super) struct Registers {
+    pub vector: bool,
     pub(super) machine: &'static Machine,
-    pub(super) m: &'a Module,
-    pub(super) a: A,
-    /// Start of each function, and what a call to it changes.
-    pub(super) starts: Vec<usize>,
     pub(super) changes: Vec<u32>,
     pub(super) stack: Vec<u32>,
-    pub(super) calls: Vec<(usize, u32)>,
-    /// Jumps to the trap with this number.
-    pub(super) traps: Vec<(u64, u64)>,
-    pub(super) consts: Vec<u8>,
-    pub(super) seen: HashMap<u64, u32>,
     pub(super) area: u32,
     pub(super) threaded: bool,
-    pub(super) symbols: Vec<&'static str>,
-    pub(super) popcnt: bool,
     // The current function.
     pub(super) local: Vec<u32>,
     pub(super) locs: Vec<Loc>,
     pub(super) frame: u32,
     pub(super) keep: Vec<Loc>,
     pub(super) slots: u32,
+}
+pub(super) struct Generator<'a, A> {
+    pub(super) regs: Registers,
+    pub(super) m: &'a Module,
+    pub(super) a: A,
+    /// Start of each function, and what a call to it changes.
+    pub(super) starts: Vec<usize>,
+    pub(super) calls: Vec<(usize, u32)>,
+    /// Jumps to the trap with this number.
+    pub(super) traps: Vec<(u64, u64)>,
+    pub(super) consts: Vec<u8>,
+    pub(super) seen: HashMap<u64, u32>,
+    pub(super) symbols: Vec<&'static str>,
+    pub(super) popcnt: bool,
 }
 
 // Symbols of the generated object, before the services by name.
@@ -395,29 +399,32 @@ pub(super) struct Plan {
 impl<'a, A: Default> Generator<'a, A> {
     pub fn new(m: &'a Module, popcnt: bool, machine: &'static Machine) -> Self {
         Self {
-            machine,
             m,
             a: A::default(),
             starts: vec![usize::MAX; m.funcs.len()],
-            changes: vec![machine.changes; m.funcs.len()],
-            stack: vec![0; m.funcs.len()],
             calls: Vec::new(),
             traps: Vec::new(),
             consts: Vec::new(),
             seen: HashMap::default(),
-            area: 0,
-            threaded: m
-                .funcs
-                .iter()
-                .flat_map(|f| &f.ops)
-                .any(|op| callback(op).is_some()),
             symbols: Vec::new(),
             popcnt,
-            local: vec![u32::MAX; m.regs.len()],
-            locs: Vec::new(),
-            frame: 0,
-            keep: Vec::new(),
-            slots: 0,
+            regs: Registers {
+                machine,
+                vector: machine.x64,
+                changes: vec![machine.changes; m.funcs.len()],
+                stack: vec![0; m.funcs.len()],
+                area: 0,
+                threaded: m
+                    .funcs
+                    .iter()
+                    .flat_map(|f| &f.ops)
+                    .any(|op| callback(op).is_some()),
+                local: vec![u32::MAX; m.regs.len()],
+                locs: Vec::new(),
+                frame: 0,
+                keep: Vec::new(),
+                slots: 0,
+            },
         }
     }
 }
@@ -434,13 +441,18 @@ impl<A> Generator<'_, A> {
         FIXED + at as u32
     }
     pub fn at(&self, r: Reg) -> Loc {
-        self.locs[self.local[r as usize] as usize]
+        self.regs.at(r)
     }
     pub fn src(&self, s: Src) -> Loc {
         match s {
             Src::R(r) => self.at(r),
             Src::K(k) => Loc::K(k),
         }
+    }
+}
+impl Registers {
+    fn at(&self, r: Reg) -> Loc {
+        self.locs[self.local[r as usize] as usize]
     }
     /// Fixed places for a list of values, by type.
     pub fn places(&mut self, types: impl Iterator<Item = bool>, ints: &[u8; 7]) -> Vec<Loc> {
@@ -465,11 +477,11 @@ impl<A> Generator<'_, A> {
         places
     }
 
-    pub fn plan(&mut self, index: usize) -> Option<Plan> {
+    pub fn plan(&mut self, m: &Module, index: usize) -> Option<Plan> {
         let machine = self.machine;
         let saved = |l| bit(l) & machine.changes == 0;
 
-        let f = &self.m.funcs[index];
+        let f = &m.funcs[index];
         // Number this function's registers from zero.
         let mut names = Vec::new();
         for r in &f.params {
@@ -488,14 +500,11 @@ impl<A> Generator<'_, A> {
             writes(op, &mut name);
         }
         let local = |r: Reg| self.local[r as usize] as usize;
-        if machine.x64 {
+        if self.vector {
             vector::rewrite(&mut ops, names.len(), local, self.threaded);
         }
         let uses = join(&mut ops, names.len(), local);
-        let float: Vec<bool> = names
-            .iter()
-            .map(|r| self.m.regs[*r as usize].float())
-            .collect();
+        let float: Vec<bool> = names.iter().map(|r| m.regs[*r as usize].float()).collect();
 
         // Blocks, and how deeply loops nest around each instruction.
         let n = ops.len();
@@ -706,10 +715,10 @@ impl<A> Generator<'_, A> {
             let Op::Call { args, f, .. } = op else {
                 continue;
             };
-            let types: Vec<bool> = self.m.funcs[*f as usize]
+            let types: Vec<bool> = m.funcs[*f as usize]
                 .params
                 .iter()
-                .map(|r| self.m.regs[*r as usize].float())
+                .map(|r| m.regs[*r as usize].float())
                 .collect();
             let (mut i, mut x) = (0, 0);
             for (s, float) in args.iter().zip(types) {
@@ -924,7 +933,7 @@ impl<A> Generator<'_, A> {
             .filter(|l| saved(*l) && used & bit(*l) != 0)
             .collect();
         // Only startup calls the entry, and it never returns to its caller.
-        if index == self.m.entry as usize {
+        if index == m.entry as usize {
             self.keep.clear();
         }
         let base = (outgoing + slots.len()) as u32;

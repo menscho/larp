@@ -374,13 +374,13 @@ impl Gen<'_> {
     }
     fn frame(&mut self, leave: bool) {
         if !leave {
-            self.a.add(31, self.frame, true);
+            self.a.add(31, self.regs.frame, true);
         }
-        for (i, &l) in self.keep.iter().chain([&Loc::R(30)]).enumerate() {
-            self.a.slot(leave, l, Loc::S(self.slots + i as u32));
+        for (i, &l) in self.regs.keep.iter().chain([&Loc::R(30)]).enumerate() {
+            self.a.slot(leave, l, Loc::S(self.regs.slots + i as u32));
         }
         if leave {
-            self.a.add(31, self.frame, false);
+            self.a.add(31, self.regs.frame, false);
             self.a.emit(0xd65f03c0);
         }
     }
@@ -394,7 +394,7 @@ impl Gen<'_> {
             saves,
             base,
             ..
-        } = self.plan(index)?;
+        } = self.regs.plan(self.m, index)?;
         let mut moves = moves.into_iter().peekable();
         let mut saves = saves.into_iter();
         self.starts[index] = self.a.code.len();
@@ -405,7 +405,7 @@ impl Gen<'_> {
         for (k, op) in ops.iter().enumerate() {
             while moves.peek().is_some_and(|m| m.0 == k) {
                 let (_, i, to, copy) = moves.next()?;
-                let from = std::mem::replace(&mut self.locs[i], to);
+                let from = std::mem::replace(&mut self.regs.locs[i], to);
                 if copy {
                     self.a.mov(to, from);
                 }
@@ -478,14 +478,16 @@ impl Gen<'_> {
                         .params
                         .iter()
                         .map(|r| self.m.regs[*r as usize].float());
-                    let places = self.places(types, &ARGS);
+                    let places = self.regs.places(types, &ARGS);
                     let pairs: Vec<_> = places
                         .into_iter()
                         .zip(args.iter().map(|s| self.src(*s)))
                         .collect();
                     self.copy(&pairs);
                     self.calls.push((self.a.jump(true), f));
-                    let places = self.places(callee.returns.iter().map(|t| t.float()), &ARGS);
+                    let places = self
+                        .regs
+                        .places(callee.returns.iter().map(|t| t.float()), &ARGS);
                     let pairs: Vec<_> = d.iter().map(|d| self.at(*d)).zip(places).collect();
                     self.copy(&pairs);
                 }
@@ -544,7 +546,7 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Option<Object<'_>> {
     for i in order(m) {
         g.function(i)?;
     }
-    if g.stack.iter().any(|&size| size > 700 << 10) || g.a.code.len() >= 1 << 27 {
+    if g.regs.stack.iter().any(|&size| size > 700 << 10) || g.a.code.len() >= 1 << 27 {
         return None;
     }
     for (at, f) in g.calls.drain(..) {
@@ -563,7 +565,15 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Option<Object<'_>> {
     if g.a.code.len() >= 1 << 27 {
         return None;
     }
-    let mut object = object(m, g.a.code, g.a.relocs, g.consts, texts, g.area, g.symbols);
+    let mut object = object(
+        m,
+        g.a.code,
+        g.a.relocs,
+        g.consts,
+        texts,
+        g.regs.area,
+        g.symbols,
+    );
     object.symbols.push(crate::link::Symbol {
         name: "start",
         section: Some(0),

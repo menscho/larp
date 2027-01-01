@@ -2,8 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#if defined(L_LINUX) || defined(L_ARM)
-#ifdef L_ARM
+#if defined(L_LINUX) || defined(L_ARM) || defined(L_MAC_X64)
+#if defined(L_ARM) || defined(L_MAC_X64)
 int64_t l_syscall(int, int, const void *, uint64_t);
 _Noreturn void l_exit(unsigned);
 #else
@@ -158,7 +158,7 @@ static void l_put(int fd, const void *buf, uint64_t len) {
 #endif
 #ifdef L_BUFFER
     if (!l_redirected) {
-#if defined(L_LINUX) || defined(L_WASI) || defined(L_ARM)
+#if defined(L_LINUX) || defined(L_WASI) || defined(L_ARM) || defined(L_MAC_X64)
         l_redirected=1;
 #elif defined(_WIN32)
         l_dword mode;
@@ -190,7 +190,7 @@ static void l_write(int fd, const void *buf, uint64_t len) {
 
 static uint64_t l_read(uint8_t *buf, uint64_t len) {
     l_flush();
-#if defined(L_LINUX) || defined(L_ARM)
+#if defined(L_LINUX) || defined(L_ARM) || defined(L_MAC_X64)
     int64_t n = l_syscall(0, 0, buf, len);
     if (n >= 0) return (uint64_t)n;
 #elif defined(L_WASI)

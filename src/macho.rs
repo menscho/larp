@@ -45,7 +45,7 @@ impl Segment {
     }
 }
 
-pub fn file(image: &Image) -> Vec<u8> {
+pub fn file(image: &Image, arm: bool) -> Vec<u8> {
     let base = 1u64 << 32;
     let parts = image.parts();
     let (data, init, size, _) = parts.last().unwrap();
@@ -159,8 +159,8 @@ pub fn file(image: &Image) -> Vec<u8> {
         &mut header,
         &[
             0xfeedfacf,
-            0x100000c,
-            0,
+            if arm { 0x100000c } else { 0x1000007 },
+            if arm { 0 } else { 3 },
             2,
             13,
             cmds.len() as u32,

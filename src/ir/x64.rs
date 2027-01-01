@@ -282,7 +282,7 @@ impl Gen<'_> {
         {
             return None;
         }
-        let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+        let single = |r: Reg| uses[self.regs.local[r as usize] as usize] == 17;
         let (d, left) = Arm::parse(&ops[k + 1..alt - 1], single)?;
         let (r, right) = Arm::parse(&ops[alt..end], single)?;
         if dead[k + 1]
@@ -302,7 +302,7 @@ impl Gen<'_> {
             s: Src::R(src),
         }) = ops.get(end)
             && *src == d
-            && uses[self.local[d as usize] as usize] == 33
+            && uses[self.regs.local[d as usize] as usize] == 33
             && incoming[end] == 1
             && !dead[end]
         {
@@ -338,7 +338,9 @@ impl Gen<'_> {
         match l {
             Loc::R(r) | Loc::X(r) => Rm::Reg(r),
             Loc::S(s) => Rm::Mem(RSP, None, (32 + 8 * s) as i32),
-            Loc::A(a) if self.threaded => Rm::Mem(RSP, None, (self.frame + 40 + 8 * a) as i32),
+            Loc::A(a) if self.regs.threaded => {
+                Rm::Mem(RSP, None, (self.regs.frame + 40 + 8 * a) as i32)
+            }
             Loc::A(a) => Rm::Sym(AREA, 8 * a as i32),
             Loc::K(_) | Loc::Gone => unreachable!(),
         }
@@ -1043,7 +1045,7 @@ impl Gen<'_> {
 
 impl Gen<'_> {
     fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
-        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
+        let private = self.regs.threaded && matches!(h, Host::Parse(_) | Host::Cut);
         let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
             .iter()
@@ -1112,17 +1114,17 @@ impl Gen<'_> {
     }
 
     fn leave(&mut self) {
-        for (i, l) in self.keep.clone().into_iter().enumerate() {
-            let at = Rm::Mem(RSP, None, (32 + 8 * self.slots) as i32 + 16 * i as i32);
+        for (i, l) in self.regs.keep.clone().into_iter().enumerate() {
+            let at = Rm::Mem(RSP, None, (32 + 8 * self.regs.slots) as i32 + 16 * i as i32);
             match l {
                 Loc::R(r) => self.a.load(r, at),
                 Loc::X(x) => self.a.restore(x, at),
                 _ => {}
             }
         }
-        if self.frame != 0 {
+        if self.regs.frame != 0 {
             self.a
-                .alu_imm(true, Alu::Add, Rm::Reg(RSP), self.frame as i32);
+                .alu_imm(true, Alu::Add, Rm::Reg(RSP), self.regs.frame as i32);
         }
         self.a.code.push(0xc3);
     }
@@ -1142,23 +1144,23 @@ impl Gen<'_> {
             rets,
             saves,
             base,
-        } = self.plan(index)?;
+        } = self.regs.plan(self.m, index)?;
         let mut changes_at = moves.into_iter().peekable();
         let n = ops.len();
         // Prologue.
         self.a.align(16);
         self.starts[index] = self.a.code.len();
-        if self.frame != 0 {
+        if self.regs.frame != 0 {
             // Touch each page in order, so that the guard page can grow.
-            for page in 1..=self.frame / 4096 {
+            for page in 1..=self.regs.frame / 4096 {
                 self.a
                     .alu_imm(true, Alu::Or, Rm::Mem(RSP, None, -(4096 * page as i32)), 0);
             }
             self.a
-                .alu_imm(true, Alu::Sub, Rm::Reg(RSP), self.frame as i32);
+                .alu_imm(true, Alu::Sub, Rm::Reg(RSP), self.regs.frame as i32);
         }
-        for (i, l) in self.keep.clone().into_iter().enumerate() {
-            let at = Rm::Mem(RSP, None, (32 + 8 * self.slots) as i32 + 16 * i as i32);
+        for (i, l) in self.regs.keep.clone().into_iter().enumerate() {
+            let at = Rm::Mem(RSP, None, (32 + 8 * self.regs.slots) as i32 + 16 * i as i32);
             match l {
                 Loc::R(r) => self.a.store(at, r),
                 Loc::X(x) => self.a.save(at, x),
@@ -1179,7 +1181,7 @@ impl Gen<'_> {
             }
             while changes_at.peek().is_some_and(|m| m.0 == k) {
                 let (_, i, to, copy) = changes_at.next().unwrap();
-                let from = std::mem::replace(&mut self.locs[i], to);
+                let from = std::mem::replace(&mut self.regs.locs[i], to);
                 if copy {
                     self.copy(&[(to, from)]);
                 }
@@ -1197,7 +1199,7 @@ impl Gen<'_> {
                 continue;
             }
 
-            let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+            let single = |r: Reg| uses[self.regs.local[r as usize] as usize] == 17;
             // An immediate rotate can take its input directly from the
             // preceding ALU operation. The two original shifts are dead.
             if k + 3 < n
@@ -1220,7 +1222,7 @@ impl Gen<'_> {
                     ..
                 } = ops[k + 3]
                 && d == x
-                && uses[self.local[d as usize] as usize] == 18
+                && uses[self.regs.local[d as usize] as usize] == 18
                 && let Loc::R(t) = self.at(out)
             {
                 self.bin(op, ty, out, a, b);
@@ -1568,12 +1570,12 @@ impl Gen<'_> {
                         .map(|r| self.m.regs[*r as usize].float())
                         .collect();
                     // Wide calls in workers use the caller's frame, not the shared area.
-                    let threaded = self.threaded;
+                    let threaded = self.regs.threaded;
                     let outgoing = |l| match l {
                         Loc::A(i) if threaded => Loc::S(i),
                         _ => l,
                     };
-                    let places = self.places(types.into_iter(), &INT_ARGS);
+                    let places = self.regs.places(types.into_iter(), &INT_ARGS);
                     let moves: Vec<_> = places
                         .into_iter()
                         .map(outgoing)
@@ -1583,7 +1585,7 @@ impl Gen<'_> {
                     let at = self.a.call();
                     self.calls.push((at, *f));
                     let types: Vec<bool> = callee.returns.iter().map(|t| t.float()).collect();
-                    let places = self.places(types.into_iter(), &INT_RETS);
+                    let places = self.regs.places(types.into_iter(), &INT_RETS);
                     let moves: Vec<_> = d
                         .iter()
                         .map(|r| self.at(*r))
@@ -1629,6 +1631,7 @@ pub struct Config {
     /// Use the population count instruction.
     pub popcnt: bool,
     pub linux: bool,
+    pub mac: bool,
 }
 
 fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
@@ -1638,6 +1641,7 @@ fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
 /// when the linker declines.
 pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut g = generator(m, config.popcnt);
+    g.regs.vector = !config.mac;
     // The entry point comes first and never returns.
     g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 40);
     let args = m.funcs.iter().flat_map(|f| &f.ops).any(|o| {
@@ -1649,7 +1653,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
-    if std::env::var_os("LARP_NO_AVX2").is_some() {
+    if !config.mac && std::env::var_os("LARP_NO_AVX2").is_some() {
         let f = g.symbol("host_baseline");
         g.a.call_symbol(f);
     }
@@ -1682,7 +1686,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order(m) {
         g.function(i)?;
     }
-    if g.stack.iter().any(|&size| size > 700 << 10) {
+    if g.regs.stack.iter().any(|&size| size > 700 << 10) {
         return None;
     }
     for (at, f) in std::mem::take(&mut g.calls) {
@@ -1713,7 +1717,18 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
 
     g.a.finish(CODE);
-    let mut object = object(m, g.a.code, g.a.relocs, g.consts, texts, g.area, g.symbols);
+    let mut object = object(
+        m,
+        g.a.code,
+        g.a.relocs,
+        g.consts,
+        texts,
+        g.regs.area,
+        g.symbols,
+    );
+    if config.mac {
+        return link::mac_x64(object);
+    }
     object.entry(entry_end, 40);
     let (host, entry) = if config.linux {
         (&include_bytes!("linux.obj")[..], "linux_start")
@@ -1913,8 +1928,8 @@ mod tests {
         };
         let mut g = generator(&m, false);
         g.function(0).unwrap();
-        assert!(g.locs.iter().all(|l| matches!(l, Loc::R(_))));
-        assert_eq!(g.slots, 2);
+        assert!(g.regs.locs.iter().all(|l| matches!(l, Loc::R(_))));
+        assert_eq!(g.regs.slots, 2);
     }
     #[test]
     fn rotate_keeps_the_count_and_width() {
