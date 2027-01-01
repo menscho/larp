@@ -71,8 +71,6 @@ pub(super) fn batch(m: &mut Module) {
             }];
             let mut loops = Vec::new();
             let mut values = Vec::new();
-            let active = m.regs.len() as Reg;
-            m.regs.push(U64);
             for j in 0..LANES {
                 let arg = m.regs.len() as Reg;
                 m.regs.push(U64);
@@ -94,26 +92,25 @@ pub(super) fn batch(m: &mut Module) {
                 inner.pop();
                 loops.push(inner);
             }
-            let top = out.len() as u32;
-            out.push(Op::Set { d: active, s: K(0) });
+            // The first lane still running starts the next pass. Finished
+            // lanes cannot restart, so skip the whole inactive prefix.
+            let mut resume = Vec::new();
             for mut inner in loops {
                 for op in &mut inner {
                     if let Some(t) = target(op) {
                         *t -= head(&fun) as u32 + 1;
                     }
                 }
-                *target(&mut inner[0]).unwrap() = inner.len() as u32 + 1;
+                *target(&mut inner[0]).unwrap() = inner.len() as u32;
+                let mut test = inner[0].clone();
+                if let Op::Branch { when, to, .. } = &mut test {
+                    *when = !*when;
+                    *to = out.len() as u32 + 1;
+                }
+                resume.push(test);
                 append(&mut out, &mut inner);
-                out.push(Op::Set { d: active, s: K(1) });
             }
-            out.push(Op::Branch {
-                op: Ne,
-                ty: U64,
-                a: R(active),
-                b: K(0),
-                when: true,
-                to: top,
-            });
+            out.extend(resume);
             for s in values {
                 out.push(Op::Bin {
                     op: Add,
@@ -280,6 +277,13 @@ mod tests {
             let expected = run(&m);
             optimize(&mut m);
             let f = &m.funcs[m.entry as usize];
+            // Each lane can lead the next pass, even after its neighbors finish.
+            let back = f
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(i, op)| matches!(op, Op::Branch { to, .. } if (*to as usize) < *i));
+            assert_eq!(back.count(), LANES as usize + 1); // including the scalar tail
             assert!(f.ops.iter().any(|o| matches!(
                 o,
                 Op::Bin {
