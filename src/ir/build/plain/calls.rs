@@ -2,14 +2,30 @@
 use super::*;
 
 const MODULES: &[&str] = &[
-    "sys", "math", "collections", "heapq", "functools", "bisect", "typing", "string",
+    "sys",
+    "math",
+    "collections",
+    "heapq",
+    "functools",
+    "bisect",
+    "typing",
+    "string",
 ];
 
 /// What a bare name means, with its module. An import of these may be missing.
 const BUILTINS: &[(&str, &str)] = &[
-    ("", "abs all any ascii bin bool bytes chr dict divmod enumerate exit filter float format"),
-    ("", "frozenset hex input int isinstance iter len list map max min next oct open ord pow"),
-    ("", "print quit range repr reversed round set sorted str sum tuple u64 zip"),
+    (
+        "",
+        "abs all any ascii bin bool bytes chr dict divmod enumerate exit filter float format",
+    ),
+    (
+        "",
+        "frozenset hex input int isinstance iter len list map max min next oct open ord pow",
+    ),
+    (
+        "",
+        "print quit range repr reversed round set sorted str sum tuple u64 zip",
+    ),
     ("collections.", "deque defaultdict Counter OrderedDict"),
     ("heapq.", "heappush heappop heapify heappushpop heapreplace"),
     ("math.", "gcd lcm isqrt"),
@@ -57,7 +73,9 @@ impl<'a> Plain<'a> {
         None
     }
     pub fn builtin(&self, name: &str) -> bool {
-        BUILTINS.iter().any(|(_, all)| all.split(' ').any(|s| s == name))
+        BUILTINS
+            .iter()
+            .any(|(_, all)| all.split(' ').any(|s| s == name))
     }
     /// The full name of something that is not part of the program.
     pub fn path(&self, n: &Node<'a>) -> Option<String> {
@@ -118,11 +136,16 @@ impl<'a> Plain<'a> {
             return Ok(());
         }
         let names = names.trim_matches(|c: char| c.is_whitespace() || "()".contains(c));
-        for one in names.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+        for one in names
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*")
+        {
             let mut words = one.split_whitespace();
             let name = words.next().unwrap_or("");
             let short = words.nth(1).unwrap_or(name);
-            self.aliases.insert((usize::MAX, short), format!("{module}.{name}"));
+            self.aliases
+                .insert((usize::MAX, short), format!("{module}.{name}"));
         }
         Ok(())
     }
@@ -226,7 +249,9 @@ impl<'a> Plain<'a> {
         let T::Dict(k, ..) = t else { unreachable!() };
         self.merge(k, key.t, "an argument", Span::default())?;
         let d = self.get_hidden(at, t);
-        let e = self.lib("_find_key", &[d.clone(), key.clone()], Span::default())?.p[0];
+        let e = self
+            .lib("_find_key", &[d.clone(), key.clone()], Span::default())?
+            .p[0];
         let miss = self.b.label();
         self.b.branch(Bin::Lt, I64, e, Src::K(0), true, miss);
         let values = self.column(&d, 1);
@@ -263,7 +288,9 @@ impl<'a> Plain<'a> {
                 all.push((at, 1, false));
             }
             for p in self.insts[f].params {
-                let Ok([_, _, default]) = p.list() else { continue };
+                let Ok([_, _, default]) = p.list() else {
+                    continue;
+                };
                 if !Self::simple(default) && !default.is("_") {
                     let (c, at) = self.hidden(default, None);
                     let n = self.parts(self.of(c)).len() as u32;
@@ -353,13 +380,17 @@ impl<'a> Plain<'a> {
             let (slot, x) = match x.call() {
                 Ok(("named", [id, v])) => {
                     let id = id.atom()?;
-                    let slot = params.iter().position(|p| p.list().is_ok_and(|p| p[0].is(id)));
+                    let slot = params
+                        .iter()
+                        .position(|p| p.list().is_ok_and(|p| p[0].is(id)));
                     let Some(slot) = slot else {
-                        return Err(x.span.err("E_ARGS", format!("{name} has no parameter '{id}'")));
+                        return Err(x
+                            .span
+                            .err("E_ARGS", format!("{name} has no parameter '{id}'")));
                     };
                     (slot, v)
                 }
-                Ok(("*" | "**", _)) => return self.plain(x, "pass the values one by one"),
+                Ok(("*" | "**", [_])) => return self.plain(x, "pass the values one by one"),
                 _ => {
                     next += 1;
                     (next - 1, x)
@@ -370,16 +401,25 @@ impl<'a> Plain<'a> {
                 return Err(x.span.err("E_ARGS", text));
             }
             let v = self.expr(x)?;
-            let v = args[k + 1..].iter().fold(v, |v, later| self.keep_over(&v, later));
+            let v = args[k + 1..]
+                .iter()
+                .fold(v, |v, later| self.keep_over(&v, later));
             given[slot] = Some((v, x.span));
         }
         self.call_values(i, given, n.span)
     }
-    fn call_values(&mut self, i: usize, given: Vec<Option<(Value, Span)>>, at: Span) -> Result<Value> {
+    fn call_values(
+        &mut self,
+        i: usize,
+        given: Vec<Option<(Value, Span)>>,
+        at: Span,
+    ) -> Result<Value> {
         let params = self.insts[i].params;
         let mut all = Vec::new();
         for (p, v) in params.iter().zip(given) {
-            let [name, _, default] = p.list()? else { continue };
+            let [name, _, default] = p.list()? else {
+                continue;
+            };
             let id = name.atom()?;
             let (v, span) = match v {
                 Some(v) => v,
@@ -489,7 +529,14 @@ impl<'a> Plain<'a> {
                 Ok(Value::new(T::Int, &[r]))
             }
             "int" if text => self.parse_int(v, Src::K(10), at),
-            "u64" if number => Ok(self.coerce(&Value { t: if v.t == T::Bool { T::Int } else { v.t }, p: v.p.clone() }, T::Nat, at)),
+            "u64" if number => Ok(self.coerce(
+                &Value {
+                    t: if v.t == T::Bool { T::Int } else { v.t },
+                    p: v.p.clone(),
+                },
+                T::Nat,
+                at,
+            )),
             "u64" if text => {
                 let v = self.lib("_strip", &[v.clone(), flag(true), flag(true)], at)?;
                 if v.t == T::Any {
@@ -514,7 +561,9 @@ impl<'a> Plain<'a> {
                 Ok(self.bool(t))
             }
             "len" => match v.t {
-                T::Int | T::Nat | T::Float | T::Bool | T::None => self.wrong(at, "a list or str", v.t),
+                T::Int | T::Nat | T::Float | T::Bool | T::None => {
+                    self.wrong(at, "a list or str", v.t)
+                }
                 _ => {
                     let n = self.length(v);
                     Ok(Value::new(T::Int, &[n]))
@@ -554,7 +603,11 @@ impl<'a> Plain<'a> {
                     "hex" => (16, "0x"),
                     _ => (8, "0o"),
                 };
-                let v = if v.t == T::Nat { v.clone() } else { self.as_int(v, at)? };
+                let v = if v.t == T::Nat {
+                    v.clone()
+                } else {
+                    self.as_int(v, at)?
+                };
                 let s = self.lib("_base_text", &[v, Self::int(base), flag(false)], at)?;
                 let mark = self.literal(mark);
                 self.lib("_mark", &[s, mark], at)
@@ -673,7 +726,10 @@ impl<'a> Plain<'a> {
         let len = self.length(&list);
         let r = self.part_of(&list, Src::K(0), len, at)?;
         let T::List(c) = r.t else { return Ok(r) };
-        Ok(Value { t: T::Row(c), p: r.p })
+        Ok(Value {
+            t: T::Row(c),
+            p: r.p,
+        })
     }
 
     // Folds.
@@ -709,7 +765,10 @@ impl<'a> Plain<'a> {
         self.b.branch(less.0, less.1, less.2, less.3, false, end);
         self.hold(&out, &y);
         self.b.mark(end);
-        Ok(Value { t, p: out.into_iter().map(Src::R).collect() })
+        Ok(Value {
+            t,
+            p: out.into_iter().map(Src::R).collect(),
+        })
     }
     fn reduce(&mut self, name: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> Result<Value> {
         let (all, named) = split(args);
@@ -721,7 +780,9 @@ impl<'a> Plain<'a> {
                 && key.is_none()
             {
                 let first = self.load_at(a)?;
-                let mut best = rest.iter().fold(first, |v, later| self.keep_over(&v, later));
+                let mut best = rest
+                    .iter()
+                    .fold(first, |v, later| self.keep_over(&v, later));
                 for x in rest {
                     let v = self.load_at(x)?;
                     best = self.better(name, &best, &v, n)?;
@@ -779,7 +840,8 @@ impl<'a> Plain<'a> {
             let ty = if t == T::Nat { U64 } else { I64 };
             self.b.host(Host::Sort(ty), &[data, len], []);
             let end = self.b.label();
-            self.b.branch(Bin::Eq, Ty::Bool, down.p[0], Src::K(0), true, end);
+            self.b
+                .branch(Bin::Eq, Ty::Bool, down.p[0], Src::K(0), true, end);
             self.lib("_reverse", &[list.clone()], at)?;
             self.b.mark(end);
             return Ok(());
@@ -808,7 +870,12 @@ impl<'a> Plain<'a> {
     }
 
     // Calls by name.
-    pub fn invoke(&mut self, f: &'a Node<'a>, args: &'a [Node<'a>], n: &'a Node<'a>) -> Result<Value> {
+    pub fn invoke(
+        &mut self,
+        f: &'a Node<'a>,
+        args: &'a [Node<'a>],
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         if let Ok(name) = f.atom() {
             if self.library_code() {
                 return self.intrinsic(name, args, n);
@@ -944,7 +1011,8 @@ impl<'a> Plain<'a> {
                 if let [x] = all[..] {
                     let v = self.expr(x)?;
                     let t = self.text(&v, span)?;
-                    self.b.host(Host::PutS, &[Src::K(1), t.p[0], t.p[1], Src::K(0)], []);
+                    self.b
+                        .host(Host::PutS, &[Src::K(1), t.p[0], t.p[1], Src::K(0)], []);
                 }
                 let t = self.stream(f, &[]);
                 let like = Value::new(t, &[Src::K(0); 2]);
@@ -1067,7 +1135,10 @@ impl<'a> Plain<'a> {
                     self.throw("StopIteration", &none, "R_END", span);
                 }
                 self.b.mark(end);
-                Ok(Value { t, p: out.into_iter().map(Src::R).collect() })
+                Ok(Value {
+                    t,
+                    p: out.into_iter().map(Src::R).collect(),
+                })
             }
             ("functools.reduce", [g, x, rest @ ..]) => {
                 let c = self.cell_at(n, "");
@@ -1094,7 +1165,10 @@ impl<'a> Plain<'a> {
                 self.hold(&out, &first);
                 let again = self.b.label();
                 self.b.mark(again);
-                let now = Value { t, p: out.iter().map(|r| Src::R(*r)).collect() };
+                let now = Value {
+                    t,
+                    p: out.iter().map(|r| Src::R(*r)).collect(),
+                };
                 let v = self.step(&mut it, stop, span)?;
                 let v = self.apply(g, &[now.clone(), v])?;
                 self.merge(c, v.t, "the value", span)?;
@@ -1191,7 +1265,10 @@ impl<'a> Plain<'a> {
                 self.lib("_heap_down", &[h, Self::int(0)], span)?;
                 self.hold(&out, &top);
                 self.b.mark(end);
-                Ok(Value { t, p: out.into_iter().map(Src::R).collect() })
+                Ok(Value {
+                    t,
+                    p: out.into_iter().map(Src::R).collect(),
+                })
             }
             ("bisect.bisect_left" | "bisect.bisect_right" | "bisect.bisect", [xs, x]) => {
                 let xs = self.load_at(xs)?;
@@ -1201,7 +1278,9 @@ impl<'a> Plain<'a> {
             ("bisect.insort", [xs, x]) => {
                 let xs = self.load_at(xs)?;
                 let v = self.expr(x)?;
-                let T::List(c) = xs.t else { return Ok(Value::none()) };
+                let T::List(c) = xs.t else {
+                    return Ok(Value::none());
+                };
                 self.merge(c, v.t, "an element", x.span)?;
                 let v = self.coerce(&v, self.of(c), x.span);
                 let i = self.lib("_bisect", &[xs.clone(), v.clone(), flag(true)], span)?;
@@ -1216,7 +1295,11 @@ impl<'a> Plain<'a> {
                         let t = self.stream(f, &[]);
                         return self.read(t, method, args, n);
                     }
-                    let fd = Src::K(if stream.starts_with("sys.stdout") { 1 } else { 2 });
+                    let fd = Src::K(if stream.starts_with("sys.stdout") {
+                        1
+                    } else {
+                        2
+                    });
                     return match (method, &all[..]) {
                         ("write", [x]) => {
                             let v = self.expr(x)?;
@@ -1233,7 +1316,8 @@ impl<'a> Plain<'a> {
                             let empty = self.literal("");
                             let list = self.collect(x)?;
                             let v = self.join_text(&empty, &list, x)?;
-                            self.b.host(Host::PutS, &[fd, v.p[0], v.p[1], Src::K(0)], []);
+                            self.b
+                                .host(Host::PutS, &[fd, v.p[0], v.p[1], Src::K(0)], []);
                             Ok(Value::none())
                         }
                         ("flush", []) => Ok(Value::none()),
@@ -1268,7 +1352,10 @@ impl<'a> Plain<'a> {
                 }
             };
             if !empty {
-                return self.plain(body, "a default other than zero or empty needs d.get(key, value)");
+                return self.plain(
+                    body,
+                    "a default other than zero or empty needs d.get(key, value)",
+                );
             }
             return Ok(self.expr(body)?.t);
         }
@@ -1280,16 +1367,45 @@ impl<'a> Plain<'a> {
     }
     /// Add the entries of a dict or of pairs.
     fn merge_into(&mut self, d: &Value, x: &'a Node<'a>, at: Span) -> Result<()> {
-        if !matches!(x.call(), Ok(("call" | "gen" | "listcomp" | "list" | "tuple", _))) {
-            let v = self.load_at(x)?;
-            if let T::Dict(..) = v.t {
-                return self.copy_into(d, &v, at);
-            }
-        }
-        self.each(x, &mut |p, v| {
+        self.source(x, &mut |p, v| p.copy_into(d, v, at), &mut |p, v| {
             let [k, v] = p.two(v, at)?;
             p.set_item(d, &k, &v, at)
         })
+    }
+    /// Use a dict as a whole, and anything else by its elements.
+    fn source(
+        &mut self,
+        x: &'a Node<'a>,
+        whole: &mut dyn FnMut(&mut Self, &Value) -> Result<()>,
+        each: &mut dyn FnMut(&mut Self, &Value) -> Result<()>,
+    ) -> Result<()> {
+        let lazy = match x.call() {
+            Ok(("gen", _)) => true,
+            Ok(("call", [f, ..])) => match f.call() {
+                Ok((".", [_, name])) => {
+                    self.path(f).is_some() || ["items", "keys", "values"].iter().any(|s| name.is(s))
+                }
+                _ => self
+                    .path(f)
+                    .is_some_and(|s| s != "dict" && !s.contains('.')),
+            },
+            _ => false,
+        };
+        if lazy {
+            return self.each(x, each);
+        }
+        let v = self.load_at(x)?;
+        if let T::Dict(..) = v.t {
+            return whole(self, &v);
+        }
+        let mut it = self.over(&v, x.span)?;
+        let (head, stop) = (self.b.label(), self.b.label());
+        self.b.mark(head);
+        let v = self.step(&mut it, stop, x.span)?;
+        each(self, &v)?;
+        self.b.jump(head);
+        self.b.mark(stop);
+        Ok(())
     }
     fn copy_into(&mut self, d: &Value, v: &Value, at: Span) -> Result<()> {
         let (T::Dict(k, c, _), T::Dict(k2, c2, _)) = (d.t, v.t) else {
@@ -1308,7 +1424,10 @@ impl<'a> Plain<'a> {
         let types = self.elements(v.t);
         if let [a, b] = types[..] {
             let n = self.parts(a).len();
-            return Ok([Value::new(a, &v.p[..n]), Value::new(b, &v.p[n..])]);
+            return Ok([
+                Value::new(a, &cut(v, 0, n)),
+                Value::new(b, &cut(v, n, self.parts(b).len())),
+            ]);
         }
         let list = self.list_of(v, at)?;
         let n = self.length(&list);
@@ -1317,15 +1436,30 @@ impl<'a> Plain<'a> {
     }
     fn count_into(&mut self, d: &Value, x: &'a Node<'a>, n: &'a Node<'a>) -> Result<()> {
         let T::Dict(k, ..) = d.t else { return Ok(()) };
-        self.each(x, &mut |p, v| {
+        let add = |p: &mut Self, v: &Value, by: &Value| {
             p.merge(k, v.t, "a key", x.span)?;
             let key = p.coerce(v, p.of(k), x.span);
             let e = p.lib("_slot", &[d.clone(), key], n.span)?.p[0];
             let values = p.column(d, 1);
             let old = p.element(&values, e);
-            let new = p.arith("+", &old, &Self::int(1), n.span, n)?;
+            let new = p.arith("+", &old, by, n.span, n)?;
             p.set_element(&values, e, &new, n.span)
-        })
+        };
+        self.source(
+            x,
+            &mut |p, counts| {
+                let mut it = p.entries(counts, 2, x.span)?;
+                let (head, stop) = (p.b.label(), p.b.label());
+                p.b.mark(head);
+                let pair = p.step(&mut it, stop, x.span)?;
+                let [key, by] = p.two(&pair, x.span)?;
+                add(p, &key, &by)?;
+                p.b.jump(head);
+                p.b.mark(stop);
+                Ok(())
+            },
+            &mut |p, v| add(p, v, &Self::int(1)),
+        )
     }
     fn place_in(&mut self, list: &Value, v: &Value, n: &'a Node<'a>) -> Result<Value> {
         let list = self.list_of(list, n.span)?;
@@ -1338,7 +1472,9 @@ impl<'a> Plain<'a> {
     /// Load the input, and tell whether its lines are str or bytes.
     pub fn stream(&mut self, f: &'a Node<'a>, args: &'a [Node<'a>]) -> T {
         let path = self.path(f).unwrap_or_default();
-        let mode = args.get(1).or(args.iter().find(|a| matches!(a.call(), Ok(("named", _)))));
+        let mode = args
+            .get(1)
+            .or(args.iter().find(|a| matches!(a.call(), Ok(("named", _)))));
         let mode = mode.map(|a| a.call().map_or(a, |c| &c.1[1]));
         let raw = mode.is_some_and(|a| matches!(&a.form, Form::Text(s) if s.contains('b')));
         let raw = raw || path.contains(".buffer");
@@ -1362,7 +1498,10 @@ impl<'a> Plain<'a> {
                 self.lib("_split_lines", &[all, flag(true)], n.span)
             }
             "close" => Ok(Value::none()),
-            _ => self.plain(n, "input has read, readline, readlines and lines in a for loop"),
+            _ => self.plain(
+                n,
+                "input has read, readline, readlines and lines in a for loop",
+            ),
         }
     }
     pub fn exit(&mut self, args: &'a [Node<'a>], at: Span) -> Result<()> {
@@ -1378,7 +1517,8 @@ impl<'a> Plain<'a> {
             T::Int | T::Bool | T::Nat => self.b.convert(I64, I32, v.p[0]),
             _ => {
                 let s = self.text(&v, at)?;
-                self.b.host(Host::PutS, &[Src::K(2), s.p[0], s.p[1], Src::K(1)], []);
+                self.b
+                    .host(Host::PutS, &[Src::K(2), s.p[0], s.p[1], Src::K(1)], []);
                 Src::K(1)
             }
         };
@@ -1427,7 +1567,13 @@ impl<'a> Plain<'a> {
     }
 
     // Methods.
-    fn get(&mut self, d: &Value, key: &Value, other: Option<&'a Node<'a>>, n: &'a Node<'a>) -> Result<Value> {
+    fn get(
+        &mut self,
+        d: &Value,
+        key: &Value,
+        other: Option<&'a Node<'a>>,
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         let T::Dict(k, values, _) = d.t else {
             return Ok(Value::new(T::Any, &[Src::K(0)]));
         };
@@ -1451,7 +1597,10 @@ impl<'a> Plain<'a> {
         let v = self.coerce(&v, t, n.span);
         self.hold(&out, &v);
         self.b.mark(end);
-        Ok(Value { t, p: out.into_iter().map(Src::R).collect() })
+        Ok(Value {
+            t,
+            p: out.into_iter().map(Src::R).collect(),
+        })
     }
     fn join_text(&mut self, sep: &Value, list: &Value, x: &'a Node<'a>) -> Result<Value> {
         let T::List(c) = list.t else {
@@ -1470,7 +1619,13 @@ impl<'a> Plain<'a> {
         }
         self.lib("_join", &[sep.clone(), list.clone()], x.span)
     }
-    fn method(&mut self, v: &Value, name: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> Result<Value> {
+    fn method(
+        &mut self,
+        v: &Value,
+        name: &str,
+        args: &'a [Node<'a>],
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         let v = self.unwrap(v, n.span);
         let (all, named) = split(args);
         let found = match v.t {
@@ -1494,8 +1649,16 @@ impl<'a> Plain<'a> {
             T::Set(_) => self.set_method(&v, name, &all, n)?,
             T::Int | T::Nat | T::Bool => match name {
                 "bit_length" | "bit_count" => {
-                    let x = if v.t == T::Nat { v.p[0] } else { self.magnitude(v.p[0]) };
-                    let op = if name == "bit_count" { Un::Popcnt } else { Un::Clz };
+                    let x = if v.t == T::Nat {
+                        v.p[0]
+                    } else {
+                        self.magnitude(v.p[0])
+                    };
+                    let op = if name == "bit_count" {
+                        Un::Popcnt
+                    } else {
+                        Un::Clz
+                    };
                     let d = self.b.reg(U64);
                     self.b.ops.push(Op::Un {
                         op,
@@ -1518,7 +1681,10 @@ impl<'a> Plain<'a> {
             _ => None,
         };
         found.ok_or_else(|| {
-            let text = format!("{} has no method '{name}' for these arguments", self.show(v.t));
+            let text = format!(
+                "{} has no method '{name}' for these arguments",
+                self.show(v.t)
+            );
             n.span.err("E_PLAIN", text)
         })
     }
@@ -1566,7 +1732,11 @@ impl<'a> Plain<'a> {
                             return Ok(Some(sep));
                         }
                         self.check(Bin::Ne, U64, sep.p[1], Src::K(0), "R_VALUE", at);
-                        let f = if name == "split" { "_split_on" } else { "_split_last" };
+                        let f = if name == "split" {
+                            "_split_on"
+                        } else {
+                            "_split_last"
+                        };
                         self.lib(f, &[s, sep, most], at)?
                     }
                     _ if name == "rsplit" && most.p[0] != Src::K(u64::MAX) => {
@@ -1598,7 +1768,11 @@ impl<'a> Plain<'a> {
             ("find" | "index" | "rfind" | "rindex", [x, rest @ ..]) => {
                 let x = self.word_arg(v, x)?;
                 let (from, to) = self.window(v, rest)?;
-                let f = if name.starts_with('r') { "_find_last" } else { "_find" };
+                let f = if name.starts_with('r') {
+                    "_find_last"
+                } else {
+                    "_find"
+                };
                 let r = self.lib(f, &[s, x, from, to], at)?;
                 if name.ends_with("index") {
                     self.check(Bin::Ge, I64, r.p[0], Src::K(0), "R_VALUE", at);
@@ -1611,7 +1785,11 @@ impl<'a> Plain<'a> {
                 self.lib("_count", &[s, x], at)?
             }
             ("startswith" | "endswith", [x, rest @ ..]) => {
-                let f = if name == "startswith" { "_starts" } else { "_ends" };
+                let f = if name == "startswith" {
+                    "_starts"
+                } else {
+                    "_ends"
+                };
                 let s = self.part_text(v, rest)?;
                 if let Ok(("tuple", items)) = x.call() {
                     let d = self.b.reg(Ty::Bool);
@@ -1620,7 +1798,8 @@ impl<'a> Plain<'a> {
                     for x in items {
                         let x = self.word_arg(v, x)?;
                         let r = self.lib(f, &[s.clone(), x], at)?;
-                        self.b.branch(Bin::Ne, Ty::Bool, r.p[0], Src::K(0), true, end);
+                        self.b
+                            .branch(Bin::Ne, Ty::Bool, r.p[0], Src::K(0), true, end);
                     }
                     self.b.set(d, Src::K(0));
                     self.b.mark(end);
@@ -1642,7 +1821,9 @@ impl<'a> Plain<'a> {
             ("swapcase", []) => self.lib("_case", &[s, Self::int(2)], at)?,
             ("title", []) => self.lib("_case", &[s, Self::int(3)], at)?,
             ("capitalize", []) => self.lib("_case", &[s, Self::int(4)], at)?,
-            ("isdigit" | "isdecimal" | "isnumeric", []) => self.lib("_consists", &[s, Self::int(0)], at)?,
+            ("isdigit" | "isdecimal" | "isnumeric", []) => {
+                self.lib("_consists", &[s, Self::int(0)], at)?
+            }
             ("isalpha", []) => self.lib("_consists", &[s, Self::int(1)], at)?,
             ("isalnum", []) => self.lib("_consists", &[s, Self::int(2)], at)?,
             ("isspace", []) => self.lib("_consists", &[s, Self::int(3)], at)?,
@@ -1684,25 +1865,23 @@ impl<'a> Plain<'a> {
     fn window(&mut self, v: &Value, args: &[&'a Node<'a>]) -> Result<(Value, Value)> {
         let (len, zero) = (v.p[1], Src::K(0));
         let from = match args.first() {
-            Some(x) => self.bound(x, len, zero)?,
-            None => zero,
+            Some(x) if !x.is("None") => {
+                let raw = self.whole(x)?;
+                let past = self.b.bin(Bin::Add, I64, len, Src::K(1));
+                // Nothing starts behind the end, not even an empty text.
+                let most = self.b.bin(Bin::Min, I64, raw.p[0], past);
+                let d = self.b.reg(I64);
+                let end = self.b.label();
+                self.b.set(d, most);
+                self.b.branch(Bin::Ge, I64, most, zero, true, end);
+                let back = self.b.bin(Bin::Add, I64, most, len);
+                let back = self.b.bin(Bin::Max, I64, back, zero);
+                self.b.set(d, back);
+                self.b.mark(end);
+                Src::R(d)
+            }
+            _ => zero,
         };
-        if let [x, ..] = args
-            && args.len() == 1
-            && self.constant(x).is_none()
-        {
-            // Python finds nothing when the start is behind the end.
-            let raw = self.whole(x)?.p[0];
-            let d = self.b.reg(I64);
-            let end = self.b.label();
-            self.b.set(d, from);
-            self.b.branch(Bin::Le, I64, raw, len, true, end);
-            let past = self.b.bin(Bin::Add, I64, len, Src::K(1));
-            self.b.set(d, past);
-            self.b.mark(end);
-            let [from, to] = [Src::R(d), len].map(|p| Value::new(T::Int, &[p]));
-            return Ok((from, to));
-        }
         let to = match args.get(1) {
             Some(x) => self.bound(x, len, len)?,
             None => len,
@@ -1715,9 +1894,9 @@ impl<'a> Plain<'a> {
             return Ok(v.clone());
         }
         let (from, to) = self.window(v, args)?;
-        let to = self.b.bin(Bin::Max, I64, from.p[0], to.p[0]);
+        // A negative length is less than an empty text, which is then absent.
         let p = self.b.bin(Bin::Add, U64, v.p[0], from.p[0]);
-        let len = self.b.bin(Bin::Sub, U64, to, from.p[0]);
+        let len = self.b.bin(Bin::Sub, U64, to.p[0], from.p[0]);
         Ok(Value::new(v.t, &[p, len]))
     }
     fn list_method(
@@ -1756,7 +1935,11 @@ impl<'a> Plain<'a> {
                 let v = self.expr(x)?;
                 self.merge(c, v.t, "an element", x.span)?;
                 let v = self.coerce(&v, self.of(c), x.span);
-                let f = if i.p[0] == Src::K(0) { "_push_front" } else { "_insert" };
+                let f = if i.p[0] == Src::K(0) {
+                    "_push_front"
+                } else {
+                    "_insert"
+                };
                 let args = [list, i, v];
                 self.lib(f, if f == "_insert" { &args } else { &args }, at)?;
             }
@@ -1832,7 +2015,9 @@ impl<'a> Plain<'a> {
         n: &'a Node<'a>,
     ) -> Result<Option<Value>> {
         let at = n.span;
-        let T::Dict(k, c, kind) = v.t else { return Ok(None) };
+        let T::Dict(k, c, kind) = v.t else {
+            return Ok(None);
+        };
         let d = v.clone();
         match (name, args) {
             ("get", [x, rest @ ..]) => {
@@ -1841,7 +2026,10 @@ impl<'a> Plain<'a> {
                 return self.get(v, &key, other, n).map(Some);
             }
             ("items" | "keys" | "values", []) => {
-                let what = ["keys", "values", "items"].iter().position(|s| *s == name).unwrap();
+                let what = ["keys", "values", "items"]
+                    .iter()
+                    .position(|s| *s == name)
+                    .unwrap();
                 let list = self.cell_at(n, "all");
                 let list = self.empty(T::List(list), 0);
                 let mut it = self.entries(v, what as u64, at)?;
@@ -1877,7 +2065,10 @@ impl<'a> Plain<'a> {
                 let x = self.element(&list, e);
                 self.hold(&out, &x);
                 self.b.mark(end);
-                return Ok(Some(Value { t, p: out.into_iter().map(Src::R).collect() }));
+                return Ok(Some(Value {
+                    t,
+                    p: out.into_iter().map(Src::R).collect(),
+                }));
             }
             ("pop", [x, rest @ ..]) => {
                 let key = self.expr(x)?;
@@ -1908,7 +2099,10 @@ impl<'a> Plain<'a> {
                 self.hold(&out, &x);
                 self.lib("_forget", &[d, Value::new(T::Int, &[e])], at)?;
                 self.b.mark(end);
-                return Ok(Some(Value { t, p: out.into_iter().map(Src::R).collect() }));
+                return Ok(Some(Value {
+                    t,
+                    p: out.into_iter().map(Src::R).collect(),
+                }));
             }
             ("popitem", []) => {
                 let len = self.length(v);
@@ -2081,7 +2275,11 @@ impl<'a> Plain<'a> {
         if self.library.contains_key(name) {
             return self.lib(name, &v, at);
         }
-        let a = |i: usize| v.get(i).and_then(|v| v.p.first().copied()).unwrap_or(Src::K(0));
+        let a = |i: usize| {
+            v.get(i)
+                .and_then(|v| v.p.first().copied())
+                .unwrap_or(Src::K(0))
+        };
         let known = |s: Src| match s {
             Src::K(k) => k,
             Src::R(_) => 0,
@@ -2118,7 +2316,9 @@ impl<'a> Plain<'a> {
                 int(r)
             }
             "_same" => {
-                let [r] = self.b.host(Host::Equal, &[a(0), a(2), a(1), a(2)], [Ty::Bool]);
+                let [r] = self
+                    .b
+                    .host(Host::Equal, &[a(0), a(2), a(1), a(2)], [Ty::Bool]);
                 Ok(Value::new(T::Bool, &[r]))
             }
             "_small" => {
@@ -2171,7 +2371,11 @@ impl<'a> Plain<'a> {
             "_blank" => {
                 if let T::Dict(_, c, kind) = v[0].t {
                     let t = self.of(c);
-                    let blank = if kind == 1 { self.blank(t) } else { self.zero(t) };
+                    let blank = if kind == 1 {
+                        self.blank(t)
+                    } else {
+                        self.zero(t)
+                    };
                     let values = self.column(&v[0], 1);
                     self.append(&values, &blank, at)?;
                 }
@@ -2226,7 +2430,9 @@ impl<'a> Plain<'a> {
             "len" => int(self.length(&v[0])),
             "min" | "max" => {
                 let op = if name == "min" { Bin::Min } else { Bin::Max };
-                let r = v[1..].iter().fold(a(0), |x, y| self.b.bin(op, I64, x, y.p[0]));
+                let r = v[1..]
+                    .iter()
+                    .fold(a(0), |x, y| self.b.bin(op, I64, x, y.p[0]));
                 int(r)
             }
             "repr" => self.repr(&v[0], at),
@@ -2244,7 +2450,9 @@ impl<'a> Plain<'a> {
     fn hash(&mut self, v: &Value, at: Span) -> Result<Src> {
         Ok(match v.t {
             T::Any | T::None => Src::K(0),
-            T::Int | T::Nat | T::Bool => self.lib("_hash_int", &[Value::new(T::Int, &v.p)], at)?.p[0],
+            T::Int | T::Nat | T::Bool => {
+                self.lib("_hash_int", &[Value::new(T::Int, &v.p)], at)?.p[0]
+            }
             T::Float => {
                 // Both zeros are the same key.
                 let x = self.b.bin(Bin::Add, F64, v.p[0], Src::K(0));
@@ -2258,8 +2466,8 @@ impl<'a> Plain<'a> {
                 let list = self.list_of(v, at)?;
                 self.lib("_hash_row", &[list], at)?.p[0]
             }
-            T::Opt(c) => {
-                let inner = Value::new(self.of(c), &v.p[1..]);
+            T::Opt(_) => {
+                let inner = self.inside(v);
                 let h = self.hash(&inner, at)?;
                 self.b.bin(Bin::Add, I64, h, v.p[0])
             }
@@ -2267,7 +2475,7 @@ impl<'a> Plain<'a> {
                 let (mut h, mut i) = (Src::K(0), 0);
                 for t in self.elements(v.t) {
                     let n = self.parts(t).len();
-                    let x = self.hash(&Value::new(t, &v.p[i..i + n]), at)?;
+                    let x = self.hash(&Value::new(t, &cut(v, i, n)), at)?;
                     i += n;
                     let m = self.b.bin(Bin::Mul, U64, h, Src::K(0x9e37_79b9_7f4a_7c15));
                     h = self.b.bin(Bin::Add, U64, m, x);
@@ -2351,7 +2559,10 @@ impl<'a> Fold<'a> {
                 let op = if self.name == "sum" { "+" } else { "*" };
                 let v = p.unwrap(v, at);
                 // The first value replaces the start, so a list or float stays one.
-                if !matches!(v.t, T::Int | T::Nat | T::Bool | T::Float | T::Any | T::List(_)) {
+                if !matches!(
+                    v.t,
+                    T::Int | T::Nat | T::Bool | T::Float | T::Any | T::List(_)
+                ) {
                     return p.wrong(at, "a number", v.t);
                 }
                 let t = if v.t == T::Bool { T::Int } else { v.t };
@@ -2420,7 +2631,12 @@ impl<'a> Fold<'a> {
         }
         Ok(())
     }
-    fn finish(self, p: &mut Plain<'a>, default: Option<&'a Node<'a>>, n: &'a Node<'a>) -> Result<Value> {
+    fn finish(
+        self,
+        p: &mut Plain<'a>,
+        default: Option<&'a Node<'a>>,
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         let at = n.span;
         if let "min" | "max" = self.name {
             if let Some(x) = default {
@@ -2432,7 +2648,14 @@ impl<'a> Fold<'a> {
                 p.hold(&self.out, &v);
                 p.b.mark(end);
             } else {
-                p.check(Bin::Ne, Ty::Bool, Src::R(self.found), Src::K(0), "R_VALUE", at);
+                p.check(
+                    Bin::Ne,
+                    Ty::Bool,
+                    Src::R(self.found),
+                    Src::K(0),
+                    "R_VALUE",
+                    at,
+                );
             }
         }
         p.b.mark(self.end);

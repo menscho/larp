@@ -533,7 +533,7 @@ def _find_last(s, sub, i, end):
 def _count(s, sub):
     k = len(sub)
     n = len(s)
-    if k == 0: return n + 1
+    if k == 0: return max(n + 1, 0)
     i = 0
     c = 0
     while True:

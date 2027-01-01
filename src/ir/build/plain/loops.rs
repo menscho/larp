@@ -86,7 +86,11 @@ impl<'a> Plain<'a> {
             p.b.branch(Bin::Ge, I64, lo, hi, true, done);
             let room = p.b.bin(Bin::Sub, U64, hi, lo);
             let room = p.b.bin(Bin::Sub, U64, room, Src::K(1));
-            let size = if up { by } else { p.b.bin(Bin::Sub, U64, Src::K(0), by) };
+            let size = if up {
+                by
+            } else {
+                p.b.bin(Bin::Sub, U64, Src::K(0), by)
+            };
             let n = p.b.bin(Bin::Div, U64, room, size);
             let n = p.b.bin(Bin::Add, U64, n, Src::K(1));
             p.b.set(d, n);
@@ -142,14 +146,18 @@ impl<'a> Plain<'a> {
                         let from = match rest {
                             [] => Src::K(0),
                             [v, ..] => {
-                                let v = v.call().ok().filter(|c| c.0 == "named").map_or(v, |c| &c.1[1]);
+                                let v = v
+                                    .call()
+                                    .ok()
+                                    .filter(|c| c.0 == "named")
+                                    .map_or(v, |c| &c.1[1]);
                                 self.whole(v)?.p[0]
                             }
                         };
                         let i = self.start(from);
                         return Ok(Iter::Count { i, it });
                     }
-                    ("zip", [x]) if matches!(x.call(), Ok(("*", _))) => {
+                    ("zip", [x]) if matches!(x.call(), Ok(("*", [_]))) => {
                         let v = self.load_at(&x.call()?.1[0])?;
                         let v = self.list_of(&v, x.span)?;
                         let v = self.keep(&v);
@@ -157,7 +165,11 @@ impl<'a> Plain<'a> {
                         let i = self.start(Src::K(0));
                         return Ok(Iter::Turn { v, i, n });
                     }
-                    ("zip", args) if !args.iter().any(|a| matches!(a.call(), Ok(("*" | "named", _)))) => {
+                    ("zip", args)
+                        if !args
+                            .iter()
+                            .any(|a| matches!(a.call(), Ok(("*", [_]) | ("named", _)))) =>
+                    {
                         let mut all = Vec::new();
                         for x in args {
                             all.push(self.open(x)?);
@@ -320,7 +332,8 @@ impl<'a> Plain<'a> {
                 Ok(x)
             }
             Iter::Back { v, i } => {
-                self.b.branch(Bin::Eq, U64, Src::R(*i), Src::K(0), true, stop);
+                self.b
+                    .branch(Bin::Eq, U64, Src::R(*i), Src::K(0), true, stop);
                 let next = self.b.bin(Bin::Sub, U64, Src::R(*i), one);
                 self.b.set(*i, next);
                 Ok(self.nth(v, next))
@@ -383,7 +396,10 @@ impl<'a> Plain<'a> {
                 let next = self.b.bin(Bin::Add, U64, Src::R(*i), one);
                 self.b.set(*i, next);
                 let T::List(c) = r.t else { return Ok(r) };
-                Ok(Value { t: T::Row(c), p: r.p })
+                Ok(Value {
+                    t: T::Row(c),
+                    p: r.p,
+                })
             }
             Iter::Map { f, of } => {
                 let mut args = Vec::new();
@@ -422,14 +438,18 @@ impl<'a> Plain<'a> {
             Iter::Lines(t) => {
                 let like = Value::new(*t, &[Src::K(0); 2]);
                 let line = self.lib("_next_line", &[like], at)?;
-                self.b.branch(Bin::Eq, U64, line.p[1], Src::K(0), true, stop);
+                self.b
+                    .branch(Bin::Eq, U64, line.p[1], Src::K(0), true, stop);
                 Ok(line)
             }
         }
     }
     /// Two values with the cells of a place in the source.
     fn pair(&mut self, cells: [Cell; 2], all: &[Value], at: Span) -> Value {
-        let key = (self.me, usize::MAX - at.start as usize - cells[0] as usize * (1 << 32));
+        let key = (
+            self.me,
+            usize::MAX - at.start as usize - cells[0] as usize * (1 << 32),
+        );
         let id = match self.groups.get(&key) {
             Some(id) => *id,
             None => {

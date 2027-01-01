@@ -53,6 +53,13 @@ impl Value {
     }
 }
 
+/// Some parts of a value. Its type can have grown since it was built, and then
+/// another pass follows.
+fn cut(v: &Value, from: usize, n: usize) -> Vec<Src> {
+    let part = |i| v.p.get(i).copied().unwrap_or(Src::K(0));
+    (from..from + n).map(part).collect()
+}
+
 /// Words at the start of storage. The first one belongs to growing memory.
 mod at {
     pub const HEAP: u64 = 0;
@@ -327,7 +334,10 @@ fn target_names<'a>(n: &'a Node<'a>, own: &mut BTreeSet<&'a str>) {
         Form::Atom(s) => {
             own.insert(s);
         }
-        Form::List(v) if v.first().is_some_and(|h| h.is("tuple") || h.is("list") || h.is("*")) => {
+        Form::List(v)
+            if v.first()
+                .is_some_and(|h| h.is("tuple") || h.is("list") || h.is("*")) =>
+        {
             v[1..].iter().for_each(|n| target_names(n, own));
         }
         _ => {}
@@ -346,7 +356,9 @@ fn assigned<'a>(nodes: &'a [Node<'a>], own: &mut BTreeSet<&'a str>, free: &mut B
     for n in nodes {
         let Ok((op, args)) = n.call() else { continue };
         match op {
-            "=" => args[..args.len() - 1].iter().for_each(|n| target_names(n, own)),
+            "=" => args[..args.len() - 1]
+                .iter()
+                .for_each(|n| target_names(n, own)),
             "typed" => target_names(&args[0], own),
             "update" => target_names(&args[1], own),
             "for" => target_names(&args[0], own),
@@ -500,7 +512,11 @@ impl<'a> Plain<'a> {
         });
         self.changed = false;
         // The input buffer comes first, at a place that is known.
-        let first = if self.reads { 4096 + CHUNK as u32 } else { at::FREE };
+        let first = if self.reads {
+            4096 + CHUNK as u32
+        } else {
+            at::FREE
+        };
         (self.places, self.storage) = (0, first);
         self.homes.clear();
         self.defaults.clear();
@@ -624,6 +640,10 @@ impl<'a> Plain<'a> {
     /// Move a cell up so that it also holds `t`. False when nothing does.
     fn join(&mut self, c: Cell, t: T) -> bool {
         let before = self.of(c);
+        // A failed attempt must not leave a mark.
+        if !self.agree(before, t, 0) {
+            return false;
+        }
         let fits = self.join_types(c, t);
         if before != self.of(c) && self.endless(c, &mut Vec::new()) {
             // A list would have an address here, but these parts have none.
@@ -632,6 +652,31 @@ impl<'a> Plain<'a> {
             self.cells[c].1 = T::Any;
         }
         fits
+    }
+    /// Whether one type can hold the values of both.
+    fn agree(&self, a: T, b: T, depth: u32) -> bool {
+        use T::*;
+        let inner = |x: Cell, y: Cell| self.agree(self.of(x), self.of(y), depth + 1);
+        let number = |t| matches!(t, Int | Nat | Float);
+        match (a, b) {
+            _ if a == b || depth > 20 => true,
+            (Any | None, _) | (_, Any | None) => true,
+            (Opt(x), y) => self.agree(self.of(x), y, depth + 1),
+            (x, Opt(y)) => self.agree(x, self.of(y), depth + 1),
+            (List(x), List(y)) | (Set(x), Set(y)) | (Row(x), Row(y)) => inner(x, y),
+            (Dict(k, v, _), Dict(l, w, _)) => inner(k, l) && inner(v, w),
+            (Tuple(x), Tuple(y)) => {
+                let (x, y) = (&self.tuples[x as usize], &self.tuples[y as usize]);
+                let same = x.len() == y.len();
+                let one = x.iter().chain(y).next();
+                same && x.iter().zip(y).all(|(x, y)| inner(*x, *y))
+                    || !same && one.is_none_or(|o| x.iter().chain(y).all(|x| inner(*o, *x)))
+            }
+            (Tuple(x), Row(y)) | (Row(y), Tuple(x)) => {
+                self.tuples[x as usize].iter().all(|x| inner(*x, y))
+            }
+            _ => number(a) && number(b),
+        }
     }
     /// Whether a value would be a part of itself.
     fn endless(&self, c: Cell, open: &mut Vec<Cell>) -> bool {
@@ -642,7 +687,9 @@ impl<'a> Plain<'a> {
         open.push(c);
         let found = match self.of(c) {
             T::Opt(a) => self.endless(a, open),
-            T::Tuple(id) => self.tuples[id as usize].iter().any(|a| self.endless(*a, open)),
+            T::Tuple(id) => self.tuples[id as usize]
+                .iter()
+                .any(|a| self.endless(*a, open)),
             _ => false,
         };
         open.pop();
@@ -714,7 +761,10 @@ impl<'a> Plain<'a> {
             (T::Bool, T::Int) => ", use True and False",
             _ => "",
         };
-        Err(at.err("E_TYPE", format!("{what} is {a} elsewhere and {b} here{fix}")))
+        Err(at.err(
+            "E_TYPE",
+            format!("{what} is {a} elsewhere and {b} here{fix}"),
+        ))
     }
     fn show(&self, t: T) -> String {
         self.describe(t, 0)
@@ -761,7 +811,10 @@ impl<'a> Plain<'a> {
     }
     fn elements(&self, t: T) -> Vec<T> {
         match t {
-            T::Tuple(id) => self.tuples[id as usize].iter().map(|c| self.of(*c)).collect(),
+            T::Tuple(id) => self.tuples[id as usize]
+                .iter()
+                .map(|c| self.of(*c))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -892,7 +945,10 @@ impl<'a> Plain<'a> {
     /// Report an exception that nobody handles.
     fn uncaught(&mut self) {
         let fd = Src::K(2);
-        let (p, n) = (self.get_static(at::MESSAGE), self.get_static(at::MESSAGE + 8));
+        let (p, n) = (
+            self.get_static(at::MESSAGE),
+            self.get_static(at::MESSAGE + 8),
+        );
         let quiet = self.b.label();
         self.b.branch(Bin::Eq, U64, n, Src::K(0), true, quiet);
         self.b.host(Host::PutS, &[fd, p, n, Src::K(1)], []);
@@ -921,8 +977,9 @@ impl<'a> Plain<'a> {
         self.vars.len() - 1
     }
     fn regs(&mut self, v: usize) -> Vec<Reg> {
-        if self.vars[v].regs.is_empty() {
-            let t = self.of(self.vars[v].cell);
+        let t = self.of(self.vars[v].cell);
+        if self.vars[v].regs.len() != self.parts(t).len() {
+            // First use, or the type grew and another pass follows.
             self.vars[v].regs = self.fresh(t);
         }
         self.vars[v].regs.clone()
@@ -1052,7 +1109,10 @@ impl<'a> Plain<'a> {
     /// Enter a loop: what its body leaves with another version is mixed here.
     fn enter(&mut self, n: &Node) -> usize {
         let key = std::ptr::from_ref(n) as usize;
-        for (_, _, c) in self.turned.range((self.me, key, 0)..=(self.me, key, Cell::MAX)) {
+        for (_, _, c) in self
+            .turned
+            .range((self.me, key, 0)..=(self.me, key, Cell::MAX))
+        {
             self.known.now.insert(*c, MIXED);
         }
         self.wrote.len()
@@ -1515,7 +1575,9 @@ impl<'a> Plain<'a> {
         }
     }
     fn unpack(&mut self, items: &'a [Node<'a>], v: &Value, span: Span) -> Result<()> {
-        let star = items.iter().position(|n| matches!(n.call(), Ok(("*", _))));
+        let star = items
+            .iter()
+            .position(|n| matches!(n.call(), Ok(("*", [_]))));
         if let (T::Tuple(_), None) = (v.t, star) {
             let types = self.elements(v.t);
             if types.len() != items.len() {
@@ -1610,7 +1672,11 @@ impl<'a> Plain<'a> {
         Ok(())
     }
     fn attempt(&mut self, args: &'a [Node<'a>]) -> Result<bool> {
-        let find = |what| args[1..].iter().find(|n| matches!(n.call(), Ok((op, _)) if op == what));
+        let find = |what| {
+            args[1..]
+                .iter()
+                .find(|n| matches!(n.call(), Ok((op, _)) if op == what))
+        };
         let (other, last) = (find("else"), find("finally"));
         let clauses: Vec<_> = args[1..]
             .iter()

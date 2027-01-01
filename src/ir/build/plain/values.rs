@@ -53,8 +53,8 @@ impl<'a> Plain<'a> {
                 v.p.clone()
             }
             (None, Opt(_)) => return self.zero(to),
-            (Opt(a), Opt(b)) => {
-                let inner = Value::new(self.of(a), &v.p[1..]);
+            (Opt(_), Opt(b)) => {
+                let inner = self.inside(v);
                 let mut p = vec![v.p[0]];
                 let to = self.of(b);
                 // The value behind an absent tag is zero, which every check lets pass.
@@ -100,19 +100,32 @@ impl<'a> Plain<'a> {
         let mut i = 0;
         for t in self.elements(v.t) {
             let n = self.parts(t).len();
-            let x = Value::new(t, &v.p[i..i + n]);
+            let x = Value::new(t, &cut(v, i, n));
             i += n;
             if let Err(e) = self.append(&list, &x, at) {
                 self.errors.push(e);
             }
         }
-        Value { t: T::Row(c), p: list.p }
+        Value {
+            t: T::Row(c),
+            p: list.p,
+        }
+    }
+    /// What is behind the tag of a value that can be None.
+    pub fn inside(&self, v: &Value) -> Value {
+        let T::Opt(c) = v.t else { return v.clone() };
+        let t = self.of(c);
+        Value::new(t, &cut(v, 1, self.parts(t).len()))
     }
     /// The value inside an optional one. None traps.
     pub fn unwrap(&mut self, v: &Value, at: Span) -> Value {
-        let T::Opt(c) = v.t else { return v.clone() };
+        if v.t == T::None {
+            self.check(Bin::Ne, I64, Src::K(0), Src::K(0), "R_NONE", at);
+            return self.any();
+        }
+        let T::Opt(_) = v.t else { return v.clone() };
         self.check(Bin::Ne, Ty::Bool, v.p[0], Src::K(0), "R_NONE", at);
-        Value::new(self.of(c), &v.p[1..])
+        self.inside(v)
     }
     pub fn load_at(&mut self, n: &'a Node<'a>) -> Result<Value> {
         let v = self.expr(n)?;
@@ -147,8 +160,9 @@ impl<'a> Plain<'a> {
             ("**", 2) => v(0)?.checked_pow(u32::try_from(v(1)?).ok()?)?,
             ("<<", 2) => {
                 let (a, b) = (v(0)?, v(1)?);
-                (a.unsigned_abs() < 1 << 64 && (0..63).contains(&b) || a == 1 && (0..100).contains(&b))
-                    .then(|| a << b)?
+                (a.unsigned_abs() < 1 << 64 && (0..63).contains(&b)
+                    || a == 1 && (0..100).contains(&b))
+                .then(|| a << b)?
             }
             ("+", 2) => v(0)?.checked_add(v(1)?)?,
             ("-", 2) => v(0)?.checked_sub(v(1)?)?,
@@ -181,7 +195,9 @@ impl<'a> Plain<'a> {
         }
         match (op, args) {
             ("bytes", [text]) => {
-                let Form::Text(s) = &text.form else { unreachable!() };
+                let Form::Text(s) = &text.form else {
+                    unreachable!()
+                };
                 let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
                 let t = self.b.text(&bytes);
                 Ok(Value::new(T::Bytes, &[t.base, t.len]))
@@ -255,10 +271,14 @@ impl<'a> Plain<'a> {
                 Ok(d)
             }
             ("and" | "or", items) => self.either(n, op == "or", items),
-            ("not", _) | ("==" | "!=" | "<" | "<=" | ">" | ">=", _) | ("compare", _)
+            ("not", _)
+            | ("==" | "!=" | "<" | "<=" | ">" | ">=", _)
+            | ("compare", _)
             | ("in" | "not_in" | "is" | "is_not", _) => {
-                if let ("==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not_in" | "is" | "is_not", [a, b]) =
-                    (op, args)
+                if let (
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not_in" | "is" | "is_not",
+                    [a, b],
+                ) = (op, args)
                 {
                     let t = self.test(op, a, b)?;
                     return Ok(self.bool(t));
@@ -302,7 +322,12 @@ impl<'a> Plain<'a> {
                         let d = self.b.reg(F64);
                         let a = v.p[0];
                         let ty = F64;
-                        self.b.ops.push(Op::Un { op: Un::Neg, ty, d, a });
+                        self.b.ops.push(Op::Un {
+                            op: Un::Neg,
+                            ty,
+                            d,
+                            a,
+                        });
                         Ok(Value::new(T::Float, &[Src::R(d)]))
                     }
                     ("~", _) => {
@@ -326,7 +351,10 @@ impl<'a> Plain<'a> {
             }
             ("call", [f, args @ ..]) => self.invoke(f, args, n),
             (".", [m, name]) => self.member(m, name.atom()?, n),
-            ("lambda", _) => self.plain(n, "a lambda is only supported as key=, in map and in filter"),
+            ("lambda", _) => self.plain(
+                n,
+                "a lambda is only supported as key=, in map and in filter",
+            ),
             ("*", _) => self.plain(n, "* is only supported in a list, print or a call of zip"),
             _ => self.plain(n, "this form is not supported"),
         }
@@ -347,7 +375,10 @@ impl<'a> Plain<'a> {
         for (i, x) in items.iter().enumerate() {
             self.branch(c, &out, x)?;
             if i + 1 < items.len() {
-                let v = Value { t, p: out.iter().map(|r| Src::R(*r)).collect() };
+                let v = Value {
+                    t,
+                    p: out.iter().map(|r| Src::R(*r)).collect(),
+                };
                 let test = self.truth(&v);
                 self.b.branch(test.0, test.1, test.2, test.3, or, end);
             }
@@ -370,7 +401,9 @@ impl<'a> Plain<'a> {
             }
             let text = s.replace('_', "");
             return match text.parse::<f64>() {
-                Ok(v) if !text.starts_with("0x") => Ok(Value::new(T::Float, &[Src::K(v.to_bits())])),
+                Ok(v) if !text.starts_with("0x") => {
+                    Ok(Value::new(T::Float, &[Src::K(v.to_bits())]))
+                }
                 _ => Err(span.err("E_NUMBER", format!("invalid number '{s}'"))),
             };
         }
@@ -408,8 +441,8 @@ impl<'a> Plain<'a> {
                 (Bin::Ne, U64, self.length(v), zero)
             }
             T::Tuple(_) => (Bin::Ne, I64, Src::K(self.elements(v.t).len() as u64), zero),
-            T::Opt(c) => {
-                let inner = Value::new(self.of(c), &v.p[1..]);
+            T::Opt(_) => {
+                let inner = self.inside(v);
                 // Only look behind the tag when it is set.
                 let d = self.b.reg(Ty::Bool);
                 let end = self.b.label();
@@ -513,9 +546,10 @@ impl<'a> Plain<'a> {
                     let (x, y) = (self.expr(a)?, self.expr(b)?);
                     match (x.t, y.t) {
                         (T::Bool, T::Bool) => (Bin::Eq, Ty::Bool, x.p[0], y.p[0]),
-                        (T::List(_) | T::Dict(..) | T::Set(_), T::List(_) | T::Dict(..) | T::Set(_)) => {
-                            (Bin::Eq, U64, x.p[0], y.p[0])
-                        }
+                        (
+                            T::List(_) | T::Dict(..) | T::Set(_),
+                            T::List(_) | T::Dict(..) | T::Set(_),
+                        ) => (Bin::Eq, U64, x.p[0], y.p[0]),
                         (T::Any, _) | (_, T::Any) => (Bin::Ne, I64, Src::K(0), Src::K(0)),
                         _ => return self.plain(b, "use == to compare values, is works with None"),
                     }
@@ -559,9 +593,14 @@ impl<'a> Plain<'a> {
     /// A copy of a value, if evaluating another operand can change it.
     pub fn keep_over(&mut self, v: &Value, later: &Node) -> Value {
         fn writes(n: &Node) -> bool {
-            n.list().is_ok_and(|v| v.iter().any(|n| n.is("walrus") || writes(n)))
+            n.list()
+                .is_ok_and(|v| v.iter().any(|n| n.is("walrus") || writes(n)))
         }
-        if writes(later) { self.keep(v) } else { v.clone() }
+        if writes(later) {
+            self.keep(v)
+        } else {
+            v.clone()
+        }
     }
     fn never() -> Test {
         (Bin::Ne, I64, Src::K(0), Src::K(0))
@@ -578,7 +617,8 @@ impl<'a> Plain<'a> {
             (T::Any, _) | (_, T::Any) => Self::never(),
             (T::Int | T::Bool, T::Int | T::Bool) => (op, I64, a.p[0], b.p[0]),
             (T::Nat, T::Nat) => (op, U64, a.p[0], b.p[0]),
-            (T::Int | T::Nat | T::Bool | T::Float, T::Float) | (T::Float, T::Int | T::Nat | T::Bool) => {
+            (T::Int | T::Nat | T::Bool | T::Float, T::Float)
+            | (T::Float, T::Int | T::Nat | T::Bool) => {
                 let x = self.coerce(&a, T::Float, at);
                 let y = self.coerce(&b, T::Float, at);
                 (op, F64, x.p[0], y.p[0])
@@ -635,8 +675,8 @@ impl<'a> Plain<'a> {
                 let (mut i, mut j) = (0, 0);
                 for (x, y) in ta.iter().zip(&tb) {
                     let (n, m) = (self.parts(*x).len(), self.parts(*y).len());
-                    let x = Value::new(*x, &a.p[i..i + n]);
-                    let y = Value::new(*y, &b.p[j..j + m]);
+                    let x = Value::new(*x, &cut(&a, i, n));
+                    let y = Value::new(*y, &cut(&b, j, m));
                     (i, j) = (i + n, j + m);
                     let r = self.order(&x, &y, at)?;
                     self.b.set(d, r);
@@ -726,8 +766,8 @@ impl<'a> Plain<'a> {
                 let (mut i, mut j) = (0, 0);
                 for (x, y) in ta.into_iter().zip(tb) {
                     let (n, m) = (self.parts(x).len(), self.parts(y).len());
-                    let x = Value::new(x, &a.p[i..i + n]);
-                    let y = Value::new(y, &b.p[j..j + m]);
+                    let x = Value::new(x, &cut(a, i, n));
+                    let y = Value::new(y, &cut(b, j, m));
                     (i, j) = (i + n, j + m);
                     let t = self.equal(&x, &y, at)?;
                     self.b.branch(t.0, t.1, t.2, t.3, false, end);
@@ -746,7 +786,7 @@ impl<'a> Plain<'a> {
     /// The tag and the inside of a value that may be None.
     fn opened(&mut self, v: &Value) -> (Src, Value) {
         match v.t {
-            T::Opt(c) => (v.p[0], Value::new(self.of(c), &v.p[1..])),
+            T::Opt(_) => (v.p[0], self.inside(v)),
             _ => (Src::K(1), v.clone()),
         }
     }
@@ -759,7 +799,9 @@ impl<'a> Plain<'a> {
             (_, Some(c)) => (c, a),
             (Some(c), _) => (c, b),
             _ => {
-                let [r] = self.b.host(Host::Equal, &[a.p[0], a.p[1], b.p[0], b.p[1]], [Ty::Bool]);
+                let [r] = self
+                    .b
+                    .host(Host::Equal, &[a.p[0], a.p[1], b.p[0], b.p[1]], [Ty::Bool]);
                 return (Bin::Ne, Ty::Bool, r, Src::K(0));
             }
         };
@@ -771,7 +813,8 @@ impl<'a> Plain<'a> {
         let d = self.b.reg(Ty::Bool);
         let end = self.b.label();
         self.b.set(d, Src::K(0));
-        self.b.branch(Bin::Ne, U64, other.p[1], Src::K(1), true, end);
+        self.b
+            .branch(Bin::Ne, U64, other.p[1], Src::K(1), true, end);
         let v = self.b.load(BYTE, other.p[0], Src::K(0));
         let r = self.b.bin(Bin::Eq, BYTE, v, c);
         self.b.set(d, r);
@@ -794,7 +837,7 @@ impl<'a> Plain<'a> {
     fn contains(&mut self, v: &Value, n: &'a Node<'a>) -> Result<Test> {
         let at = n.span;
         if let Ok(("tuple" | "list" | "set", items)) = n.call()
-            && !items.iter().any(|n| matches!(n.call(), Ok(("*", _))))
+            && !items.iter().any(|n| matches!(n.call(), Ok(("*", [_]))))
         {
             let d = self.b.reg(Ty::Bool);
             let end = self.b.label();
@@ -865,7 +908,13 @@ impl<'a> Plain<'a> {
     }
 
     // Arithmetic.
-    fn operation(&mut self, op: &str, a: &'a Node<'a>, b: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
+    fn operation(
+        &mut self,
+        op: &str,
+        a: &'a Node<'a>,
+        b: &'a Node<'a>,
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         if op == "%" {
             if let Form::Text(s) = &a.form {
                 return self.percent(s, b, n);
@@ -882,15 +931,22 @@ impl<'a> Plain<'a> {
                     let Ok(m) = u64::try_from(m) else { continue };
                     let v = self.wrapped(x)?;
                     let r = self.b.bin(Bin::And, U64, v, Src::K(m));
-                    let t = if i64::try_from(m).is_ok() { T::Int } else { T::Nat };
+                    let t = if i64::try_from(m).is_ok() {
+                        T::Int
+                    } else {
+                        T::Nat
+                    };
                     return Ok(Value::new(t, &[r]));
                 }
             }
-            let mask = self.expr(b)?;
-            if mask.t == T::Nat && !matches!(a.form, Form::Atom(_)) {
-                let v = self.wrapped(a)?;
-                let r = self.b.bin(Bin::And, U64, v, mask.p[0]);
-                return Ok(Value::new(T::Nat, &[r]));
+            // A name has no effects, so it can come first.
+            if let (Form::Atom(_), Form::List(_)) = (&b.form, &a.form) {
+                let mask = self.expr(b)?;
+                if mask.t == T::Nat {
+                    let v = self.wrapped(a)?;
+                    let r = self.b.bin(Bin::And, U64, v, mask.p[0]);
+                    return Ok(Value::new(T::Nat, &[r]));
+                }
             }
         }
         let x = self.load_at(a)?;
@@ -920,14 +976,25 @@ impl<'a> Plain<'a> {
             t => self.wrong(n.span, "int", t),
         }
     }
-    pub fn arith(&mut self, op: &str, a: &Value, b: &Value, at: Span, n: &Node<'a>) -> Result<Value> {
+    pub fn arith(
+        &mut self,
+        op: &str,
+        a: &Value,
+        b: &Value,
+        at: Span,
+        n: &Node<'a>,
+    ) -> Result<Value> {
         use T::*;
         let number = |t| matches!(t, Int | Nat | Bool | Float);
         let whole = |t| matches!(t, Int | Nat | Bool);
         match (op, a.t, b.t) {
             (_, Any, _) | (_, _, Any) => {
                 // A known text or list settles the type already.
-                let t = if matches!(op, "+" | "*") && !number(a.t) { a.t } else { Any };
+                let t = if matches!(op, "+" | "*") && !number(a.t) {
+                    a.t
+                } else {
+                    Any
+                };
                 let t = if op == "/" { Float } else { t };
                 return Ok(if t == Any { self.any() } else { self.zero(t) });
             }
@@ -979,7 +1046,10 @@ impl<'a> Plain<'a> {
             ("*", t, Str | Bytes | List(_)) if whole(t) => return self.arith(op, b, a, at, n),
             ("-" | "&" | "|" | "^", Set(x), Set(_)) => {
                 let r = self.empty(Set(x), 0);
-                let (yes, no) = (Value::new(Bool, &[Src::K(1)]), Value::new(Bool, &[Src::K(0)]));
+                let (yes, no) = (
+                    Value::new(Bool, &[Src::K(1)]),
+                    Value::new(Bool, &[Src::K(0)]),
+                );
                 let list = |r: &Value, v: &Value, w: &Value, k: &Value| {
                     [r.clone(), v.clone(), w.clone(), k.clone()]
                 };
@@ -1001,7 +1071,11 @@ impl<'a> Plain<'a> {
                     ("+", Str, _) | ("+", _, Str) => ", use an f-string or str(...)",
                     _ => "",
                 };
-                let text = format!("{op} does not work for {} and {}{fix}", self.show(x), self.show(y));
+                let text = format!(
+                    "{op} does not work for {} and {}{fix}",
+                    self.show(x),
+                    self.show(y)
+                );
                 return Err(at.err("E_TYPE", text));
             }
         }
@@ -1116,7 +1190,8 @@ impl<'a> Plain<'a> {
             return if rest {
                 self.b.bin(Bin::And, ty, x, Src::K(k - 1))
             } else {
-                self.b.bin(Bin::Shr, ty, x, Src::K(k.trailing_zeros().into()))
+                self.b
+                    .bin(Bin::Shr, ty, x, Src::K(k.trailing_zeros().into()))
             };
         }
         let d = self.b.reg(ty);
@@ -1136,7 +1211,11 @@ impl<'a> Plain<'a> {
             self.b.mark(fine);
         }
         let r = self.b.bin(Bin::Rem, ty, x, y);
-        let q = if rest { r } else { self.b.bin(Bin::Div, ty, x, y) };
+        let q = if rest {
+            r
+        } else {
+            self.b.bin(Bin::Div, ty, x, y)
+        };
         self.b.set(d, q);
         self.b.branch(Bin::Eq, ty, r, zero, true, end);
         let signs = self.b.bin(Bin::Xor, ty, r, y);
@@ -1245,7 +1324,11 @@ impl<'a> Plain<'a> {
         match t {
             T::List(c) => {
                 let (size, _) = self.stride(self.of(c));
-                let data = if room * size > 0 { self.alloc(Src::K(room * size)) } else { zero };
+                let data = if room * size > 0 {
+                    self.alloc(Src::K(room * size))
+                } else {
+                    zero
+                };
                 self.store_word(head, 0, data);
                 self.store_word(head, 1, zero);
                 self.store_word(head, 2, Src::K(room));
@@ -1266,7 +1349,8 @@ impl<'a> Plain<'a> {
     }
     pub fn alloc(&mut self, bytes: Src) -> Src {
         let n = Value::new(T::Int, &[bytes]);
-        self.lib("_alloc", &[n], Span::default()).map_or(Src::K(0), |v| v.p[0])
+        self.lib("_alloc", &[n], Span::default())
+            .map_or(Src::K(0), |v| v.p[0])
     }
     /// A part of a dict as a list: 0 keys, 1 values, 2 hashes, 3 index.
     pub fn column(&mut self, d: &Value, i: u64) -> Value {
@@ -1289,7 +1373,9 @@ impl<'a> Plain<'a> {
     }
     /// The element at an index that is in range.
     pub fn element(&mut self, list: &Value, i: Src) -> Value {
-        let T::List(c) = list.t else { return self.any() };
+        let T::List(c) = list.t else {
+            return self.any();
+        };
         let t = self.of(c);
         let data = self.load_word(U64, list.p[0], Src::K(0));
         let types = self.parts(t);
@@ -1367,8 +1453,8 @@ impl<'a> Plain<'a> {
             T::Str | T::Bytes => self.lib("_chars", &[v], at),
             T::Set(_) | T::Dict(..) => self.lib("_live_keys", &[v], at),
             T::Any => {
-                let t = T::List(self.int_cell);
-                Ok(self.zero(t))
+                let c = self.spot(at, "nothing");
+                Ok(self.zero(T::List(c)))
             }
             T::Tuple(_) => {
                 let c = self.spot(at, "tuple");
@@ -1377,7 +1463,7 @@ impl<'a> Plain<'a> {
                 let mut i = 0;
                 for t in types {
                     let n = self.parts(t).len();
-                    let x = Value::new(t, &v.p[i..i + n]);
+                    let x = Value::new(t, &cut(&v, i, n));
                     i += n;
                     self.append(&list, &x, at)?;
                 }
@@ -1443,7 +1529,7 @@ impl<'a> Plain<'a> {
             }
             let t = types[k as usize];
             let size = self.parts(t).len();
-            return Ok(Value::new(t, &base.p[from..from + size]));
+            return Ok(Value::new(t, &cut(&base, from, size)));
         }
         let base = self.keep_over(&base, i);
         let i = self.expr(i)?;
@@ -1546,7 +1632,13 @@ impl<'a> Plain<'a> {
         }
         Ok(())
     }
-    pub fn update(&mut self, op: &str, target: &'a Node<'a>, value: &'a Node<'a>, at: Span) -> Result<()> {
+    pub fn update(
+        &mut self,
+        op: &str,
+        target: &'a Node<'a>,
+        value: &'a Node<'a>,
+        at: Span,
+    ) -> Result<()> {
         if let Ok(("index", [c, i])) = target.call() {
             let c = self.load_at(c)?;
             let c = self.keep(&c);
@@ -1708,7 +1800,7 @@ impl<'a> Plain<'a> {
             for (k, t) in types.into_iter().enumerate() {
                 let n = self.parts(t).len();
                 if (a..b).contains(&(k as i128)) {
-                    all.push(Value::new(t, &c.p[i..i + n]));
+                    all.push(Value::new(t, &cut(c, i, n)));
                 }
                 i += n;
             }
@@ -1717,7 +1809,10 @@ impl<'a> Plain<'a> {
         let list = self.list_of(c, at)?;
         let r = self.slice(&list, from, to, step, at)?;
         let T::List(k) = r.t else { return Ok(r) };
-        Ok(Value { t: T::Row(k), p: r.p })
+        Ok(Value {
+            t: T::Row(k),
+            p: r.p,
+        })
     }
     pub fn part_of(&mut self, list: &Value, lo: Src, hi: Src, at: Span) -> Result<Value> {
         let [lo, hi] = [lo, hi].map(|p| Value::new(T::Int, &[p]));
@@ -1734,7 +1829,11 @@ impl<'a> Plain<'a> {
     ) -> Result<()> {
         let c = self.load_at(c)?;
         let T::List(cell) = c.t else {
-            return if c.t == T::Any { Ok(()) } else { self.wrong(at, "a list", c.t) };
+            return if c.t == T::Any {
+                Ok(())
+            } else {
+                self.wrong(at, "a list", c.t)
+            };
         };
         let v = self.list_of(v, at)?;
         if let T::List(from) = v.t {
@@ -1769,10 +1868,8 @@ impl<'a> Plain<'a> {
                 "list" | "List" | "deque" | "bytearray" => T::List(self.cell_at(n, "")),
                 "set" | "Set" => T::Set(self.cell_at(n, "")),
                 "dict" | "Dict" | "defaultdict" | "Counter" => {
-                    {
                     let kind = u8::from(s == "defaultdict") + 2 * u8::from(s == "Counter");
                     T::Dict(self.cell_at(n, "key"), self.cell_at(n, "value"), kind)
-                }
                 }
                 _ => T::Any,
             };
@@ -1831,7 +1928,12 @@ fn integer(s: &str) -> Option<i128> {
         Some("0x" | "0X") => 16,
         Some("0b" | "0B") => 2,
         Some("0o" | "0O") => 8,
-        _ => return text.bytes().all(|c| c.is_ascii_digit()).then(|| text.parse().ok())?,
+        _ => {
+            return text
+                .bytes()
+                .all(|c| c.is_ascii_digit())
+                .then(|| text.parse().ok())?;
+        }
     };
     i128::from_str_radix(&text[2..], radix).ok()
 }

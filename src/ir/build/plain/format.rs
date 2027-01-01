@@ -53,8 +53,8 @@ impl<'a> Plain<'a> {
             }
             T::Float => self.lib("_float_text", &[v.clone()], at),
             T::Bool => Ok(self.constant_text(&[("False", false), ("True", true)], v.p[0])),
-            T::Opt(c) => {
-                let inner = Value::new(self.of(c), &v.p[1..]);
+            T::Opt(_) => {
+                let inner = self.inside(v);
                 self.either_text(v.p[0], &inner, false, at)
             }
             _ => self.repr(v, at),
@@ -66,7 +66,11 @@ impl<'a> Plain<'a> {
         self.hold(&d, &none);
         let end = self.b.label();
         self.b.branch(Bin::Eq, Ty::Bool, tag, Src::K(0), true, end);
-        let t = if quoted { self.repr(v, at)? } else { self.text(v, at)? };
+        let t = if quoted {
+            self.repr(v, at)?
+        } else {
+            self.text(v, at)?
+        };
         self.hold(&d, &t);
         self.b.mark(end);
         let p = d.into_iter().map(Src::R).collect();
@@ -92,8 +96,8 @@ impl<'a> Plain<'a> {
             }
             T::Dict(_, _, 0) => self.lib("_repr_dict", &[v.clone()], at),
             T::Dict(..) => Err(at.err("E_PLAIN", "print dict(...) of a defaultdict or Counter")),
-            T::Opt(c) => {
-                let inner = Value::new(self.of(c), &v.p[1..]);
+            T::Opt(_) => {
+                let inner = self.inside(v);
                 self.either_text(v.p[0], &inner, true, at)
             }
             T::Tuple(_) => {
@@ -104,7 +108,7 @@ impl<'a> Plain<'a> {
                         pieces.push(Piece::Text(b", ".to_vec()));
                     }
                     let n = self.parts(*t).len();
-                    let x = self.repr(&Value::new(*t, &v.p[i..i + n]), at)?;
+                    let x = self.repr(&Value::new(*t, &cut(v, i, n)), at)?;
                     i += n;
                     pieces.push(Piece::Value(x));
                 }
@@ -159,12 +163,16 @@ impl<'a> Plain<'a> {
                 out.push(Piece::Text(s.as_bytes().to_vec()));
                 continue;
             }
-            let (_, [value, kind, spec, lead]) = x.call()? else { unreachable!() };
+            let (_, [value, kind, spec, lead]) = x.call()? else {
+                unreachable!()
+            };
             if let Form::Text(s) = &lead.form {
                 out.push(Piece::Text(s.as_bytes().to_vec()));
             }
             let v = self.expr(value)?;
-            let v = parts[i + 1..].iter().fold(v, |v, later| self.keep_over(&v, later));
+            let v = parts[i + 1..]
+                .iter()
+                .fold(v, |v, later| self.keep_over(&v, later));
             let v = match kind.atom()? {
                 "r" => self.repr(&v, x.span)?,
                 "s" => self.text(&v, x.span)?,
@@ -241,7 +249,10 @@ impl<'a> Plain<'a> {
             s.kind = u8::try_from(*c).unwrap_or(0);
             i += 1;
         }
-        if i < c.len() || s.fill.is_some_and(|c| !c.is_ascii()) || !b"\0dsfFxXbocn%".contains(&s.kind) {
+        if i < c.len()
+            || s.fill.is_some_and(|c| !c.is_ascii())
+            || !b"\0dsfFxXbocn%".contains(&s.kind)
+        {
             return self.plain(n, "this format is not supported");
         }
         Ok(s)
@@ -265,7 +276,9 @@ impl<'a> Plain<'a> {
         let v = match v.t {
             T::Bool => Value::new(T::Int, &v.p),
             T::Any => return Ok(self.zero(T::Str)),
-            T::Int | T::Nat if matches!(s.kind, b'f' | b'F' | b'%') => self.coerce(&v, T::Float, at),
+            T::Int | T::Nat if matches!(s.kind, b'f' | b'F' | b'%') => {
+                self.coerce(&v, T::Float, at)
+            }
             _ => v,
         };
         let signed = Src::K(0);
@@ -283,7 +296,11 @@ impl<'a> Plain<'a> {
                             _ => (16, "0X"),
                         };
                         let base = Self::int(base);
-                        let t = self.lib("_base_text", &[v.clone(), base, calls::flag(s.kind == b'X')], at)?;
+                        let t = self.lib(
+                            "_base_text",
+                            &[v.clone(), base, calls::flag(s.kind == b'X')],
+                            at,
+                        )?;
                         if s.mark && !s.zero {
                             let mark = self.literal(mark);
                             self.lib("_mark", &[t, mark], at)?
@@ -348,7 +365,10 @@ impl<'a> Plain<'a> {
             let more = self.glue(vec![Piece::Value(plus), Piece::Value(text)], at)?;
             self.hold(&d, &more);
             self.b.mark(end);
-            text = Value { t: T::Str, p: d.into_iter().map(Src::R).collect() };
+            text = Value {
+                t: T::Str,
+                p: d.into_iter().map(Src::R).collect(),
+            };
         }
         let Some(w) = s.width else { return Ok(text) };
         let number = minus.is_some();
@@ -362,7 +382,13 @@ impl<'a> Plain<'a> {
             return Err(at.err("E_PLAIN", "zeros together with commas are not supported"));
         }
         let fill = s.fill.unwrap_or(if s.zero { '0' } else { ' ' });
-        self.pad(&text, Value::new(T::Int, &[w]), &fill.to_string(), align, at)
+        self.pad(
+            &text,
+            Value::new(T::Int, &[w]),
+            &fill.to_string(),
+            align,
+            at,
+        )
     }
     fn pad(&mut self, t: &Value, w: Value, fill: &str, align: u8, at: Span) -> Result<Value> {
         let fill = self.literal(fill);
@@ -382,7 +408,7 @@ impl<'a> Plain<'a> {
             let mut i = 0;
             for t in self.elements(v.t) {
                 let n = self.parts(t).len();
-                values.push(Value::new(t, &v.p[i..i + n]));
+                values.push(Value::new(t, &cut(&v, i, n)));
                 i += n;
             }
             if !matches!(v.t, T::Tuple(_)) {
@@ -390,7 +416,11 @@ impl<'a> Plain<'a> {
             }
         }
         let mut values = values.into_iter();
-        let mut next = || values.next().ok_or_else(|| at.err("E_ARGS", "too few values for this text"));
+        let mut next = || {
+            values
+                .next()
+                .ok_or_else(|| at.err("E_ARGS", "too few values for this text"))
+        };
         let (mut out, mut text) = (Vec::new(), String::new());
         let mut rest = s;
         while let Some(i) = rest.find('%') {
@@ -423,7 +453,11 @@ impl<'a> Plain<'a> {
                 _ => {}
             }
             let align = if left { "<" } else { ">" };
-            let align = if flags.starts_with('0') && !left { "" } else { align };
+            let align = if flags.starts_with('0') && !left {
+                ""
+            } else {
+                align
+            };
             let kind = if matches!(kind, "r" | "s") { "s" } else { kind };
             let spec = self.spec_of(&format!("{align}{flags}{kind}"), &dynamic, n)?;
             out.push(Piece::Text(std::mem::take(&mut text).into_bytes()));
@@ -456,7 +490,8 @@ impl<'a> Plain<'a> {
             } else {
                 named.iter().find(|v| v.0 == name).map(|v| &v.1)
             };
-            v.cloned().ok_or_else(|| at.err("E_ARGS", format!("no value for {{{name}}}")))
+            v.cloned()
+                .ok_or_else(|| at.err("E_ARGS", format!("no value for {{{name}}}")))
         };
         let (mut out, mut text) = (Vec::new(), String::new());
         let mut rest = s;
@@ -558,12 +593,20 @@ impl<'a> Plain<'a> {
                     Form::Text(s) => one.push(Piece::Text(s.as_bytes().to_vec())),
                     _ => {
                         let v = self.expr(x)?;
-                        let v = all[i + 1..].iter().fold(v, |v, later| self.keep_over(&v, later));
-                        one.push(self.piece(&v, x.span)?);
+                        let v = all[i + 1..]
+                            .iter()
+                            .fold(v, |v, later| self.keep_over(&v, later));
+                        one.push(Piece::Value(v));
                     }
                 },
             }
             items.push(one);
+        }
+        // An argument can still change an object that came before it.
+        for p in items.iter_mut().flatten() {
+            if let Piece::Value(v) = p {
+                *p = self.piece(&v.clone(), at)?;
+            }
         }
         for (name, x) in named {
             match *name {
@@ -660,7 +703,8 @@ impl<'a> Plain<'a> {
     /// The separator in front of every value but the first.
     fn between(&mut self, first: Reg, fd: Src, sep: &Piece, at: Span) -> Result<()> {
         let (none, done) = (self.b.label(), self.b.label());
-        self.b.branch(Bin::Ne, Ty::Bool, Src::R(first), Src::K(0), true, none);
+        self.b
+            .branch(Bin::Ne, Ty::Bool, Src::R(first), Src::K(0), true, none);
         match sep {
             Piece::Text(s) => self.flush(fd, &mut s.clone()),
             Piece::Value(v) | Piece::Each(v) => self.put(fd, v, false, at)?,

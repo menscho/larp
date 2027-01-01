@@ -747,7 +747,9 @@ impl<'s> Reader<'s> {
                 _ => return Ok(v),
             }
         }
-        Err(self.span(start).err("E_LIMIT", "more than 200 calls in a row"))
+        Err(self
+            .span(start)
+            .err("E_LIMIT", "more than 200 calls in a row"))
     }
     fn arguments(&mut self) -> Result<Vec<Node<'s>>> {
         let mut out = Vec::new();
@@ -801,14 +803,21 @@ impl<'s> Reader<'s> {
         }
         self.close("]")?;
         let head = if parts.len() == 1 { "index" } else { "slice" };
-        if parts.len() > 3 || head == "index" && parts[0].is("_") && self.src[..self.pos].ends_with("[]") {
+        if parts.len() > 3
+            || head == "index" && parts[0].is("_") && self.src[..self.pos].ends_with("[]")
+        {
             return Err(self.error("expected an index or a slice"));
         }
         parts.insert(0, v);
         Ok(self.form(start, head, parts))
     }
     /// The loops and conditions of a comprehension, after its value.
-    fn clauses(&mut self, start: usize, head: &'s str, mut items: Vec<Node<'s>>) -> Result<Node<'s>> {
+    fn clauses(
+        &mut self,
+        start: usize,
+        head: &'s str,
+        mut items: Vec<Node<'s>>,
+    ) -> Result<Node<'s>> {
         loop {
             self.skip();
             let at = self.pos;
@@ -829,7 +838,8 @@ impl<'s> Reader<'s> {
         self.skip();
         let start = self.pos;
         let c = self.peek();
-        if c.is_ascii_digit() || c == b'.' && self.rest()[1..].starts_with(|c: char| c.is_ascii_digit())
+        if c.is_ascii_digit()
+            || c == b'.' && self.rest()[1..].starts_with(|c: char| c.is_ascii_digit())
         {
             return self.number(start);
         }
@@ -924,10 +934,22 @@ impl<'s> Reader<'s> {
             formatted |= f;
             let q = self.rest().as_bytes()[0] as char;
             let long: String = std::iter::repeat_n(q, 3).collect();
-            let close = if self.rest().starts_with(&long) { long } else { q.to_string() };
+            let close = if self.rest().starts_with(&long) {
+                long
+            } else {
+                q.to_string()
+            };
             let open = self.pos;
             self.pos += close.len();
-            self.text(&close, raw, f, mode.contains('b'), open, &mut text, &mut parts)?;
+            self.text(
+                &close,
+                raw,
+                f,
+                mode.contains('b'),
+                open,
+                &mut text,
+                &mut parts,
+            )?;
             self.pos += close.len();
         }
         if formatted {
@@ -958,7 +980,11 @@ impl<'s> Reader<'s> {
             if rest.starts_with(close) {
                 return Ok(());
             }
-            let Some(c) = rest.chars().next().filter(|c| *c != '\n' || close.len() == 3) else {
+            let Some(c) = rest
+                .chars()
+                .next()
+                .filter(|c| *c != '\n' || close.len() == 3)
+            else {
                 return Err(self.span(open).err("E_STRING", "unterminated string"));
             };
             if formatted && (rest.starts_with("{{") || rest.starts_with("}}")) {
@@ -1047,7 +1073,9 @@ impl<'s> Reader<'s> {
         let mut code = |r: &mut Self, from: usize, n: usize, radix: u32| {
             let v = rest.get(from..from + n);
             let v = v.and_then(|t| u32::from_str_radix(t, radix).ok());
-            let v = v.and_then(char::from_u32).ok_or_else(|| r.error("invalid escape"))?;
+            let v = v
+                .and_then(char::from_u32)
+                .ok_or_else(|| r.error("invalid escape"))?;
             r.pos += from + n - 1;
             text.push(v);
             Ok(())
@@ -1057,7 +1085,10 @@ impl<'s> Reader<'s> {
             'u' if !bytes => return code(self, 1, 4, 16),
             'U' if !bytes => return code(self, 1, 8, 16),
             '0'..='7' => {
-                let n = rest.bytes().take(3).take_while(|c| (b'0'..b'8').contains(c));
+                let n = rest
+                    .bytes()
+                    .take(3)
+                    .take_while(|c| (b'0'..b'8').contains(c));
                 let n = n.count();
                 return code(self, 0, n, 8);
             }
