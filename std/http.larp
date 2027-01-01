@@ -24,7 +24,7 @@
 (fn http_listen ((web (rw Http)) (host (ro u8)) (port u16)) bool
   (if (or (< (len web) 3) (> (len web) 32767)) (return false))
   (let door (net_listen host port))
-  (if (not (net_waits door false)) (return false))
+  (if (== door -1) (return false))
   (put web 0 (new Http 0 0 1 2))
   (put web 1 (new Http door 256 0 0))
   true)
@@ -148,7 +148,7 @@
   (if (not more)
     (do
       (let left (== old 0xffffff))
-      (let got (net_read s (slice in (+ at (if left 0 old)) (+ at room))))
+      (let got (net_read s (slice in (+ at (if left 0 old)) (+ at room)) 0))
       (if (== got -2) (return none))
       (if (<= got 0) (do (_http_drop web in room i) (return none)))
       (if left (return none))
@@ -195,7 +195,7 @@
   (let _ (_http_poll (slice web (if (== n (len web)) 2 1) n) (if (> n 2) 1000 -1)))
   (if (or (== n (len web)) (== (get web 1 _ready) 0)) (return))
   (while (< n (len web))
-    (let s (net_accept (get web 1 _socket)))
+    (let s (net_accept (get web 1 _socket) 0))
     (if (== s -1) (break))
     (put web n (new Http s 256 0 (_http_now)))
     (+= n 1))

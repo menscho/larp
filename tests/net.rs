@@ -28,24 +28,27 @@ fn sockets_connect_and_report_what_is_ready() {
   (let port (u16 (net_port door)))
   (let a (net_connect to port 3000))
   (assert (!= a -1))
-  (let b (net_accept door))
+  (assert (== (net_accept a 0) -1))
+  (let b (net_accept door 3000))
   (assert (!= b -1))
+  (assert (== (net_accept door 20) -1))
   (buf all NetPoll 2)
   (put all 0 (new NetPoll b 256 0))
   (put all 1 (new NetPoll a 272 0))
   (assert (== (net_wait all 0) 1))
   (assert (and (== (get all 0 ready) 0) (== (get all 1 ready) 16)))
-  (assert (net_waits b false))
   (buf got u8 16)
-  (assert (== (net_read b got) -2))
-  (assert (net_write_all a "ping"))
+  (assert (== (net_read b got 0) -2))
+  (assert (== (net_read b got 20) -2))
+  (assert (net_write_all a "ping" 0))
   (assert (net_finish a))
   (assert (== (net_wait (slice all 0 1) 3000) 1))
   (var n 0)
   (while true
-    (let k (net_read b (slice got n (len got))))
+    (let k (net_read b (slice got n (len got)) 3000))
+    (assert (>= k 0))
     (if (== k 0) (break))
-    (if (> k 0) (+= n (u64 k)) (assert (== k -2))))
+    (+= n (u64 k)))
   (print "got " (slice got 0 n))
   ; A reader that does not read stops the writer, not the program.
   (buf block u8 262144)
@@ -55,10 +58,10 @@ fn sockets_connect_and_report_what_is_ready() {
     (if (== k -2) (break))
     (assert (> k 0))
     (+= sent (u64 k)))
-  (assert (not (net_write_all b block)))
+  (assert (not (net_write_all b block 20)))
   (assert (net_close b))
   (assert (not (net_close b)))
-  (assert (== (net_read b got) -1))
+  (assert (== (net_read b got 1000) -1))
   (assert (net_close a))
   (assert (net_close door))
   (print "ok"))
@@ -72,7 +75,7 @@ fn sockets_connect_and_report_what_is_ready() {
 (assert (== (net_listen "127.0.0.1\u0000" 0) -1))
 (assert (== (net_connect "" 80 100) -1))
 (assert (== (net_connect "127.0.0.1" 1 100) -1))
-(assert (== (net_accept -1) -1))
+(assert (== (net_accept -1 1000) -1))
 (assert (== (net_port 5) -1))
 (buf none NetPoll 1)
 (assert (== (net_wait none 0) -1))
@@ -115,6 +118,9 @@ impl Server {
     (slice in (field r body) (field r end)))
   (cond
     ((text_eq path "/skip") (continue))
+    ((text_eq path "/big")
+      (resize out 4000000)
+      (let _ (http_reply web 200 "" out)))
     ((text_eq path "/none") (assert (http_reply web 204 "" "")))
     ((text_eq path "/more")
       (assert (http_reply_with web 302 "Location: /\r\nX-A: b\r\n" "")))
@@ -263,6 +269,26 @@ fn the_server_refuses_what_it_cannot_trust() {
         let more = text.to_owned() + "GET /a HTTP/1.1\r\n\r\n";
         assert_eq!(server.ask(&[more.as_bytes()]), refused(status), "{text:?}");
     }
+}
+
+#[test]
+fn a_client_that_does_not_read_stops_nobody() {
+    let server = Server::new();
+    let mut deaf = server.connect();
+    deaf.write_all(&b"GET /big HTTP/1.1\r\n\r\n".repeat(5))
+        .unwrap();
+    for _ in 0..50 {
+        assert_eq!(server.ask(&[b"GET /a HTTP/1.1\r\n\r\n"]), ok("/a|||"));
+    }
+    // The system has taken whole answers only, and the server gave up then.
+    let mut all = Vec::new();
+    deaf.read_to_end(&mut all).unwrap();
+    let whole = "HTTP/1.1 200 \r\nContent-Length: 4000000\r\n\r\n".len() + 4_000_000;
+    assert!(
+        all.len() % whole == 0 && all.len() < 5 * whole,
+        "{}",
+        all.len()
+    );
 }
 
 #[test]

@@ -404,11 +404,11 @@ Without a stated result they return `bool`. All have the effect `fs`. Paths are 
 ```larp
 (import "std/net")
 (let s (net_connect "example.com" 80 5000))
-(if (== s -1) (exit 1))
-(assert (net_write_all s "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"))
+(assert (!= s -1))
+(assert (net_write_all s "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n" 5000))
 (buf b u8 4096)
 (while true
-  (let n (net_read s b))
+  (let n (net_read s b 5000))
   (if (<= n 0) (break))
   (write (slice b 0 (u64 n))))
 (assert (net_close s))
@@ -416,19 +416,18 @@ Without a stated result they return `bool`. All have the effect `fs`. Paths are 
 
 | Form | Meaning |
 | --- | --- |
-| `(net_connect host port ms)` | A TCP socket as `i64`, or -1. Looks up the name and tries its addresses for at most so many milliseconds |
-| `(net_listen host port)` | A socket that waits for connections, or -1. The host is an address such as `"127.0.0.1"` or `"::1"`, or `""` for all. Port 0 takes a free one |
+| `(net_connect host port ms)` | A TCP socket as `i64`, or -1. Looks up the name and tries its addresses |
+| `(net_listen host port)` | A socket for new connections, or -1. The host is an address such as `"127.0.0.1"` or `"::1"`, or `""` for all. Port 0 takes a free one |
 | `(net_port s)` | The port of a socket as `i64` |
-| `(net_accept s)` | The next connection, or -1 |
-| `(net_read s dst)` | The number of bytes read as `i64`, 0 at the end, -1 on failure, -2 if nothing is there yet |
-| `(net_write s data)` | The number of bytes written, -1 on failure, -2 if there is no room yet |
-| `(net_write_all s data)` | Write everything, or return `false` |
+| `(net_accept s ms)` | The next connection, or -1 |
+| `(net_read s dst ms)` | The number of bytes read as `i64`, 0 at the end, -1 on failure, -2 if nothing came |
+| `(net_write_all s data ms)` | Write everything, or return `false` |
+| `(net_write s data)` | Write what there is room for. Returns the number of bytes as `i64`, -1 on failure, -2 without room |
 | `(net_finish s)` | Tell the other side that nothing more follows. Reading goes on |
 | `(net_close s)` | Close the socket. Its number can then stand for another one |
-| `(net_waits s on)` | With `false`, calls return -2 or -1 instead of waiting |
-| `(net_wait polls ms)` | Wait until a socket in a buffer of `NetPoll` is ready. Returns how many are, 0 after so many milliseconds, or -1 |
+| `(net_wait polls ms)` | Wait until a socket in a buffer of `NetPoll` is ready. Returns how many are as `i64`, or -1 |
 
-Without a stated result they return `bool`. All have the effect `net`. Ports are `u16`, milliseconds `u32`. `(new NetPoll s 256 0)` waits for data, a connection or the end, 16 instead of 256 for room to write. `net_wait` sets the field `ready` to what happened, and 1, 2 and 4 stand for an error, a lost connection and an invalid socket.
+Without a stated result they return `bool`. All have the effect `net`. Ports are `u16`. Nothing waits longer than `ms` milliseconds, a `u32`, and 0 does not wait. `net_write_all` counts them anew when something moves. `(new NetPoll s 256 0)` waits for data, a connection or the end, 16 instead of 256 for room to write. The field `ready` then tells what happened, where 1, 2 and 4 are an error, a lost connection and an invalid socket.
 
 ### Web servers
 

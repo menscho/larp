@@ -81,13 +81,12 @@
       "(net_connect HOST U16_PORT U32_MILLISECONDS) -> i64 TCP socket or -1",
       "(net_listen ADDRESS U16_PORT) -> i64 or -1. \"\" is every address, port 0 a free one",
       "(net_port SOCKET) -> i64",
-      "(net_accept SOCKET) -> i64 or -1",
-      "(net_read SOCKET DEST) -> i64 bytes, 0 at the end, -1 on failure, -2 for nothing yet",
-      "(net_write SOCKET DATA) -> i64 bytes, -1 on failure, -2 for no room yet",
-      "(net_write_all SOCKET DATA) -> bool",
+      "(net_accept SOCKET U32_MILLISECONDS) -> i64 or -1",
+      "(net_read SOCKET DEST U32_MILLISECONDS) -> i64 bytes, 0 at the end, -1 on failure, -2 if nothing came",
+      "(net_write SOCKET DATA) -> i64 bytes, -1 on failure, -2 without room, never waits",
+      "(net_write_all SOCKET DATA U32_MILLISECONDS) -> bool",
       "(net_finish SOCKET) -> bool, nothing more to write",
       "(net_close SOCKET) -> bool",
-      "(net_waits SOCKET BOOL) -> bool, false makes calls return at once",
       "(net_wait NETPOLL_BUFFER U32_MILLISECONDS) -> i64 ready sockets. (new NetPoll SOCKET 256 0) waits for data, 16 for room, the field ready tells what happened"
     ],
     "std/http": [
