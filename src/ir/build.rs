@@ -1427,7 +1427,7 @@ impl<'a> Builder<'a> {
         let at = x.span.start;
         if let (Ty::F(bits), true) = (from, to.integer()) {
             let signed = matches!(to, Ty::I(_));
-            let top = 2f64.powi(i32::from(to.bits()) - i32::from(signed));
+            let top = (1u128 << (to.bits() - u8::from(signed))) as f64;
             let low = if signed { -top } else { 0.0 };
             let k = |f: f64| {
                 Src::K(if bits == 64 {

@@ -2,39 +2,20 @@
 //! copy, load or execute a cached artifact. Run and test always build fresh.
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptHash(
-        algorithm: usize,
-        key: *const u8,
-        key_len: u32,
-        input: *const u8,
-        len: u32,
-        output: *mut u8,
-        output_len: u32,
-    ) -> i32;
-}
-
 fn digest(bytes: &[u8]) -> Option<[u8; 32]> {
+    type Hash = extern "system" fn(usize, usize, u32, *const u8, u32, *mut u8, u32) -> i32;
     let mut out = [0; 32];
     let len = u32::try_from(bytes.len()).ok()?;
+    // Most runs never need this library, and it costs more than a check.
     // BCRYPT_SHA256_ALG_HANDLE, Windows 10+. CNG reads only the given
     // slice and writes exactly 32 bytes to the initialized result buffer.
-    let status = unsafe {
-        BCryptHash(
-            0x41,
-            std::ptr::null(),
-            0,
-            bytes.as_ptr(),
-            len,
-            out.as_mut_ptr(),
-            32,
-        )
-    };
+    let hash = crate::ir::jit::symbol(c"bcrypt.dll", c"BCryptHash")?;
+    let hash: Hash = unsafe { std::mem::transmute(hash) };
+    let status = hash(0x41, 0, 0, bytes.as_ptr(), len, out.as_mut_ptr(), 32);
     (status == 0).then_some(out)
 }
 
@@ -177,11 +158,9 @@ impl Index {
         }
         let dir = self.path.parent()?;
         fs::create_dir_all(dir).ok()?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir).ok()?;
-        temp.write_all(&record).ok()?;
-        temp.write_all(&self.records[..self.records.len().min(MAX_INDEX as usize - 32)])
-            .ok()?;
-        temp.persist(&self.path).ok()?;
-        Some(())
+        let old = &self.records[..self.records.len().min(MAX_INDEX as usize - 32)];
+        crate::temp::Temp::file(dir, &[&record, old].concat())
+            .and_then(|t| t.persist(&self.path))
+            .ok()
     }
 }
