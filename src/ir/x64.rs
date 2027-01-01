@@ -1,8 +1,8 @@
 //! Turn a register program into x64 machine code without an external compiler.
 //!
-//! Calls cannot recurse, so callees are compiled first and callers know which
-//! registers a call really changes. Values get one location for their whole
-//! life: hot, short lives choose first, and the rest stays in the frame.
+//! Callees normally precede callers so we know which registers a call
+//! changes. Allocate disjoint live segments together, with saves around
+//! cold calls when that keeps a hot value out of the frame.
 use super::asm::*;
 use super::*;
 use crate::link::{self, Object, Section, Symbol};
@@ -459,7 +459,7 @@ impl Gen<'_> {
             return None;
         }
         let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
-        let (d, left) = Arm::parse(&ops[k + 1..alt - 1], &single)?;
+        let (d, left) = Arm::parse(&ops[k + 1..alt - 1], single)?;
         let (r, right) = Arm::parse(&ops[alt..end], single)?;
         if dead[k + 1]
             || dead[alt]
@@ -1378,6 +1378,17 @@ impl Gen<'_> {
         places
     }
 
+    fn preserve(&mut self, mut mask: u32, mut base: u32, restore: bool) {
+        while mask != 0 {
+            let r = mask.trailing_zeros() as u8;
+            let l = if r < 16 { Loc::R(r) } else { Loc::X(r - 16) };
+            let s = Loc::S(base);
+            self.copy(&[if restore { (l, s) } else { (s, l) }]);
+            mask &= mask - 1;
+            base += 1;
+        }
+    }
+
     fn leave(&mut self) {
         for (i, l) in self.keep.clone().into_iter().enumerate() {
             let at = Rm::Mem(RSP, None, (32 + 8 * self.slots) as i32 + 16 * i as i32);
@@ -1514,70 +1525,55 @@ impl Gen<'_> {
             }
         }
 
-        // One interval per register, with its expected number of accesses.
-        const NONE: Span = (u32::MAX, 0);
-        let mut spans = vec![NONE; names.len()];
+        // Walk backwards to keep holes between definitions and across
+        // disjoint paths. Each segment ends at a read or a block boundary.
+        let mut spans = vec![Vec::<Span>::new(); names.len()];
+        let mut until = vec![0u32; names.len()];
         let mut heat = vec![0f32; names.len()];
         let mut dead = vec![false; n];
-        let grow = |s: &mut Span, at: u32| *s = (s.0.min(at), s.1.max(at));
-        for (b, &start) in starts.iter().enumerate() {
-            after(&live, &mut now, b);
-            let (first, last) = (start as u32, end(b) as u32);
-            for (w, word) in now.iter().enumerate() {
-                let mut word = *word;
+        let weight = |k: usize| 8f32.powi(nest[k].min(8));
+        let each = |now: &[u64], f: &mut dyn FnMut(usize)| {
+            for (w, &word) in now.iter().enumerate() {
+                let mut word = word;
                 while word != 0 {
-                    let i = 64 * w + word.trailing_zeros() as usize;
-                    grow(&mut spans[i], 2 * last + 1);
+                    f(64 * w + word.trailing_zeros() as usize);
                     word &= word - 1;
                 }
             }
-            for k in (starts[b]..end(b)).rev() {
+        };
+        for (b, &start) in starts.iter().enumerate().rev() {
+            after(&live, &mut now, b);
+            each(&now, &mut |i| until[i] = 2 * end(b) as u32 + 1);
+            for k in (start..end(b)).rev() {
                 let op = &ops[k];
                 if pure(op).is_some_and(|d| !has(&now, local(d))) {
                     dead[k] = true;
                     continue;
                 }
-                let heavy = 8f32.powi(nest[k].min(8));
+                let heavy = weight(k);
                 let at = 2 * k as u32 + 2;
                 writes(op, |r| {
                     let i = local(r);
-                    // A result that nobody reads needs no place.
+                    // Reserve even a dead service result: the call writes it.
+                    spans[i].push((at + 1, until[i].max(at + 1)));
                     if has(&now, i) {
-                        grow(&mut spans[i], at + 1);
                         heat[i] += heavy;
                     }
+                    until[i] = 0;
                     clear(&mut now, i);
                 });
                 reads(op, |r| {
                     let i = local(r);
-                    grow(&mut spans[i], at);
+                    until[i] = until[i].max(at);
                     heat[i] += heavy;
                     set(&mut now, i);
                 });
             }
-            for (w, word) in now.iter().enumerate() {
-                let mut word = *word;
-                while word != 0 {
-                    let i = 64 * w + word.trailing_zeros() as usize;
-                    grow(&mut spans[i], 2 * first + 1);
-                    word &= word - 1;
-                }
-            }
+            each(&now, &mut |i| {
+                spans[i].push((2 * start as u32 + 2, until[i]));
+                until[i] = 0;
+            });
         }
-
-        // A service writes all its results, even one that no path reads from
-        // here. Only a value without any reader may do without a place.
-        for (k, op) in ops.iter().enumerate() {
-            if pure(op).is_none() {
-                writes(op, |r| {
-                    let s = &mut spans[local(r)];
-                    if *s != NONE {
-                        grow(s, 2 * k as u32 + 3);
-                    }
-                });
-            }
-        }
-
         // What calls change, by position.
         let mut calls: Vec<(u32, u32)> = Vec::new();
         for (k, op) in ops.iter().enumerate() {
@@ -1644,36 +1640,44 @@ impl Gen<'_> {
         // Hot values with short lives choose first.
         let mut order = Vec::new();
         for i in 0..names.len() {
-            if spans[i] != NONE {
+            if heat[i] > 0.0 {
                 // The bits of positive floats order like the numbers.
-                let worth = heat[i] / (spans[i].1 - spans[i].0 + 8) as f32;
+                let worth =
+                    heat[i] / (spans[i].iter().map(|(a, b)| b - a + 1).sum::<u32>() + 7) as f32;
                 order.push((u64::from(!worth.to_bits()), i as u64));
             }
         }
         arrange(&mut order);
-        let mut taken: Vec<Vec<Span>> = vec![Vec::new(); 32];
+        let mut taken = vec![std::collections::BTreeMap::<u32, u32>::new(); 32];
+        let mut saves = vec![0u32; calls.len()];
+        let mut spill = 0u32;
         let mut locs = vec![Loc::Gone; names.len()];
-        let mut slots: Vec<Vec<Span>> = Vec::new();
+        let mut slots = Vec::<std::collections::BTreeMap<u32, u32>>::new();
         let mut used = 0u32;
-        let clash = |taken: &[Span], s: Span| {
-            let i = taken.partition_point(|t| t.1 < s.0);
-            taken.get(i).is_some_and(|t| t.0 <= s.1)
-        };
-        let insert = |taken: &mut Vec<Span>, s: Span| {
-            let i = taken.partition_point(|t| t.1 < s.0);
-            taken.insert(i, s);
-        };
         for (_, i) in order {
             let i = i as usize;
-            let s = spans[i];
-            // Calls inside the interval, not at its ends, change registers.
-            let from = calls.partition_point(|c| c.0 < s.0);
-            let lost = calls[from..]
-                .iter()
-                .take_while(|c| c.0 < s.1)
-                .fold(0, |m, c| m | c.1);
+            let ranges = &spans[i];
             let index = |l: Loc| bit(l).trailing_zeros() as usize;
-            let free = |l: &Loc| bit(*l) & lost == 0 && !clash(&taken[index(*l)], s);
+            let fits = |l: &Loc| {
+                ranges.iter().all(|&(a, b)| {
+                    taken[index(*l)]
+                        .range(..=b)
+                        .next_back()
+                        .is_none_or(|(_, end)| *end < a)
+                })
+            };
+            let crossed = || {
+                ranges.iter().flat_map(|&(a, b)| {
+                    let from = calls.partition_point(|c| c.0 < a);
+                    calls
+                        .iter()
+                        .enumerate()
+                        .skip(from)
+                        .take_while(move |(_, c)| c.0 < b)
+                })
+            };
+            let lost = crossed().fold(0, |m, (_, c)| m | c.1);
+            let free = |l: &Loc| bit(*l) & lost == 0 && fits(l);
             let pool = |l: &Loc| match l {
                 Loc::R(r) => !float[i] && INTS.contains(r),
                 Loc::X(x) => float[i] && *x > 2,
@@ -1693,21 +1697,49 @@ impl Gen<'_> {
                     INTS.iter().map(|r| Loc::R(*r)).collect()
                 };
                 let cheap = |l: &Loc| !saved(*l) || used & bit(*l) != 0;
-                all.iter().copied().filter(cheap).find(free).or_else(|| {
-                    // Saving costs two memory accesses.
-                    all.iter().copied().filter(|_| heat[i] > 2.0).find(free)
-                })
+                all.iter()
+                    .copied()
+                    .filter(cheap)
+                    .find(free)
+                    .or_else(|| {
+                        // Saving costs two memory accesses.
+                        all.iter().copied().filter(|_| heat[i] > 2.0).find(free)
+                    })
+                    .or_else(|| {
+                        // Split at clobbering calls only if the save and restore
+                        // cost less than the loads and stores they replace.
+                        let l = all.into_iter().filter(fits).find(|l| lost & bit(*l) != 0)?;
+                        let affected = || crossed().filter(|(_, c)| c.1 & bit(l) != 0);
+                        let cost = affected()
+                            .map(|(_, c)| 2.0 * weight(c.0 as usize / 2 - 1))
+                            .sum::<f32>();
+                        if cost >= heat[i] {
+                            return None;
+                        }
+                        for (j, _) in affected() {
+                            saves[j] |= bit(l);
+                            spill = spill.max(saves[j].count_ones());
+                        }
+                        Some(l)
+                    })
             });
             locs[i] = best.unwrap_or_else(|| {
-                let k = slots.iter().position(|t| !clash(t, s)).unwrap_or_else(|| {
-                    slots.push(Vec::new());
-                    slots.len() - 1
-                });
-                insert(&mut slots[k], s);
+                let k = slots
+                    .iter()
+                    .position(|slot| {
+                        ranges.iter().all(|&(a, b)| {
+                            slot.range(..=b).next_back().is_none_or(|(_, end)| *end < a)
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        slots.push(Default::default());
+                        slots.len() - 1
+                    });
+                slots[k].extend(ranges.iter().copied());
                 Loc::S(k as u32)
             });
             if let Some(l) = best {
-                insert(&mut taken[index(l)], s);
+                taken[index(l)].extend(ranges.iter().copied());
                 used |= bit(l);
             }
         }
@@ -1717,7 +1749,8 @@ impl Gen<'_> {
             .chain((0..16).map(Loc::X))
             .filter(|l| saved(*l) && used & bit(*l) != 0)
             .collect();
-        self.slots = (slots.len() as u32).next_multiple_of(2);
+        let base = slots.len() as u32;
+        self.slots = (base + spill).next_multiple_of(2);
         let calling = ops
             .iter()
             .any(|o| matches!(o, Op::Call { .. } | Op::Host { .. } | Op::Exit { .. }));
@@ -1786,6 +1819,7 @@ impl Gen<'_> {
         let mut spots = vec![0; n + 1];
         let mut jumps: Vec<(usize, usize)> = Vec::new();
 
+        let mut call_saves = saves.into_iter();
         let mut skip = 0;
 
         for k in 0..n {
@@ -1864,6 +1898,12 @@ impl Gen<'_> {
                     continue;
                 }
             }
+            let save = if matches!(ops[k], Op::Call { .. } | Op::Host { .. }) {
+                call_saves.next().unwrap()
+            } else {
+                0
+            };
+            self.preserve(save, base, false);
             match &ops[k] {
                 Op::Set { d, s } => {
                     if *s == Src::R(*d) {
@@ -2014,6 +2054,7 @@ impl Gen<'_> {
                     self.a.call_symbol(f);
                 }
             }
+            self.preserve(save, base, true);
         }
         spots[n] = self.a.code.len();
         for (at, to) in jumps {
@@ -2030,10 +2071,8 @@ pub struct Config {
     pub popcnt: bool,
 }
 
-/// None when the program needs more stack than a default thread offers, or
-/// when the linker declines.
-pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
-    let mut g = Gen {
+fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
+    Gen {
         m,
         a: Asm::default(),
         starts: vec![usize::MAX; m.funcs.len()],
@@ -2045,13 +2084,19 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         seen: HashMap::default(),
         area: 0,
         symbols: Vec::new(),
-        popcnt: config.popcnt,
+        popcnt: popcnt,
         local: vec![u32::MAX; m.regs.len()],
         locs: Vec::new(),
         frame: 0,
         keep: Vec::new(),
         slots: 0,
-    };
+    }
+}
+
+/// None when the program needs more stack than a default thread offers, or
+/// when the linker declines.
+pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
+    let mut g = generator(m, config.popcnt);
     // The entry point comes first and never returns.
     g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 40);
     let args = m.funcs.iter().flat_map(|f| &f.ops).any(|o| {
@@ -2181,6 +2226,48 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_values_survive_a_cold_call_in_registers() {
+        let mut f = Func::default();
+        for d in 0..9 {
+            f.ops.push(Op::Set { d, s: Src::K(1) });
+        }
+        f.ops.push(Op::Host {
+            h: Host::Flush,
+            args: Box::new([]),
+            d: Box::new([]),
+        });
+        for d in 0..9 {
+            f.ops.push(Op::Bin {
+                op: Bin::Add,
+                ty: Ty::U(64),
+                d,
+                a: Src::R(d),
+                b: Src::K(1),
+            });
+        }
+        f.ops.push(Op::Branch {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: Src::R(0),
+            b: Src::K(5),
+            when: true,
+            to: 10,
+        });
+        f.ops.push(Op::Ret {
+            v: (0..9).map(Src::R).collect(),
+        });
+        f.returns = vec![Ty::U(64); 9];
+        let m = Module {
+            funcs: vec![f],
+            regs: vec![Ty::U(64); 9],
+            ..Module::default()
+        };
+        let mut g = generator(&m, false);
+        g.function(0).unwrap();
+        assert!(g.locs.iter().all(|l| matches!(l, Loc::R(_))));
+        assert_eq!(g.slots, 2);
+    }
     #[test]
     fn rotate_keeps_the_count_and_width() {
         let bin = |op, d, a, b| Op::Bin {
