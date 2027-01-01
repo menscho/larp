@@ -30,6 +30,9 @@ impl<'a> Lower<'a> {
         match n.call() {
             Ok(("slice", _)) => true,
             Ok((op @ ("arg" | "key" | "word" | "part"), _)) => !self.own(op),
+            Ok((op @ ("if" | "cond" | "do"), _)) if !self.own(op) => {
+                choices(n).is_some_and(|v| v.iter().any(|n| self.is_view(n)))
+            }
             Ok(_) => false,
             Err(_) => match &n.form {
                 Form::Atom(s) => {
@@ -39,6 +42,107 @@ impl<'a> Lower<'a> {
                 Form::List(_) => false,
             },
         }
+    }
+
+    /// A view that a condition selects. Only one choice can be a buffer, so
+    /// that the result still stands for one buffer.
+    pub(super) fn chosen(&mut self, n: &'a Node<'a>) -> Result<Buffer> {
+        self.modern("texts that a condition selects");
+        let (op, args) = n.call()?;
+        self.scopes.push(HashMap::default());
+        match (op, args) {
+            ("do", [keep, _]) => {
+                self.declaration(keep, &[], None, &mut 0)?;
+            }
+            ("if", [test, ..]) => {
+                self.typed(test, Ty::Bool)?;
+            }
+            _ => {
+                for clause in args {
+                    let test = &clause.list()?[0];
+                    if !test.is("else") {
+                        self.typed(test, Ty::Bool)?;
+                    }
+                }
+            }
+        }
+        let mut found: Option<(Buffer, bool)> = None;
+        for x in choices(n).unwrap_or_default() {
+            if self.leaves(x) {
+                self.typed(x, Ty::Unit)?;
+                continue;
+            }
+            if !self.is_view(x) {
+                let text = "this choice must be a text or buffer like the other";
+                return Err(x.span.err("E_TYPE", text));
+            }
+            let b = self.buffer(x, false)?;
+            let fixed = matches!(x.form, Form::Text(_));
+            if let Some((old, plain)) = &found {
+                b.ty.expect(old.ty, x.span)?;
+                if !fixed && !plain && b.root != old.root {
+                    let text = "the choices are different buffers, only one can be";
+                    return Err(x.span.err("E_ALIAS", text));
+                }
+            }
+            if found.as_ref().is_none_or(|f| f.1) {
+                found = Some((b, fixed));
+            }
+        }
+        self.scopes.pop();
+        let (b, _) = found.ok_or_else(|| n.span.err("E_BUFFER", "expected a buffer"))?;
+        Ok(Buffer {
+            known: None,
+            writable: false,
+            ..b
+        })
+    }
+
+    /// Every variant needs a clause if a match has no else.
+    pub(super) fn covered(&mut self, x: &'a Node<'a>, cases: &[Node], span: Span) -> Result<()> {
+        let ty = self.scalar(x, None)?.ty;
+        let all = match self.records.shape(ty) {
+            Some(Shape::Enum(tags)) => tags.clone(),
+            _ if ty == Ty::Bool => vec!["true".into(), "false".into()],
+            _ => return Err(span.err("E_BRANCH", "a match on numbers needs an else clause")),
+        };
+        let missing = all.iter().filter(|s| !cases.iter().any(|c| c.is(s)));
+        let missing: Vec<_> = missing.map(String::as_str).collect();
+        if !missing.is_empty() {
+            let text = format!("no clause for {}", missing.join(", "));
+            return Err(span.err("E_BRANCH", text));
+        }
+        Ok(())
+    }
+
+    /// (sort BUFFER A B LESS) merges into memory of the same size and back.
+    pub(super) fn arrange(
+        &mut self,
+        a: &'a Node<'a>,
+        names: [&'a Node<'a>; 2],
+        less: &'a Node<'a>,
+    ) -> Result<()> {
+        self.modern("sorting by a condition");
+        let b = self.buffer(a, true)?;
+        let active = self.active;
+        match b.known {
+            Some(n) => {
+                let size = self.records.layout(b.ty).1;
+                self.storage(Ty::U(8), n * size, false, a.span)?;
+            }
+            None => self.body.lists.push(None),
+        }
+        self.scopes.push(HashMap::default());
+        for id in names {
+            self.bind(id, Local::Scalar(Value::new(b.ty, ""), false))?;
+        }
+        // This is no loop that break or continue could mean.
+        let loops = std::mem::take(&mut self.loops);
+        self.typed(less, Ty::Bool)?;
+        self.loops = loops;
+        self.scopes.pop();
+        self.active = active;
+        Ok(())
     }
 
     /// (word TEXT I) or (part TEXT SEPARATOR I)
@@ -101,8 +205,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => {
                     let v = self.scalar(x, None)?;
-                    if matches!(v.ty, Ty::Named(_)) {
-                        return Err(x.span.err("E_TYPE", "print requires a scalar or text"));
+                    if matches!(self.records.shape(v.ty), Some(Shape::Enum(_))) {
+                        self.modern("names of variants");
+                    } else if matches!(v.ty, Ty::Named(_)) {
+                        return Err(x
+                            .span
+                            .err("E_TYPE", "print requires a scalar, enum or text"));
                     }
                     Item::Scalar(v)
                 }
@@ -257,7 +365,10 @@ impl<'a> Lower<'a> {
     pub(super) fn sort(&mut self, a: &'a Node<'a>) -> Result<()> {
         let b = self.buffer(a, true)?;
         if matches!(b.ty, Ty::Named(_)) {
-            return Err(a.span.err("E_TYPE", "sort orders numbers and bools"));
+            return Err(a.span.err(
+                "E_TYPE",
+                "sort orders numbers and bools, use (sort b x y CONDITION) where x goes before y",
+            ));
         }
         self.body.sorts = true;
         if let Some(bit) = &b.bit {

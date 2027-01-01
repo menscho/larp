@@ -499,11 +499,11 @@ impl<'a> Machine<'a> {
                 work = a[1] / 16;
                 self.memory.copy(a[0], a[1] as usize, a[2]);
             }
-            Host::Equal => {
+            Host::Equal | Host::Less => {
                 work = a[1] / 16;
                 let [x, y] =
                     [(a[0], a[1]), (a[2], a[3])].map(|(at, n)| self.memory.bytes(at, n as usize));
-                r[0] = (x == y).into();
+                r[0] = if h == Host::Less { x < y } else { x == y }.into();
             }
             Host::Dict => {
                 self.memory

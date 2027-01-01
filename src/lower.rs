@@ -282,6 +282,9 @@ impl<'a> Lower<'a> {
     }
     fn bind(&mut self, node: &'a Node<'a>, local: Local) -> Result<()> {
         let name = node.name()?;
+        if name == "_" {
+            return Ok(());
+        }
         if self.lookup(name).is_some() {
             return Err(node
                 .span
@@ -322,6 +325,12 @@ impl<'a> Lower<'a> {
                     return Err(node.span.err("E_READONLY", "keys are read-only"));
                 }
                 return self.key(d, i);
+            }
+            if self.is_view(node) && !matches!(node.call(), Ok(("slice", _))) {
+                if write {
+                    return Err(node.span.err("E_READONLY", "a chosen text is read-only"));
+                }
+                return self.chosen(node);
             }
             let ("slice", [source, first, end]) = node.call()? else {
                 return Err(node
@@ -590,9 +599,10 @@ impl<'a> Lower<'a> {
                 self.expr(n, if end { expected } else { statement(n) })?
             };
             if !end && last.ty != Ty::Unit {
-                return Err(n
-                    .span
-                    .err("E_UNUSED", "unused value, bind it with let or return it"));
+                return Err(n.span.err(
+                    "E_UNUSED",
+                    "unused value, drop it with (let _ ...) or return it",
+                ));
             }
             if let Some(plan) = &mut lifetimes {
                 plan.expire(i, &mut self.active);
@@ -640,7 +650,20 @@ impl<'a> Lower<'a> {
                     Some(Local::Buf(_) | Local::List(..)) => Err(n
                         .span
                         .err("E_BUFFER", "buffer cannot be copied or returned")),
-                    None => Err(n.span.err("E_NAME", format!("unknown binding '{s}'"))),
+                    None => match expected.and_then(|t| Some((t, self.records.tag(t, s)?))) {
+                        // Where an enum is expected, its variants need no more words.
+                        Some((ty, i)) => Ok(Value::new(ty, self.code(i))),
+                        None => {
+                            let known = match expected.and_then(|t| self.records.shape(t)) {
+                                Some(crate::records::Shape::Enum(tags)) => {
+                                    format!(", expected {}", tags.join(", "))
+                                }
+                                _ => String::new(),
+                            };
+                            let text = format!("unknown binding '{s}'{known}");
+                            Err(n.span.err("E_NAME", text))
+                        }
+                    },
                 };
             }
             Form::Text(_) => {
@@ -674,10 +697,10 @@ impl<'a> Lower<'a> {
         }
         match (op, args) {
             (
-                "utf8_len" | "utf8_valid" | "text_eq" | "copy" | "file_write" | "file_read"
-                | "dir_create" | "dir_list" | "json_get" | "json_quote" | "json_unquote"
-                | "json_valid" | "http_get" | "sql_i64" | "key_save" | "key_load" | "key_remove"
-                | "compress" | "decompress",
+                "utf8_len" | "utf8_valid" | "text_eq" | "text_lt" | "copy" | "file_write"
+                | "file_read" | "dir_create" | "dir_list" | "json_get" | "json_quote"
+                | "json_unquote" | "json_valid" | "http_get" | "sql_i64" | "key_save" | "key_load"
+                | "key_remove" | "compress" | "decompress",
                 _,
             ) => return self.service(op, args, span),
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
@@ -893,6 +916,8 @@ impl<'a> Lower<'a> {
             }
             ("parse", [t, view]) => return self.parse(t, view, span),
             ("sort", [a]) => self.sort(a)?,
+            ("sort", [a, x, y, less]) => self.arrange(a, [x, y], less)?,
+            (crate::expand::COVERED, [x, cases @ ..]) => self.covered(x, cases, span)?,
             ("arg_count", []) => {
                 self.body.effects |= ARGS;
                 return Ok(self.eval(U64, "l_arg_count()"));

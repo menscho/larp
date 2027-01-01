@@ -8,6 +8,7 @@ mod diagnose;
 mod direct;
 mod driver;
 mod elf;
+mod expand;
 mod ir;
 mod json;
 mod link;

@@ -124,6 +124,7 @@ pub enum Host {
     Copy,
     /// a length b length -> equal
     Equal,
+    Less,
     /// dict keys bytes mask. Prepare an empty dict.
     Dict,
     /// dict address length add -> position

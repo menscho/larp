@@ -386,3 +386,96 @@ fn an_edit_reaches_the_instances() {
     assert_eq!(replies[1]["result"]["run"]["stdout"], "3\n", "{replies:?}");
     assert_eq!(replies[2]["result"]["run"]["stdout"], "2\n", "{replies:?}");
 }
+
+const KINDS: &str = "(enum Kind num add sub)
+(struct Inner (x i32) (y f64))
+(struct Node (kind Kind) (n u64) (in Inner))
+(list ns Node)
+(for i 0 6 (push ns (new Node (match (% i 3) (0 num) (1 add) (else sub)) (% (* i 7) 4) (new Inner -1 2.5))))
+";
+
+#[test]
+fn a_path_reaches_a_field_of_an_element() {
+    prints(
+        &format!(
+            "{KINDS}(put ns 1 in y 9.5) (+= (get ns 1 in x) 5) (set (get ns 2 n) 40) (put ns 0 kind sub)
+             (print (get ns 1 in y) \" \" (get ns 1 in x) \" \" (get ns 2 n) \" \" (get ns 0 kind))"
+        ),
+        "",
+        "9.5 4 40 sub\n",
+    );
+    let src = format!("{KINDS}(put ns 66 n 1)");
+    let at = src.find("66").unwrap();
+    let error = all(&src, "").stderr;
+    assert_eq!(error, format!("R_BOUNDS@{at}\n").as_bytes());
+}
+
+#[test]
+fn match_covers_every_variant() {
+    let value = "(fn value ((k Kind)) u64 (match k (num 1) ((add sub) 2)))";
+    prints(
+        &format!(
+            "{KINDS}{value}(for n ns (print (value (field n kind)) (match (field n n) ((0 1) \"low\") (else \"high\"))))
+             (match (get ns 0 kind) (num (match (len ns) (6 (print \"six\")) (else 0))) ((add sub) (print 2)))
+             (print (match true (true 'a') (false 'b')))"
+        ),
+        "",
+        "1low\n2high\n2high\n1low\n2low\n2high\nsix\n97\n",
+    );
+    let message = |src: String| {
+        let v = check(&src, &[]);
+        v["diagnostics"][0]["message"].as_str().unwrap().to_owned()
+    };
+    let missing = format!("{KINDS}(print (match (get ns 0 kind) (num 1) (add 2)))");
+    assert_eq!(message(missing), "no clause for sub");
+    let unknown = format!("{KINDS}(print (match (get ns 0 kind) (nun 1) (else 2)))");
+    assert!(message(unknown).ends_with("'nun', expected num, add, sub"));
+    rejects("(match 3 (1 (print 1)))", "E_BRANCH");
+    rejects("(match 3 (else 1) (3 2))", "E_ARITY");
+    // A function of the program wins over the form.
+    prints(
+        "(fn match ((a u64) (b u64)) u64 (+ a b)) (print (match 1 2))",
+        "",
+        "3\n",
+    );
+}
+
+#[test]
+fn a_condition_sorts_anything_and_keeps_ties() {
+    prints(
+        &format!(
+            "{KINDS}(sort ns a b (> (field a n) (field b n)))
+             (for n ns (print (field n n) \" \" (field n kind)))
+             (buf t i32 5) (for i 0 5 (put t i (- 3 (i32 (* i i))))) (sort (slice t 1 5) a b (< (abs a) (abs b)))
+             (for x t (print x))"
+        ),
+        "",
+        "3 add\n3 sub\n2 sub\n1 num\n0 num\n0 add\n3\n-1\n2\n-6\n-13\n",
+    );
+    prints(
+        "(dict d) (list order u64)
+         (for w (words) (if (== (find d w) (len d)) (push order (slot d w))))
+         (sort order a b (text_lt (key d a) (key d b)))
+         (for w order (print (key d w)))",
+        "pear fig pea apple pear",
+        "apple\nfig\npea\npear\n",
+    );
+    rejects("(buf b u8 3) (sort b x y (do (break) true))", "E_LOOP");
+    rejects(&format!("{KINDS}(sort ns)"), "E_TYPE");
+}
+
+#[test]
+fn conditions_select_text_and_enums_print_their_names() {
+    prints(
+        "(enum Color red green) (list out u8) (var c red_or) (let name \"x\")
+         (for i 0 2 (append out (if (== i 0) \"first \" name) (cond ((== i 1) \"!\") (else \",\")) c) (set c green))
+         (print out) (let _ (len out)) (let _ (push out 'z')) (for _ 0 2 (print (len (if true \"abc\" out))))"
+            .replace("red_or", "(variant Color red)")
+            .as_str(),
+        "",
+        "first ,redx!green\n3\n3\n",
+    );
+    rejects("(buf a u8 3) (buf b u8 3) (print (if true a b))", "E_ALIAS");
+    rejects("(buf a u8 3) (wipe (if true a \"b\"))", "E_READONLY");
+    rejects("(let _ 3) (print _)", "E_NAME");
+}

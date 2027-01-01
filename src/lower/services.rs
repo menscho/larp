@@ -73,13 +73,16 @@ impl<'a> Lower<'a> {
                     _ => (U64, format!("l_utf8({data})")),
                 }
             }
-            ("text_eq" | "file_write", [left, right]) => {
+            ("text_eq" | "text_lt" | "file_write", [left, right]) => {
                 let a = self.bytes(left, false)?;
                 let b = self.bytes(right, false)?;
-                let name = if op == "text_eq" {
-                    "l_equal"
-                } else {
+                if op == "text_lt" {
+                    self.modern("text in order");
+                }
+                let name = if op == "file_write" {
                     "l_file_write"
+                } else {
+                    "l_equal"
                 };
                 (
                     Ty::Bool,

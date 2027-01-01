@@ -94,6 +94,11 @@ uint64_t host_sum8(const uint8_t *p, uint64_t n) { return l_sum_u8(p, n); }
 void host_zero(uint8_t *p, uint64_t n) { l_zero(p, n); }
 void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) { (void)l_copy(from, n, to, n); }
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
+uint64_t host_less(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) {
+    for (uint64_t i = 0; i < n && i < m; ++i)
+        if (a[i] != b[i]) return a[i] < b[i];
+    return n < m;
+}
 void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     for (uint64_t i = 0; i <= mask / 2; ++i) d[L_INDEX + i] = 0;
     l_dict(d, keys, bytes, mask);

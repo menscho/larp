@@ -1021,6 +1021,7 @@ impl Host {
             Host::Zero => "host_zero",
             Host::Copy => "host_copy",
             Host::Equal => "host_equal",
+            Host::Less => "host_less",
             Host::Dict => "host_dict",
             Host::Slot => "host_slot",
             Host::Key => "host_key",

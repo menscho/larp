@@ -12,7 +12,7 @@ The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON str
 (print (sum x (ints) (sq x)))
 ```
 
-Types, functions and tests may stand anywhere at the top level. The remaining statements run in order as the body of an implicit `main` with inferred effects and exit status zero. Their variables are not visible in functions. Each statement must return `void`, or be a `copy` or `slot` whose result is not needed. Use an explicit `main` instead when you need a custom exit status or effect limit. A file may use only one entry style.
+Types, functions and tests may stand anywhere at the top level. The remaining statements run in order as the body of an implicit `main` with inferred effects and exit status zero. Their variables are not visible in functions. Each statement must return `void`, or be a `copy`, `slot`, `push` or `pop` whose result is not needed. `(let _ x)` drops any other result. Use an explicit `main` instead when you need a custom exit status or effect limit. A file may use only one entry style.
 
 ## Functions and effects
 
@@ -60,13 +60,14 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 (print total)
 ```
 
-`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
+`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. The name `_` binds nothing and can repeat, as in `(for _ 0 3 ...)`. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
 
 | Form | Rule |
 | --- | --- |
 | `(if condition yes no)` | Condition is bool. Branches have the same type. A branch that ends with `return`, `exit`, `break` or `continue` fits any type, and a literal beside a statement does nothing |
 | `(if condition action)` | Action returns void |
 | `(cond (c1 body...) (c2 body...) (else body...))` | The first true clause. Without `else` it returns void |
+| `(match x (case body...) ((case case) body...) (else body...))` | Compare `x`, evaluated once, with variants, integers, characters or bools. Without `else`, the cases must cover every variant |
 | `(for i start end body...)` | Evaluate u64 bounds once and visit start up to but excluding end |
 | `(for x b body...)` | Visit the elements of a buffer or view in order |
 | `(for x (ints i64) body...)` | Visit decimal values from stdin |
@@ -114,6 +115,20 @@ The integer types are `u8`, `u16`, `u32`, `u64` and their signed `i` counterpart
 | Booleans | `and` `or`, unary `not` |
 | Two or more operands | `+` `-` `*` `&` `\|` `^` `min` `max` `and` `or` |
 | Any integer | `popcnt`, `clz` and `ctz` return a `u64` count |
+
+Where a value of an enum is expected, the name of a variant is enough: `add` instead of `(variant Kind add)`. This holds on the right of `==`, for arguments, fields, elements and cases. A binding of that name wins. `print` and `append` show a variant by its name.
+
+```larp
+(enum Kind num add mul)
+(fn apply ((k Kind) (a i64) (b i64)) i64
+  (match k
+    (num a)
+    (add (+ a b))
+    (mul (* a b))))
+(print (apply add 2 3) " " (if (> (arg_count) 0) "some" "no") " arguments")
+```
+
+`if`, `cond` and `match` can select a text or view wherever one is read. Each choice is then a single form, and at most one of them can be a buffer instead of a text, a list or a view of one.
 
 `popcnt` counts set bits. `clz` and `ctz` count leading and trailing zero bits. All three use the exact width of the argument, including for signed values. On zero both zero-count operations return that width. For example, `(clz (u8 1))` returns 7 and `(popcnt (i8 -1))` returns 8.
 
@@ -187,7 +202,7 @@ A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where eve
 
 A parameter `(xs (list T))` takes the list itself, so the function can change its length. A parameter `(d dict)` takes a dict. Both count as writable, so no other argument of the call can refer to the same one.
 
-Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Trees and graphs are lists whose elements refer to each other by position.
+Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Shorter, `(get ns i f)` and `(put ns i f v)` name the field directly, also through several levels and as a place for `set` and `+=`. Trees and graphs are lists whose elements refer to each other by position.
 
 Recursion, lists and dicts without a size work on Windows and Linux x64. WASI has neither the address space nor the stack for them and returns `E_BACKEND`.
 
@@ -198,10 +213,10 @@ Recursion, lists and dicts without a size work on Windows and Linux x64. WASI ha
   (if (== new 0) (return))
   (var i 0)
   (while true
-    (let less (< v (field (get t i) value)))
-    (let next (if less (field (get t i) left) (field (get t i) right)))
+    (let less (< v (get t i value)))
+    (let next (if less (get t i left) (get t i right)))
     (if (!= next 0) (do (set i next) (continue)))
-    (if less (set (field (get t i) left) new) (set (field (get t i) right) new))
+    (if less (put t i left new) (put t i right new))
     (return)))
 ```
 
@@ -229,7 +244,7 @@ Each key gets the next position, beginning at 0. Values live in ordinary buffers
 
 A key is a text, a `u8` view or an integer. An integer counts as its 64-bit value in eight little-endian bytes, so `(i8 -1)` and `-1` are the same key and `1` differs from `"1"`. Keys cannot be removed. The hash has no secret seed. An attacker who controls the keys can make lookups slow, never wrong.
 
-To list keys by value, sort numbers that hold both parts: `(put order i (| (<< (get n i) 32) i))`.
+To list keys by value, sort a list of positions: `(sort order x y (> (get n x) (get n y)))`.
 
 ## Counting, searching and transforming
 
@@ -253,6 +268,8 @@ To list keys by value, sort numbers that hold both parts: `(put order i (| (<< (
 `map` replaces each element of a writable buffer or slice with an expression of the same type. `filter` moves selected values to the beginning in order and returns the length of the compacted prefix. Use that prefix, since the tail can still contain old data. The original buffer length stays fixed. Both visit in index order, snapshot the current element and evaluate the expression once per visited item. Explicit mutations inside an expression can affect later iterations. `continue` skips a contribution or write. `break` stops the operation and retains the partial result. The [streaming filter](../examples/filter.larp) illustrates processing more than one read.
 
 `(sort b)` orders a buffer or slice of any scalar type in place, ascending. NaN comes last and −0 before +0.
+
+`(sort b x y condition)` orders any elements so that `x` goes before `y` if the condition is true, as in `(sort ps x y (> (field x cost) (field y cost)))`. Elements that go neither before nor after each other keep their order. It needs memory of the same size for the time of the sort. For a buffer of fixed length that counts as storage, otherwise as 1 GiB of `growing_bytes`, and more elements trap with `R_LIST`. `(text_lt a b)` compares two texts by their bytes, so `(sort order x y (text_lt (key d x) (key d y)))` sorts the positions of a dict by key.
 
 ## Parsing text
 
