@@ -9,7 +9,7 @@ pub mod arm64;
 mod asm;
 pub mod build;
 pub mod eval;
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(larp_jit)]
 pub mod jit;
 mod native;
 pub mod opt;

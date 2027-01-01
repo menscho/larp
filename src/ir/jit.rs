@@ -101,6 +101,7 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
         let mut stack = vec![args.len() + 1, c"larp".as_ptr() as usize];
         stack.extend(strings.iter().map(|s| s.as_ptr() as usize));
         stack.push(0);
+        #[cfg(target_arch = "x86_64")]
         put(image.find("linux_stack")?, stack.as_ptr() as u64);
         (image.find("start")?, strings, stack)
     };
@@ -115,7 +116,12 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
         };
         #[cfg(target_os = "linux")]
         let ok = unsafe {
-            let page = at / crate::link::PAGE * crate::link::PAGE;
+            let align = if cfg!(target_arch = "aarch64") {
+                crate::link::ARM_PAGE
+            } else {
+                crate::link::PAGE
+            };
+            let page = at / align * align;
             let mode = if *flags == TEXT { 5 } else { 1 };
             mprotect(base.add(page as usize), (at - page + size) as usize, mode) == 0
         };
@@ -124,6 +130,14 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
         }
     }
     // Both x64 runtimes use the Win64 calling convention and exit the process.
+    #[cfg(target_arch = "x86_64")]
     let entry: extern "win64" fn() -> ! = unsafe { std::mem::transmute(base.add(start as usize)) };
-    entry()
+    #[cfg(target_arch = "x86_64")]
+    entry();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let entry: extern "C" fn(usize, *const usize) -> ! =
+            unsafe { std::mem::transmute(base.add(start as usize)) };
+        entry(_stack[0], _stack[1..].as_ptr())
+    }
 }

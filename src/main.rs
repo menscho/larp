@@ -345,7 +345,7 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
 
 /// Run the program in this process, which then ends with its status. Returns
 /// only if that is not possible.
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(larp_jit)]
 fn launch(image: &link::Image, opt: &Options) {
     if let Some(ms) = opt.timeout {
         let file = opt.file.clone();
@@ -564,10 +564,14 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     {
         return Ok(status);
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     // A window needs the generated image's common-controls manifest.
     if goal != program::Goal::Test && quick && !p.ui {
-        match driver::generate(&p, opt, std::arch::is_x86_feature_detected!("popcnt")) {
+        #[cfg(target_arch = "x86_64")]
+        let popcnt = std::arch::is_x86_feature_detected!("popcnt");
+        #[cfg(target_arch = "aarch64")]
+        let popcnt = false;
+        match driver::generate(&p, opt, popcnt) {
             Ok(image) => {
                 launch(&image, opt);
             }

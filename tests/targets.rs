@@ -74,10 +74,18 @@ fn wasi_command() {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn linux_host_builds_elf_and_runs_without_a_file() {
-    assert_eq!(build("host"), build("linux-x64"));
+    let target = if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    };
+    assert_eq!(build("host"), build(target));
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
     let out = Command::new(env!("CARGO_BIN_EXE_larp"))
@@ -117,4 +125,18 @@ fn arm64_files_without_zig() {
     assert_eq!(word(at + 20).swap_bytes(), 0xfade0c02);
     assert_eq!(word(at + 52).swap_bytes() as usize, at);
     assert_eq!(&mach[at + 56..at + 60], &[32, 2, 0, 12]);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn mac_host_runs_signed_file() {
+    assert_eq!(build("host"), build("macos-arm64"));
+    let out = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .env("CC", "missing")
+        .env("LARP_ZIG", "missing")
+        .args(["run", "examples/hello.larp", "--backend", "fast"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"larp\n144\n");
 }

@@ -27,9 +27,9 @@ impl Program {
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
         let mut modes = vec![vec!["eval", path], vec!["run", path, "--backend", "cc"]];
-        if cfg!(all(
-            any(windows, target_os = "linux"),
-            target_arch = "x86_64"
+        if cfg!(any(
+            larp_jit,
+            all(target_os = "macos", target_arch = "aarch64")
         )) {
             modes.push(vec!["run", path, "--backend", "fast"]);
         }

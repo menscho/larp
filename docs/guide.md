@@ -138,7 +138,7 @@ On Windows x64, automatic builds can embed the output and exit status of a close
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. The compiler writes static Linux ELF files, ad-hoc signed Apple silicon executables and WASI modules directly. The `macos-x64` target uses Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. The compiler writes static Linux ELF files, ad-hoc signed Apple silicon executables and WASI modules directly. On Linux ARM64, `run` executes in anonymous memory. On Apple silicon it runs a temporary signed file. The `macos-x64` target uses Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
 
 On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits. For `--backend cc`, `--native`, `--opt` and the full test suite, set `CC=clang`. GCC can reject the AVX-512 decimal scanner with `--native`.
 

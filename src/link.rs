@@ -296,7 +296,7 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     names: Vec<(String, u32)>,
     pub size: u32,
 }
@@ -561,7 +561,7 @@ fn layout(objects: &[Object], entry: &str, elf: bool, arm: bool) -> Option<Image
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -578,7 +578,7 @@ fn layout(objects: &[Object], entry: &str, elf: bool, arm: bool) -> Option<Image
         imports: table,
         absolute,
         directories,
-        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+        #[cfg(larp_jit)]
         names,
         size: end,
     })
@@ -788,11 +788,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }
