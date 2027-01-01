@@ -1,6 +1,7 @@
 /* Windows SDK services, linked by reachable section. */
 #define L_WINSDK
 #define L_FILES
+#define L_VAULT
 #define L_SQL
 #define L_NET
 #define L_PACK
@@ -18,6 +19,16 @@ __declspec(noreturn) void host_trap(const uint8_t *, uint64_t);
 #undef L_TRAP
 #define L_TRAP(msg) host_trap((const uint8_t *)msg "\n", sizeof(msg))
 #include "../services.c"
+
+uint64_t win_key_save(WCHAR *id, const uint8_t *p, uint64_t n) {
+    return l_key_save(id,p,n);
+}
+uint64_t win_key_load(WCHAR *id, uint8_t *p, uint64_t n) {
+    return l_key_load(id,p,n);
+}
+uint64_t win_key_remove(WCHAR *id) {
+    return CredDeleteW(id,CRED_TYPE_GENERIC,0) != 0;
+}
 
 int64_t win_sql(const char *file, const char *sql, int bind, int64_t arg) {
     return l_sql(file,sql,bind,arg);

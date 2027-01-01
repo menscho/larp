@@ -21,6 +21,9 @@ services! {
     JsonUnquote => "win_json_unquote",
     Get => "win_get",
     Sql => "win_sql",
+    KeyLoad => "win_key_load",
+    KeySave => "win_key_save",
+    KeyRemove => "win_key_remove",
     Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
@@ -143,6 +146,22 @@ impl<'a> Builder<'a> {
                     &[file, sql, Src::K(tail.len() as u64), arg],
                     Ty::I(64),
                 );
+            }
+            ("key_save" | "key_load" | "key_remove", [key, rest @ ..]) => {
+                let Form::Text(s) = &key.form else {
+                    return self.no(op, n);
+                };
+                let id = self.wide(&format!("Larp/{s}"));
+                if let [data] = rest {
+                    let b = self.buffer(data)?;
+                    let f = if op == "key_save" {
+                        Sys::KeySave
+                    } else {
+                        Sys::KeyLoad
+                    };
+                    return self.service(f, &[id, b.base, b.len], Ty::Bool);
+                }
+                return self.service(Sys::KeyRemove, &[id], Ty::Bool);
             }
             ("dir_create", [path]) => {
                 let p = self.buffer(path)?;

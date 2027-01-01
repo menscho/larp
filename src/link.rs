@@ -174,6 +174,7 @@ fn library(name: &str) -> Option<&'static str> {
         "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
         | "CloseCompressor" | "CloseDecompressor" => "cabinet.dll",
         _ if name.starts_with("WinHttp") => "winhttp.dll",
+        "CredWriteW" | "CredReadW" | "CredFree" | "CredDeleteW" => "advapi32.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,
     })

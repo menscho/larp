@@ -105,3 +105,15 @@ fn sqlite_bind_and_trap() {
     assert_eq!(o.stdout, b"42\n");
     assert_eq!(o.stderr, b"R_SQLITE\n");
 }
+
+#[test]
+fn missing_credential_clears_buffer() {
+    run(
+        &format!(
+            r#"(buf b u8 32)(map x b 9)
+        (print (key_load "missing-test-{}" b))(print (sum b))"#,
+            std::process::id()
+        ),
+        b"false\n0\n",
+    );
+}
