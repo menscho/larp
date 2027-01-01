@@ -1,4 +1,4 @@
-﻿//! Run a register program inside the compiler, with fixed memory, bounded
+//! Run a register program inside the compiler, with fixed memory, bounded
 //! work and no access to the system. Input and output are byte buffers.
 use super::*;
 
@@ -157,7 +157,7 @@ pub fn run(m: &Module, entry: u32, input: &[u8], args: &[String], limits: &Limit
     }
 }
 
-fn space(c: &u8) -> bool {
+fn space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n')
 }
 
@@ -325,6 +325,7 @@ impl<'a> Machine<'a> {
                     };
                     self.set(*d, v);
                 }
+
                 Op::Branch {
                     op,
                     ty,
@@ -718,56 +719,82 @@ impl<'a> Machine<'a> {
         let ends = at + 32 + 4 * (word(3) + 1);
         (ends, ends + 4 * word(1))
     }
-    fn hash(&self, key: (u64, u64)) -> u64 {
-        let mut h = crate::memory::Quick::default();
-        std::hash::Hasher::write(&mut h, self.memory.bytes(key.0, key.1 as usize));
-        std::hash::Hasher::finish(&h)
-    }
     /// Double the index of a dict that grows.
     fn widen(&mut self, at: u64, mask: u64) {
         self.memory.put(at + 24, &mask.to_le_bytes());
         let mut index = vec![0u32; mask as usize + 1];
-        for i in 0..self.read(U64, at) {
-            let mut k = self.hash(self.key(at, i)) & mask;
+        let n = self.read(U64, at);
+        let (ends, bytes) = (at + ENDS, at + ENDS + 4 * KEYS);
+        let mut from = 0u64;
+        for i in 0..n {
+            let end = u64::from(self.read(Ty::U(32), ends + 4 * i));
+            let key = self.memory.bytes(bytes + from, (end - from) as usize);
+            let h = key_hash(key);
+            let tag = (h >> 32) as u32 & !(mask as u32);
+            let mut k = h & mask;
             while index[k as usize] != 0 {
                 k = (k + 1) & mask;
             }
-            index[k as usize] = i as u32 + 1;
+            index[k as usize] = tag | (i as u32 + 1);
+            from = end;
         }
         let bytes: Vec<_> = index.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.memory.put(at + 32, &bytes);
     }
     fn slot(&mut self, at: u64, key: (u64, u64), add: bool) -> u64 {
-        let word = |k: u64| self.read(U64, at + 8 * k);
-        let text = |(at, n): (u64, u64)| self.memory.bytes(at, n as usize);
-        let (len, keys, room, mask) = (word(0), word(1), word(2), word(3));
-        let grows = keys == MARK;
-        let (keys, room) = if grows { (KEYS, ROOM) } else { (keys, room) };
-        let mut i = self.hash(key) & mask;
-        loop {
-            match self.read(Ty::U(32), at + 32 + 4 * i) {
-                0 if !add => return len,
-                0 => break,
-                k if text(self.key(at, k - 1)) == text(key) => return k - 1,
-                _ => i = (i + 1) & mask,
-            }
-        }
-        let used = match len {
-            0 => 0,
-            n => {
-                let last = self.key(at, n - 1);
-                last.0 + last.1 - self.key(at, 0).0
-            }
+        let len = self.read(U64, at);
+        let cap = self.read(U64, at + 8);
+        let room = self.read(U64, at + 16);
+        let mask = self.read(U64, at + 24);
+        let grows = cap == MARK;
+        let (cap, room, ends, bytes) = if grows {
+            (KEYS, ROOM, at + ENDS, at + ENDS + 4 * KEYS)
+        } else {
+            let ends = at + 32 + 4 * (mask + 1);
+            (cap, room, ends, ends + 4 * cap)
         };
-        if len == keys || key.1 > room - used {
+        let h = key_hash(self.memory.bytes(key.0, key.1 as usize));
+        let tag = (h >> 32) as u32 & !(mask as u32);
+        let mut i = h & mask;
+        loop {
+            let entry = self.read(Ty::U(32), at + 32 + 4 * i) as u32;
+            if entry == 0 {
+                if !add {
+                    return len;
+                }
+                break;
+            }
+            if (entry ^ tag) & !(mask as u32) == 0 {
+                let k = (entry & mask as u32) - 1;
+                let from = if k > 0 {
+                    u64::from(self.read(Ty::U(32), ends + 4 * (u64::from(k) - 1)))
+                } else {
+                    0
+                };
+                let end = u64::from(self.read(Ty::U(32), ends + 4 * u64::from(k)));
+                let n = u64::from(end - from);
+                if n == key.1
+                    && self.memory.bytes(bytes + from, n as usize)
+                        == self.memory.bytes(key.0, key.1 as usize)
+                {
+                    return u64::from(k);
+                }
+            }
+            i = (i + 1) & mask;
+        }
+        let used = if len == 0 {
+            0
+        } else {
+            u64::from(self.read(Ty::U(32), ends + 4 * (len - 1)))
+        };
+        if len == cap || key.1 > room - used {
             return u64::MAX;
         }
-        let (ends, bytes) = self.parts(at);
         self.memory.copy(key.0, key.1 as usize, bytes + used);
         let end = (used + key.1) as u32;
         self.memory.put(ends + 4 * len, &end.to_le_bytes());
-        let entry = (len as u32 + 1).to_le_bytes();
-        self.memory.put(at + 32 + 4 * i, &entry);
+        let entry = tag | (len as u32 + 1);
+        self.memory.put(at + 32 + 4 * i, &entry.to_le_bytes());
         self.memory.put(at, &(len + 1).to_le_bytes());
         if grows && 2 * len >= mask && !self.memory.full {
             self.widen(at, 2 * mask + 1);
@@ -787,29 +814,42 @@ impl<'a> Machine<'a> {
         let input = self.input;
         let mut n = 0;
         loop {
-            let have = &input[self.at..self.fed];
             if !line && n == 0 {
-                let skip = have.iter().take_while(|c| space(c)).count();
-                if skip > 0 {
-                    self.at += skip;
+                let mut at = self.at;
+                while at < self.fed && space(input[at]) {
+                    at += 1;
+                }
+                if at > self.at {
+                    self.at = at;
                     continue;
                 }
             }
-            let ends = |c: &u8| if line { *c == b'\n' } else { space(c) };
-            n += have[n..].iter().take_while(|c| !ends(c)).count();
-            let more = n == have.len();
-            let cr = line && have[..n].last() == Some(&b'\r');
+            let start = self.at;
+            let end = self.fed;
+            let mut i = start + n;
+            if line {
+                while i < end && input[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                while i < end && !space(input[i]) {
+                    i += 1;
+                }
+            }
+            n = i - start;
+            let more = n == end - start;
+            let cr = line && n > 0 && input[start + n - 1] == b'\r';
             if n - usize::from(cr) > limit {
                 return (2, 0, 0);
             }
             if more && self.refill((cap - n).min(65536)) {
                 continue;
             }
-            if n == have.len() && n == 0 {
+            if more && n == 0 {
                 return (0, 0, 0);
             }
             let from = self.at;
-            self.at += n + usize::from(line && n < have.len());
+            self.at += n + usize::from(line && n < end - start);
             return (1, from, n - usize::from(cr));
         }
     }
@@ -817,13 +857,13 @@ impl<'a> Machine<'a> {
     /// The whole input is present, so the scan itself needs no buffer.
     fn digits(&mut self, checked: Option<Ty>, cap: usize) -> [u64; 2] {
         let rest = &self.input[self.at..];
-        let Some(skip) = rest.iter().position(|c| !space(c)) else {
+        let Some(skip) = rest.iter().position(|&c| !space(c)) else {
             self.at = self.input.len();
             self.fed = self.at;
             return [0, 0];
         };
         let rest = &rest[skip..];
-        let n = rest.iter().position(space).unwrap_or(rest.len());
+        let n = rest.iter().position(|&c| space(c)).unwrap_or(rest.len());
         self.at += skip + n + usize::from(n < rest.len());
         while self.fed < self.at {
             self.refill(cap);
@@ -863,6 +903,39 @@ impl<'a> Machine<'a> {
             },
             bits,
         ]
+    }
+}
+
+#[inline(always)]
+fn mix(h: u64, v: u64) -> u64 {
+    let h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
+}
+
+/// The key hash of `dict.c`, which keeps short keys to a few loads.
+fn key_hash(b: &[u8]) -> u64 {
+    let mut h = b.len() as u64;
+    let mut p = b;
+    while p.len() > 16 {
+        let w = u64::from_le_bytes(p[..8].try_into().unwrap());
+        h = mix(h, w);
+        p = &p[8..];
+    }
+    let n = p.len();
+    if n >= 8 {
+        let a = u64::from_le_bytes(p[..8].try_into().unwrap());
+        let z = u64::from_le_bytes(p[n - 8..].try_into().unwrap());
+        mix(mix(h, a), z)
+    } else if n >= 4 {
+        let a = u32::from_le_bytes(p[..4].try_into().unwrap());
+        let z = u32::from_le_bytes(p[n - 4..].try_into().unwrap());
+        mix(mix(h, u64::from(a)), u64::from(z))
+    } else {
+        if n > 0 {
+            let v = u64::from(p[0]) | (u64::from(p[n >> 1]) << 8) | (u64::from(p[n - 1]) << 16);
+            h = mix(h, v);
+        }
+        mix(h, 0)
     }
 }
 
