@@ -99,6 +99,8 @@ def test_host():
                 (set n (+ n j)))
               (print i (count_eq a true) n))""", b""),
         ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\r\n" + b"z"*32),
+        ("(for x (words 15) (print (len x)))",
+         (b"abc de\txy\r\n" + b"k"*15 + b" ")*320 + b"q"*16 + b" end"),
         ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\t" + b"z"*32),
         ("(print (sum (ints)))", b"42 111111111111111 1 "*100),
         ("""(buf b u8 256) (buf c u8 256) (let n (read b)) (copy b c)

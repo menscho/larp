@@ -983,6 +983,14 @@ impl Gen<'_> {
                     Rm::Mem(x, Some((x, (k - 1).trailing_zeros() as u8)), 0),
                 );
             }
+            (Bin::Mul, Loc::R(x), Loc::K(k @ (6 | 10 | 18)), _) => {
+                self.a.lea(
+                    whole,
+                    t,
+                    Rm::Mem(x, Some((x, (k / 2 - 1).trailing_zeros() as u8)), 0),
+                );
+                self.a.alu(whole, Alu::Add, t, Rm::Reg(t));
+            }
             (Bin::Mul, Loc::R(_) | Loc::S(_), _, Some(k)) => {
                 let x = self.rm(x);
                 self.a.imul_imm(whole, t, x, k);

@@ -184,9 +184,27 @@ uint64_t host_line(l_items *s, uint8_t *p, uint64_t cap, uint64_t limit) {
     if (!s->buf) { s->buf = p; s->cap = cap; s->limit = limit; }
     return item(s, l_next_line(s));
 }
-uint64_t host_word(l_items *s, uint8_t *p, uint64_t cap, uint64_t limit) {
+static __attribute__((noinline)) uint64_t next_word(l_items *s, uint8_t *p, uint64_t cap, uint64_t limit) {
     if (!s->buf) { s->buf = p; s->cap = cap; s->limit = limit; }
-    return item(s, l_next_word(s));
+    int status = l_next_word(s);
+    if (status == 1 && s->pos < s->len) ++s->pos;
+    return item(s, status);
+}
+uint64_t host_word(l_items *s, uint8_t *p, uint64_t cap, uint64_t limit) {
+#ifdef __SSE2__
+    /* Keep short, already buffered words out of the refill path. */
+    if (s->len - s->pos >= 16) {
+        const uint8_t *start = s->buf + s->pos;
+        const uint64_t n = l_word_end(start, 0, 16);
+        if (n && n < 16 && n <= s->limit) {
+            s->pos += n + 1;
+            host_more[0] = (uint64_t)start;
+            host_more[1] = n;
+            return 1;
+        }
+    }
+#endif
+    return next_word(s, p, cap, limit);
 }
 uint64_t host_parse_u(const uint8_t *p, uint64_t n, uint64_t bits) { return (uint64_t)l_parse_int(p, n, (unsigned)bits, 0, host_more); }
 uint64_t host_parse_i(const uint8_t *p, uint64_t n, uint64_t bits) { return (uint64_t)l_parse_int(p, n, (unsigned)bits, 1, host_more); }
