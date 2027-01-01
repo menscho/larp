@@ -63,5 +63,9 @@ pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     // Generated code ends in ExitProcess.
     let entry: extern "C" fn() -> std::convert::Infallible =
         unsafe { std::mem::transmute(base.add(image.entry() as usize)) };
-    Some(entry())
+    if image.stack <= 4 << 20 {
+        return Some(entry());
+    }
+    let deep = std::thread::Builder::new().stack_size(image.stack as usize);
+    deep.spawn(move || entry()).ok()?.join().ok()
 }

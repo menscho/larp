@@ -23,7 +23,15 @@ Types, functions and tests may stand anywhere at the top level. The remaining st
 (test answer (== (twice 21) 42))
 ```
 
-A parameter is a pair of name and type. Each body evaluates in order and returns its last form. All earlier forms must produce `void` or, like `copy` and `slot`, have a purpose besides their result. A call may refer to a function declared later. The entry point is `main` with no parameters and an `i32` result. Libraries can be checked or tested without an entry point. The entry point cannot be called. Direct and indirect recursion are rejected.
+A parameter is a pair of name and type. Each body evaluates in order and returns its last form. All earlier forms must produce `void` or, like `copy` and `slot`, have a purpose besides their result. A call may refer to a function declared later. The entry point is `main` with no parameters and an `i32` result. Libraries can be checked or tested without an entry point. The entry point cannot be called.
+
+Functions can call themselves and each other. Every activation has its own variables and buffers, which start at zero.
+
+```larp
+(fn fact ((n u64)) u64 (if (< n 2) 1 (* n (fact (- n 1)))))
+```
+
+At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. The executable reserves addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
 
 The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault` and `task` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
 
@@ -126,7 +134,7 @@ A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutati
 
 Two loop patterns can operate on packed flags. A `for` loop starting with `(if (get flags i) (continue))` or its negation can skip consecutive rejected elements. It rereads flags after each body execution so later mutations remain visible. A loop such as `(while (< j end) (put flags j true) (set j (+ j step)))` can fill regularly spaced flags using a repeating 64-bit mask for small strides or eight independent byte writes for larger strides. The compiler retains ordinary checked operations for the remaining elements. Both optimizations preserve the original loop counter.
 
-`--max-bytes` limits the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 and 2,147,483,647 bytes of declared buffers.
+`--max-bytes` limits the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
 
 `buffer_bytes` includes private stream scratch. `storage_bytes` reports the static payload after reuse, and `reused_bytes` is the difference. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Each pool uses one physical element type. Packed flags share the `u8` pool. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude alignment and other process memory.
 
@@ -302,6 +310,6 @@ The loop requires the `in` effect and a writable `u8` buffer or slice. Its body 
 
 `check` reports up to ten errors, at most one per function, each with a stable code and half-open byte offsets in the original UTF-8 file. An error in an imported file names that file. `usage` shows the form that was expected, `similar` a likely name and `fix` a replacement that the compiler has checked. Lines and byte columns start at one. File, CLI and project-wide errors may have the zero-length span `[0,0)`. Status is 0 for successful compiler commands, 1 for compilation or test failure and 2 for invalid command syntax. `run` forwards the child status.
 
-Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
+Runtime checks write a code and, for source operations, `@` followed by the byte position to stderr. Exit 101 denotes a trap such as `R_ASSERT`, `R_BOUNDS`, `R_ZERO`, `R_OVERFLOW`, `R_DIV_OVERFLOW`, `R_SHIFT`, `R_CAST`, `R_STACK`, `R_READ` or `R_FORMAT`. Exit 102 denotes a failed write.
 
 The [JSON contract](spec.json) documents the line protocol. `serve` accepts one request per line up to 26 MiB, replies in order and recovers after invalid input. `open` and `apply` edit one document, `run` evaluates a program, `validate` gives a pass/fail response, `check` adds resource and function reports and `compact` canonical source. See [Editing with an agent](guide.md#editing-with-an-agent). The server starts no processes, opens no files and runs programs only in its evaluator, with limits on steps, output and storage.

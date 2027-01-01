@@ -70,6 +70,7 @@ impl<'a> Lower<'a> {
                 let text = format!("a key is u8 text or an integer, not {}", v.ty);
                 return Err(key.span.err("E_TYPE", text));
             }
+            self.body.activation += 16;
             let whole = self.eval(U64, format_args!("(uint64_t){}", v.code)).code;
             (
                 self.code(format_args!("(const uint8_t *)&{whole}")),

@@ -1,7 +1,7 @@
 //! Turn a register program into x64 machine code without an external compiler.
 //!
-//! Calls cannot recurse, so callees are compiled first and callers know which
-//! registers a call really changes. Values get one location for their whole
+//! Callees are compiled first, so callers know which registers a call really
+//! changes. Only calls inside a cycle assume the worst. Values get one location for their whole
 //! life: hot, short lives choose first, and the rest stays in the frame.
 use super::asm::*;
 use super::*;
@@ -57,7 +57,9 @@ struct Gen<'a> {
     /// Start of each function, and what a call to it changes.
     starts: Vec<usize>,
     changes: Vec<u32>,
-    stack: Vec<u32>,
+    stack: Vec<u64>,
+    /// The largest frame and the deepest outside call of each group.
+    groups: HashMap<u32, (u64, u64)>,
     calls: Vec<(usize, u32)>,
     /// Jumps to the trap with this number.
     traps: Vec<(u64, u64)>,
@@ -108,18 +110,6 @@ fn reads(op: &Op, mut f: impl FnMut(Reg)) {
         Op::Ret { v } => v.iter().for_each(one),
         Op::Exit { v } => one(v),
         Op::Jump { .. } | Op::Addr { .. } | Op::Trap { .. } => {}
-    }
-}
-fn writes(op: &Op, mut f: impl FnMut(Reg)) {
-    match op {
-        Op::Set { d, .. }
-        | Op::Un { d, .. }
-        | Op::Cast { d, .. }
-        | Op::Bin { d, .. }
-        | Op::Load { d, .. }
-        | Op::Addr { d, .. } => f(*d),
-        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
-        _ => {}
     }
 }
 /// Operations that matter only through their single result.
@@ -1077,6 +1067,12 @@ impl Gen<'_> {
         self.a.code.push(0xc3);
     }
 
+    /// Stack below a call, once everything that it reaches is compiled.
+    fn depth(&self, f: usize) -> u64 {
+        let group = self.groups.get(&self.m.funcs[f].group);
+        group.map_or(self.stack[f], |g| NEST * g.0 + g.1)
+    }
+
     fn function(&mut self, index: usize) -> Option<()> {
         let f = &self.m.funcs[index];
         // Number this function's registers from zero.
@@ -1406,12 +1402,20 @@ impl Gen<'_> {
             changes |= m;
         }
         for op in &ops {
-            if let Op::Call { f, .. } = op {
-                below = below.max(self.stack[*f as usize]);
+            if let Op::Call { f: to, .. } = op
+                && (f.group == 0 || self.m.funcs[*to as usize].group != f.group)
+            {
+                below = below.max(self.depth(*to as usize));
             }
         }
         self.changes[index] = changes;
-        self.stack[index] = below + self.frame + 8;
+        let frame = u64::from(self.frame) + 8;
+        if f.group == 0 {
+            self.stack[index] = below + frame;
+        } else {
+            let g = self.groups.entry(f.group).or_default();
+            *g = (g.0.max(frame), g.1.max(below));
+        }
         self.locs = locs;
 
         // Prologue.
@@ -1611,15 +1615,15 @@ pub struct Config {
     pub popcnt: bool,
 }
 
-/// None when the program needs more stack than a default thread offers, or
-/// when the linker declines.
+/// None when one frame is too large, or when the linker declines.
 pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut g = Gen {
         m,
         a: Asm::default(),
         starts: vec![usize::MAX; m.funcs.len()],
-        changes: vec![0; m.funcs.len()],
+        changes: vec![HOST_CHANGES; m.funcs.len()],
         stack: vec![0; m.funcs.len()],
+        groups: HashMap::default(),
         calls: Vec::new(),
         traps: Vec::new(),
         consts: Vec::new(),
@@ -1648,6 +1652,12 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
         g.a.imm(RDX, args.into());
         let f = g.symbol("host_start");
+        g.a.call_symbol(f);
+    }
+    if m.arena() != 0 {
+        g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
+        g.a.imm(RDX, m.arena());
+        let f = g.symbol("host_arena");
         g.a.call_symbol(f);
     }
     let at = g.a.call();
@@ -1681,9 +1691,8 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order {
         g.function(i)?;
     }
-    if g.stack[m.entry as usize] > 700 << 10 {
-        return None;
-    }
+    // Services need a part of the stack too.
+    let stack = (g.stack[m.entry as usize] + (256 << 10)).next_multiple_of(1 << 16);
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
     }
@@ -1756,5 +1765,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
-    link::link(&[object, Object::parse(HOST)?], "start")
+    let mut image = link::link(&[object, Object::parse(HOST)?], "start")?;
+    image.stack = stack.max(image.stack);
+    Some(image)
 }

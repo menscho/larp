@@ -36,9 +36,10 @@ class Generator:
         self.floats, self.traps, self.serial = floats, traps, 0
         self.fns, self.bufs, self.scope, self.depth, self.streaming = [], [], [], 0, False
         self.loops, self.ret, self.roots, self.dicts = 0, None, {}, []
+        self.cycle, self.left = [], None
 
     def name(self, prefix):
-        self.serial += 1
+        self.serial += 1 + (f"{prefix}{self.serial + 1}" in FLOATS)
         return f"{prefix}{self.serial}"
 
     def type(self, boolean=True):
@@ -165,11 +166,18 @@ class Generator:
             return f"({r.choice(ops)} {first} {' '.join(rest)})"
         if kind == "call":
             found = [f for f in self.fns if f[2] == t]
+            again = [f for f in self.cycle if f[2] == t]
+            if again and r.random() < .6:
+                found = again
             if found:
                 name, params, _ = r.choice(found)
                 args = []
                 for u, mode in params:
-                    if mode:
+                    if mode == "n":
+                        # A cycle ends after few rounds, or at the limit.
+                        less = f"(- {self.left} 1)" if r.random() > self.traps / 4 else self.left
+                        args.append(less if found is again else str(r.randrange(4)))
+                    elif mode:
                         b = self.view(u)
                         if not b:
                             break
@@ -452,9 +460,17 @@ class Generator:
         return self.roots.get(name, name)
 
     def function(self):
+        if self.r.random() > .35:
+            return self.define(*self.signature([]))
+        # One or two functions that call each other and count down.
+        both = [self.signature([("u64", "n")]) for _ in range(self.r.choice([1, 1, 2]))]
+        cycle = [s[0] for s in both]
+        return " ".join(self.define(*s, cycle) for s in both)
+
+    def signature(self, params):
         r, name = self.r, self.name("f")
-        params, text = [], []
-        self.scope, self.bufs, self.dicts = [], [], []
+        text = [f"({self.name('p')} u64)" for _ in params]
+        self.scope, self.bufs = [(t[1:-5], "let", "u64") for t in text], []
         for _ in range(r.randrange(4)):
             t, p = self.type(), self.name("p")
             if r.random() < .25:
@@ -465,15 +481,24 @@ class Generator:
                 params.append((t, ""))
                 self.scope.append((p, "let", t))
                 text.append(f"({p} {t})")
-        ret = self.ret = self.type()
+        return (name, params, self.type()), text, self.scope, self.bufs
+
+    def define(self, f, text, scope, bufs, cycle=()):
+        r, (name, params, ret) = self.r, f
+        self.scope, self.bufs, self.dicts = scope, bufs, []
+        self.ret = ret
         body = self.block(r.randrange(3), 1)
         self.ret = None
         self.scope = [s for s in self.scope if s[0].startswith("p")]
         self.ret = ret
         last = self.expr(ret, 3, True) if r.random() < .9 else self.gone()
+        if cycle:
+            self.cycle, self.left = cycle, scope[0][0]
+            last = f"(if (== {self.left} 0) {last} (do {self.block(r.randrange(3), 1)} {self.expr(ret, 3, True)}))"
+            self.cycle = []
         self.ret = None
         source = f"(fn {name} ({' '.join(text)}) {ret} {body} {last})"
-        self.fns.append((name, params, ret))
+        self.fns.append(f)
         return source
 
     def stream(self):

@@ -148,7 +148,7 @@ fn document_edits_invalidate_dependencies_and_rollback() {
         json!({"op":"patch","source":"(fn a () u64 nope)"}),
         json!({"op":"get"}),
         json!({"op":"patch","source":"(fn c () u64 (b))"}),
-        json!({"op":"patch","source":"(fn a () u64 (c))"}),
+        json!({"op":"patch","source":"(fn a () u64 (c 1))"}),
         json!({"op":"patch","source":"(fn a () u8 0)"}),
         json!({"op":"patch","source":"(fn c () u64 (buf t u8 10)(sum t))","max_storage":9}),
         json!({"op":"close"}),
@@ -169,7 +169,7 @@ fn document_edits_invalidate_dependencies_and_rollback() {
     assert_eq!(r[2]["diagnostics"][0]["code"], "E_NAME");
     assert_eq!(r[3]["result"]["source"], src.replace("64 1)", "64 12345)"));
     assert_eq!(r[4]["ok"], true);
-    for (i, c) in [(5, "E_RECURSION"), (6, "E_TYPE"), (7, "E_STORAGE")] {
+    for (i, c) in [(5, "E_ARITY"), (6, "E_TYPE"), (7, "E_STORAGE")] {
         assert_eq!(r[i]["diagnostics"][0]["code"], c, "{r:?}");
     }
     assert_eq!(r[9]["result"]["source"], "");

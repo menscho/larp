@@ -88,6 +88,7 @@ impl<'a> Lower<'a> {
         let (limit, n) = self.stream_capacity(source)?;
         let op = source.call()?.0;
         let p = self.storage(Ty::U(8), n, false, span)?;
+        self.body.activation += crate::ir::STATE;
         self.input = Input::Stream;
         if op == "ints" {
             let ty = self.digit_type(source)?;

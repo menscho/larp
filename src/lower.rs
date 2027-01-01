@@ -79,6 +79,8 @@ pub struct Body {
     pub features: u32,
     pub effects: u16,
     pub buffers: u64,
+    /// Bytes for one activation if the function can call itself.
+    pub activation: u64,
     pub peak: Layout,
     pub calls: Vec<Call>,
     pub float_print: bool,
@@ -378,6 +380,8 @@ impl<'a> Lower<'a> {
         };
         let bytes = count * u64::from(element.bits() / 8);
         self.body.buffers += bytes;
+        // Flags are not packed there.
+        self.body.activation += (n * u64::from(ty.bits() / 8)).next_multiple_of(16);
         if self.body.buffers > 0x7fff_ffff {
             return Err(span.err("E_LENGTH", "declared buffers exceed 2 GiB"));
         }

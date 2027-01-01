@@ -223,6 +223,19 @@ pub enum Op {
     },
 }
 
+pub fn writes(op: &Op, mut f: impl FnMut(Reg)) {
+    match op {
+        Op::Set { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => f(*d),
+        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
+        _ => {}
+    }
+}
+
 /// Bytes reserved for the scanner state of one stream.
 pub const STATE: u64 = 64;
 
@@ -238,15 +251,39 @@ pub fn room(op: &str, cap: u64) -> u64 {
     }
 }
 
+/// How many calls of functions that can call each other may be active.
+pub const NEST: u64 = 100_000;
+/// The most bytes of buffers in one such function.
+pub const ACTIVATION: u64 = 64 << 20;
+/// The most address space that growing memory can reserve.
+pub const ARENA: u64 = 1 << 45;
+
 #[derive(Default)]
 pub struct Func {
     pub ops: Vec<Op>,
     pub params: Vec<Reg>,
     pub returns: Vec<Ty>,
+    /// Functions that can call each other share a number, others have zero.
+    /// Their last parameter counts the active calls of the group, from zero.
+    pub group: u32,
 }
 
-/// Registers are numbered across the whole module. Calls cannot recurse, so
-/// one value per register is enough.
+/// Equal regions of growing memory at `start`, each `1 << shift` bytes.
+/// Elements never move, and only the pages in use are resident.
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub start: u64,
+    pub shift: u32,
+    pub count: u64,
+}
+impl Area {
+    pub fn end(&self) -> u64 {
+        self.start + (self.count << self.shift)
+    }
+}
+
+/// Registers are numbered across the whole module and hold one value each. A
+/// call inside a group of mutual callers keeps the registers of its caller.
 #[derive(Default)]
 pub struct Module {
     pub funcs: Vec<Func>,
@@ -254,9 +291,16 @@ pub struct Module {
     pub regs: Vec<Ty>,
     pub data: Vec<u8>,
     pub storage: u32,
+    /// Growing memory, in order. If there is any, storage begins with a word
+    /// for its address.
+    pub areas: Vec<Area>,
     pub traps: Vec<String>,
 }
 impl Module {
+    /// Bytes of address space to reserve.
+    pub fn arena(&self) -> u64 {
+        self.areas.last().map_or(0, Area::end)
+    }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {
         use Host::{Digits, Line, Read, Word};

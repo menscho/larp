@@ -506,6 +506,10 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
                 "expected top-level statements or (fn main () i32 ...)",
             ));
         }
+        "emit" if p.modern.is_some() => {
+            let text = format!("C output does not support {}", p.modern.unwrap());
+            return Err(failure("E_BACKEND", text));
+        }
         "emit" => {
             print!("{}", p.c);
             return Ok(0);
@@ -545,7 +549,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
                 "refusing to overwrite source or compiler",
             ));
         }
-        let fast = opt.backend == "fast";
+        let fast = opt.backend == "fast" || opt.backend == "auto" && p.modern.is_some();
         let (bytes, reused, backend) = driver::build(&p, &dest, opt, !opt.fresh, fast)?;
         let mut data = p.report;
         data["target"] = json!(opt.target);

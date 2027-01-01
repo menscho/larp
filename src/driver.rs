@@ -311,7 +311,7 @@ pub fn build(
     #[cfg(all(windows, target_arch = "x86_64"))]
     let fast = if fast && windows && !direct {
         match generate(p, opt, false) {
-            Err(e) if opt.backend == "fast" => return Err(e),
+            Err(e) if opt.backend == "fast" || p.modern.is_some() => return Err(e),
             image => image.ok(),
         }
     } else {
@@ -320,6 +320,15 @@ pub fn build(
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     if fast && opt.backend == "fast" {
         return Err(failure("E_BACKEND", "fast requires Windows x64"));
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let fast: Option<()> = None;
+    if let Some(what) = p.modern
+        && fast.is_none()
+        && !direct
+    {
+        let text = format!("only the fast backend supports {what}");
+        return Err(failure("E_BACKEND", text));
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     let kind = if direct {
