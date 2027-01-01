@@ -1,6 +1,7 @@
 //! Native-only rewrites of the checked register program.
 use super::*;
 use Src::{K, R};
+mod batch;
 mod bounds;
 mod count;
 mod loops;
@@ -20,6 +21,8 @@ pub fn optimize(m: &mut Module) {
     loops::loops(m);
     check(m);
     simplify::simplify(m);
+    check(m);
+    batch::batch(m);
     check(m);
 }
 

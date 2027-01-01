@@ -2164,17 +2164,45 @@ impl Gen<'_> {
                     d,
                     a,
                 } = ops[k]
-                && let Op::Guard {
-                    op: Bin::Lt,
-                    ty: Ty::U(64),
-                    a: Src::R(r),
-                    b: Src::K(64),
-                    trap,
-                } = ops[k + 1]
-                && r == d
+                && let Some(exit) = (match ops[k + 1] {
+                    Op::Guard {
+                        op: Bin::Lt,
+                        ty: Ty::U(64),
+                        a: Src::R(r),
+                        b: Src::K(64),
+                        trap,
+                    } if r == d => Some(Err(trap)),
+                    // On the zero edge BSF leaves the result undefined.
+                    Op::Branch {
+                        op: Bin::Lt,
+                        ty: Ty::U(64),
+                        a: Src::R(r),
+                        b: Src::K(64),
+                        when: false,
+                        to,
+                    } if r == d
+                        && !has(
+                            &live[block[to as usize] * words..],
+                            self.local[d as usize] as usize,
+                        ) =>
+                    {
+                        Some(Ok(to))
+                    }
+                    _ => None,
+                })
             {
                 let x = self.operand(a, RCX);
-                if !heads[k + 2]
+                let mut scan = |g: &mut Self, t| {
+                    g.a.scan(0xbc, t, x);
+                    let at = g.a.branch(cc::E);
+                    match exit {
+                        Ok(to) => jumps.push((at, to as usize)),
+                        Err(trap) => g.traps.push((trap.into(), at as u64)),
+                    }
+                };
+                if k + 2 < n
+                    && incoming[k + 2] == 0
+                    && changes_at.peek().is_none_or(|m| m.0 != k + 2)
                     && !dead[k + 2]
                     && !rotate[k + 2]
                     && let Op::Bin {
@@ -2189,8 +2217,7 @@ impl Gen<'_> {
                     && v != Src::R(d)
                 {
                     // The variable shift consumes CL directly.
-                    self.a.scan(0xbc, RCX, x);
-                    self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
+                    scan(self, RCX);
                     self.done(d, RCX);
                     let t = self.out(out);
                     self.load(t, self.src(a));
@@ -2199,8 +2226,7 @@ impl Gen<'_> {
                     skip = k + 3;
                 } else {
                     let out = self.out(d);
-                    self.a.scan(0xbc, out, x);
-                    self.traps.push((trap.into(), self.a.branch(cc::E) as u64));
+                    scan(self, out);
                     self.done(d, out);
                     skip = k + 2;
                 }
@@ -2837,6 +2863,46 @@ mod tests {
         assert_eq!(displacement(&add, &mut load, |_| false), None);
         assert_eq!(displacement(&add, &mut load, |_| true), Some(-4));
         assert!(matches!(load, Op::Load { i: Src::R(0), .. }));
+    }
+
+    #[test]
+    fn bit_scan_needs_the_width_only_on_a_live_zero_edge() {
+        for live in [true, false] {
+            let f = Func {
+                params: vec![0],
+                returns: vec![Ty::U(64)],
+                ops: vec![
+                    Op::Un {
+                        op: Un::Ctz,
+                        ty: Ty::U(64),
+                        d: 1,
+                        a: Src::R(0),
+                    },
+                    Op::Branch {
+                        op: Bin::Lt,
+                        ty: Ty::U(64),
+                        a: Src::R(1),
+                        b: Src::K(64),
+                        when: false,
+                        to: 3,
+                    },
+                    Op::Ret {
+                        v: Box::new([Src::R(1)]),
+                    },
+                    Op::Ret {
+                        v: Box::new([if live { Src::R(1) } else { Src::K(0) }]),
+                    },
+                ],
+            };
+            let m = Module {
+                funcs: vec![f],
+                regs: vec![Ty::U(64); 2],
+                ..Module::default()
+            };
+            let mut g = generator(&m, false);
+            g.function(0).unwrap();
+            assert_eq!(g.a.code.windows(2).any(|w| w == [0x0f, 0x44]), live);
+        }
     }
 
     #[test]
