@@ -362,6 +362,33 @@ fn rotation(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<Op> {
     })
 }
 
+// Consecutive equality branches with one destination form a set test.
+fn membership(ops: &[Op], incoming: &[u8]) -> Option<(Src, u64, usize)> {
+    let Op::Branch { a, to, .. } = ops[0] else {
+        return None;
+    };
+    let mut mask = 0u64;
+    let mut n = 0;
+    for op in ops {
+        if n > 0 && incoming[n] != 0 {
+            break;
+        }
+        match *op {
+            Op::Branch {
+                op: Bin::Eq,
+                ty: Ty::U(_),
+                a: x,
+                b: Src::K(i @ 0..=63),
+                when: true,
+                to: t,
+            } if x == a && t == to => mask |= 1 << i,
+            _ => break,
+        }
+        n += 1;
+    }
+    (n >= 3 && n < ops.len()).then_some((a, mask, n))
+}
+
 fn range(ops: &[Op], k: usize) -> Option<(Src, i32, i32, usize, bool)> {
     let [
         Op::Branch {
@@ -2318,6 +2345,17 @@ impl Gen<'_> {
             if !loops[k]
                 && let Op::Branch { to, .. } = ops[k]
             {
+                if let Some((x, mask, len)) = membership(&ops[k..], &incoming[k..]) {
+                    let r = self.int(x, RCX);
+                    // BT masks its index modulo 64.
+                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(r), 64);
+                    jumps.push((self.a.branch(cc::AE), k + len));
+                    self.a.imm(RAX, mask);
+                    self.a.bt(RAX, r);
+                    jumps.push((self.a.branch(cc::B), to as usize));
+                    skip = k + len;
+                    continue;
+                }
                 if incoming[k + 1] == 0
                     && let Some((x, lo, width, end, inside)) = range(&ops[k..], k)
                 {
@@ -2832,6 +2870,24 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_stops_before_a_label_or_large_key() {
+        let eq = |v| Op::Branch {
+            op: Bin::Eq,
+            ty: Ty::U(64),
+            a: Src::R(0),
+            b: Src::K(v),
+            when: true,
+            to: 4,
+        };
+        let ops = [eq(0), eq(63), eq(7), eq(64), Op::Exit { v: Src::K(0) }];
+        assert_eq!(
+            membership(&ops, &[0; 5]),
+            Some((Src::R(0), (1 << 63) | 129, 3))
+        );
+        assert_eq!(membership(&ops, &[0, 0, 1, 0, 0]), None);
+    }
 
     #[test]
     fn join_renames_the_back_edge_only_before_a_label() {

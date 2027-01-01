@@ -219,6 +219,9 @@ impl Asm {
     pub fn alu_to(&mut self, op: Alu, d: Rm, s: u8) {
         self.op(true, &[(op as u8) << 3 | 1], s, d);
     }
+    pub fn bt(&mut self, bits: u8, index: u8) {
+        self.op(true, &[0x0f, 0xa3], index, Rm::Reg(bits));
+    }
     pub fn test(&mut self, a: u8, b: u8) {
         self.op(true, &[0x85], a, Rm::Reg(b));
     }
