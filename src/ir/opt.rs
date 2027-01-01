@@ -1,10 +1,15 @@
 //! Native-only rewrites of the checked register program.
 use super::*;
 use Src::{K, R};
+mod simplify;
 
 pub fn optimize(m: &mut Module) {
     inline(m);
     check(m);
+    for _ in 0..2 {
+        simplify::simplify(m);
+        check(m);
+    }
 }
 
 fn inputs(op: &mut Op, mut visit: impl FnMut(&mut Src)) {
