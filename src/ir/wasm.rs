@@ -70,6 +70,8 @@ struct Gen {
     first: u32,
     data: u32,
     storage: u32,
+    scratch: u32,
+    arena: bool,
     traps: Vec<(u32, u64)>,
     locals: Vec<u32>,
     next: u32,
@@ -311,18 +313,44 @@ impl Gen {
         self.bits(to);
     }
 
+    fn service(&mut self, name: &str) {
+        let i = self
+            .hosts
+            .iter()
+            .find(|h| h.0 == name.as_bytes())
+            .unwrap()
+            .1;
+        self.b.ins(0x10, i);
+    }
+
+    fn pointer(&mut self, n: Src) {
+        if self.arena {
+            self.get(n);
+            self.service("host_addr");
+        } else {
+            self.b.push(0xa7);
+        }
+    }
+
     fn host(&mut self, name: &str, args: &[Src], extra: &[u64], d: &[Reg]) {
         let &(_, index, params) = self.hosts.iter().find(|h| h.0 == name.as_bytes()).unwrap();
         assert_eq!(params.len(), args.len() + extra.len());
-        for (v, ty) in args
+        for (i, (v, ty)) in args
             .iter()
             .copied()
             .chain(extra.iter().copied().map(Src::K))
             .zip(params)
+            .enumerate()
         {
             self.get(v);
             if *ty == 0x7f {
-                self.b.push(0xa7);
+                // Reads, and writes within an existing view, already fit.
+                let n = match (name, i) {
+                    ("host_copy", 2) | ("host_zero" | "host_read", 0) => args[1],
+                    ("host_table", 0) => Src::K(32),
+                    _ => Src::K(0),
+                };
+                self.pointer(n);
             }
         }
         self.b.ins(0x10, index);
@@ -343,31 +371,84 @@ impl Gen {
 
     fn addr(&mut self, base: Src, i: Src, ty: Ty) {
         self.get(base);
-        self.b.push(0xa7);
         if i != Src::K(0) {
             self.get(i);
-            self.b.push(0xa7);
             if size(ty) != 1 {
-                self.b.imm(0x41, size(ty));
-                self.b.push(0x6c);
+                self.b.imm(0x42, size(ty));
+                self.b.push(0x7e);
             }
-            self.b.push(0x6a);
+            self.b.push(0x7c);
+        }
+        self.pointer(Src::K(size(ty)));
+    }
+
+    // The dispatcher passes arguments and results in the same scratch space.
+    fn send(&mut self, args: &[Src]) {
+        for (i, &v) in args.iter().enumerate() {
+            self.b.imm(0x41, self.scratch.into());
+            self.get(v);
+            self.b.extend([0x37, 3]);
+            self.b.u(8 * i as u32);
+        }
+    }
+    fn receive(&mut self, d: &[Reg]) {
+        for (i, &r) in d.iter().enumerate() {
+            self.b.imm(0x41, self.scratch.into());
+            self.b.extend([0x29, 3]);
+            self.b.u(8 * i as u32);
+            self.set(r);
+        }
+    }
+    fn save(&mut self, restore: bool) {
+        self.b.ins(0x21, 0);
+        for i in 1..self.next {
+            self.b.ins(0x20, 0);
+            if !restore {
+                self.b.ins(0x20, i);
+            }
+            self.b.extend([if restore { 0x29 } else { 0x37 }, 3]);
+            self.b.u(8 * (i - 1));
+            if restore {
+                self.b.ins(0x21, i);
+            }
         }
     }
 
-    fn function(&mut self, f: &Func, code: &mut Vec<u8>) {
-        let pc = f.params.len() as u32;
+    fn function(&mut self, m: &Module, index: usize, code: &mut Vec<u8>) {
+        let f = &m.funcs[index];
+        let recursive = f.group != 0;
+        let pc = if recursive { 0 } else { f.params.len() as u32 };
         self.next = pc + 1;
-        for (i, &r) in f.params.iter().enumerate() {
-            self.locals[r as usize] = i as u32;
+        if recursive {
+            self.service("host_pc");
+            self.b.ins(0x21, pc);
+            self.b.ins(0x20, pc);
+            self.b.extend([0x45, 4, 0x40]);
+            self.receive(&f.params);
+            self.b.push(0x0b);
+            // A backward edge can read a register first written after a call.
+            for op in &f.ops {
+                writes(op, |r| {
+                    self.local(r);
+                });
+            }
+        } else {
+            for (i, &r) in f.params.iter().enumerate() {
+                self.locals[r as usize] = i as u32;
+            }
         }
 
         // Only jump targets need switch entries. Fallthrough simply
         // leaves a block, without re-entering the dispatch loop.
-        let mut labels = vec![0; f.ops.len() + 1];
-        for op in &f.ops {
-            if let Op::Jump { to } | Op::Branch { to, .. } = op {
-                labels[*to as usize] = 1;
+        // Odd labels resume a suspended call before the next jump target.
+        let mut labels = vec![0; 2 * f.ops.len() + 1];
+        for (k, op) in f.ops.iter().enumerate() {
+            match op {
+                Op::Jump { to } | Op::Branch { to, .. } => labels[2 * *to as usize] = 1,
+                Op::Call { f, .. } if recursive && m.funcs[*f as usize].group != 0 => {
+                    labels[2 * k + 1] = 1
+                }
+                _ => {}
             }
         }
         let dispatch = labels.contains(&1);
@@ -389,7 +470,7 @@ impl Gen {
             }
         }
         for (k, op) in f.ops.iter().enumerate() {
-            if labels[k] != 0 {
+            if labels[2 * k] != 0 {
                 self.b.push(0x0b);
                 depth -= 1;
             }
@@ -417,7 +498,7 @@ impl Gen {
                     self.b.push(0x0b);
                 }
                 Op::Jump { to } | Op::Branch { to, .. } => {
-                    self.b.imm(0x41, (labels[to as usize] - 1).into());
+                    self.b.imm(0x41, (labels[2 * to as usize] - 1).into());
                     self.b.ins(0x21, pc);
                     if let Op::Branch {
                         op, ty, a, b, when, ..
@@ -464,6 +545,29 @@ impl Gen {
                     };
                     self.b.extend([op, 0, 0]);
                 }
+                Op::Call { f, ref args, ref d } if m.funcs[f as usize].group != 0 => {
+                    self.send(args);
+                    if recursive {
+                        for v in [index as u32 + 1, labels[2 * k + 1] - 1, 8 * (self.next - 1)] {
+                            self.b.imm(0x41, v.into());
+                        }
+                        self.service("host_save");
+                        self.save(false);
+                        self.b.imm(0x41, (f + 1).into());
+                        self.b.extend([0x0f, 0x0b]);
+                        depth -= 1;
+                        self.service("host_saved");
+                        self.save(true);
+                    } else {
+                        // A zero return address stops this invocation of the dispatcher.
+                        self.b.extend([0x41, 0, 0x41, 0, 0x41, 0]);
+                        self.service("host_save");
+                        self.b.push(0x1a);
+                        self.b.imm(0x41, (f + 1).into());
+                        self.b.ins(0x10, self.first + m.funcs.len() as u32 + 1);
+                    }
+                    self.receive(d);
+                }
                 Op::Call { f, ref args, ref d } => {
                     for &s in args {
                         self.get(s);
@@ -476,6 +580,11 @@ impl Gen {
                 Op::Host { h, ref args, ref d } => {
                     let (name, extra) = h.abi(false);
                     self.host(name, args, &extra, d);
+                }
+                Op::Ret { ref v } if recursive => {
+                    self.send(v);
+                    self.service("host_resume");
+                    self.b.push(0x0f);
                 }
                 Op::Ret { ref v } => {
                     for &s in v {
@@ -555,7 +664,17 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
         bytes.extend(text.as_bytes());
         bytes.push(b'\n');
     }
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    let areas = data + bytes.len() as u32;
+    for a in &m.areas {
+        bytes.extend(a.start.to_le_bytes());
+        bytes.extend(a.shift.to_le_bytes());
+        bytes.extend(a.frame.to_le_bytes());
+        bytes.extend([0; 8]);
+    }
     let storage = (data + bytes.len() as u32).next_multiple_of(16);
+    let scratch = (storage + m.storage).next_multiple_of(8);
+    let mut width = 0;
     let mut g = Gen {
         b: Vec::new(),
         hosts,
@@ -563,6 +682,8 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
         first,
         data,
         storage,
+        scratch,
+        arena: !m.areas.is_empty(),
         traps,
         locals: vec![u32::MAX; m.regs.len()],
         next: 0,
@@ -572,12 +693,17 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
     let mut code = Vec::new();
     for (i, f) in m.funcs.iter().enumerate() {
         types.push(0x60);
-        for n in [f.params.len(), f.returns.len()] {
-            types.u(n as u32);
-            types.resize(types.len() + n, 0x7e);
+        if f.group != 0 {
+            width = width.max(f.params.len()).max(f.returns.len());
+            types.extend([0, 1, 0x7f]);
+        } else {
+            for n in [f.params.len(), f.returns.len()] {
+                types.u(n as u32);
+                types.resize(types.len() + n, 0x7e);
+            }
         }
         funcs.u(nt + i as u32);
-        g.function(f, &mut code);
+        g.function(m, i, &mut code);
     }
 
     let count = m.funcs.len() as u32;
@@ -599,14 +725,34 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
         &[limit.unwrap_or(u64::MAX), args.into()],
         &[],
     );
+    if g.arena {
+        for v in [areas, m.areas.len() as u32, storage] {
+            g.b.imm(0x41, v.into());
+        }
+        g.service("host_areas");
+    }
     g.b.ins(0x10, first + m.entry);
-    g.b.ins(
-        0x10,
-        g.hosts.iter().find(|h| h.0 == b"host_exit").unwrap().1,
-    );
+    g.service("host_exit");
     g.b.push(0x0b);
     code.blob(&g.b);
 
+    if width != 0 {
+        types.extend([0x60, 1, 0x7f, 0]);
+        funcs.u(nt + count + 1);
+        g.b.clear();
+        g.b.extend([0, 3, 0x40]);
+        for (i, f) in m.funcs.iter().enumerate() {
+            if f.group != 0 {
+                g.b.ins(0x20, 0);
+                g.b.imm(0x41, i as u64 + 1);
+                g.b.extend([0x46, 4, 0x40]);
+                g.b.ins(0x10, first + i as u32);
+                g.b.extend([0x21, 0, 0x0c, 1, 0x0b]);
+            }
+        }
+        g.b.extend([0x0b, 0x0b]);
+        code.blob(&g.b);
+    }
     let mut out = HOST[..8].to_vec();
     for (id, mut s) in sections.into_iter().enumerate() {
         if s.is_empty() {
@@ -615,7 +761,7 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
         let mut part = Vec::new();
         match id {
             1 | 3 | 10 => {
-                part.u(uint(&mut s) + count + 1);
+                part.u(uint(&mut s) + count + 1 + u32::from(width != 0));
                 part.extend(s);
                 part.extend(match id {
                     1 => &types,
@@ -625,7 +771,7 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
             }
             5 => {
                 part.extend([1, 0]);
-                part.u((storage + m.storage).div_ceil(65536));
+                part.u((scratch + 8 * width as u32).div_ceil(65536));
             }
             7 => {
                 part.extend(b"\x02\x06memory\x02\0\x06_start\0");

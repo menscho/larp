@@ -132,7 +132,7 @@ A build leaves the output file alone if it already has the right bytes. `--fresh
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. ARM64, macOS and WASI programs cannot use recursion or growing memory yet. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. The portable core includes recursion, lists, growing dicts, numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
 
 On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits.
 

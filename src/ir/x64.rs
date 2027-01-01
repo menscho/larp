@@ -1757,8 +1757,8 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         let f = g.symbol("host_start");
         g.a.call_symbol(f);
     }
-    // Linux gives eight megabytes, so a recursive program brings its stack.
-    let deep = config.linux && m.funcs.iter().any(|f| f.group != 0);
+    // On Unix a recursive program brings its own stack.
+    let deep = (config.linux || config.mac) && m.funcs.iter().any(|f| f.group != 0);
     let pages = deep.then(|| {
         g.a.imm(RCX, 1);
         g.a.code.len() - 4

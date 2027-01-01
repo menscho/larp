@@ -705,6 +705,7 @@ impl<'a> Builder<'a> {
         let area = Area {
             start,
             shift,
+            frame: 0,
             count,
         };
         if area.end() > ARENA {
@@ -749,6 +750,7 @@ impl<'a> Builder<'a> {
             let mine = frames.iter().filter(|f| f.1 == group);
             let size = mine.clone().map(|f| f.2).max().unwrap();
             let start = self.area(size * NEST, 1, 0)?;
+            self.m.areas.last_mut().unwrap().frame = size as u32;
             for (i, ..) in mine {
                 for (k, v) in [(2, size), (3, start)] {
                     let Op::Bin { b, .. } = &mut self.m.funcs[*i].ops[k] else {
