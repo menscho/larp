@@ -379,7 +379,7 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. They work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, they work on Windows only so far.
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
@@ -395,8 +395,11 @@ A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a m
 - `(time_ms)` is the number of milliseconds since 1970 in UTC, as `i64`.
 - `(time_ns)` reads a clock in nanoseconds that never goes back, as `i64`. Only the difference of two readings means something.
 - `(time_sleep ms)` waits for at least so many milliseconds, given as `u32`.
+- `(time_text ms xs)` appends a moment to a `u8` list, as `2027-01-31T18:05:09.042Z`. `false` outside the years 1 to 9999.
+- `(time_read text)` reads such a text as the result `TimeMs`, also only a date, without seconds or with an offset such as `+01:00`.
+- `(time_local ms)` is the moment for `time_text` as the clocks on the wall show it. The `Z` at the end means nothing then.
 
-All three have the effect `time`.
+All but `time_text` and `time_read` have the effect `time`.
 
 ### Files
 
@@ -425,6 +428,139 @@ All three have the effect `time`.
 | `(dir_read_all path xs)` | Append the names in a folder to a `u8` list, one per line, those of folders with a `/` at the end |
 
 Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
+
+### Connections
+
+```larp
+(import "std/net")
+(let s (net_connect "example.com" 80 5000))
+(assert (!= s -1))
+(assert (net_write_all s "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n" 5000))
+(buf b u8 4096)
+(while true
+  (let n (net_read s b 5000))
+  (if (<= n 0) (break))
+  (write (slice b 0 (u64 n))))
+(assert (net_close s))
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(net_connect host port ms)` | A TCP socket as `i64`, or -1. Looks up the name and tries its addresses |
+| `(net_listen host port)` | A socket for new connections, or -1. The host is an address such as `"127.0.0.1"` or `"::1"`, or `""` for all. Port 0 takes a free one |
+| `(net_port s)` | The port of a socket as `i64` |
+| `(net_accept s ms)` | The next connection, or -1 |
+| `(net_read s dst ms)` | The number of bytes read as `i64`, 0 at the end, -1 on failure, -2 if nothing came |
+| `(net_write_all s data ms)` | Write everything, or return `false` |
+| `(net_write s data)` | Write what there is room for. Returns the number of bytes as `i64`, -1 on failure, -2 without room |
+| `(net_finish s)` | Tell the other side that nothing more follows. Reading goes on |
+| `(net_close s)` | Close the socket. Its number can then stand for another one |
+| `(net_wait polls ms)` | Wait until a socket in a buffer of `NetPoll` is ready. Returns how many are as `i64`, or -1 |
+
+Without a stated result they return `bool`. All have the effect `net`. Ports are `u16`. Nothing waits longer than `ms` milliseconds, a `u32`, and 0 does not wait. `net_write_all` counts them anew when something moves. `(new NetPoll s 256 0)` waits for data, a connection or the end, 16 instead of 256 for room to write. The field `ready` then tells what happened, where 1, 2 and 4 are an error, a lost connection and an invalid socket.
+
+### Web servers
+
+```larp
+(import "std/http")
+(buf web Http 66)
+(buf in u8 1081344)
+(assert (http_listen web "127.0.0.1" 8080))
+(while true
+  (let r (http_next web in))
+  (let head (slice in (field r start) (field r body)))
+  (if (text_eq (word head 1) "/")
+    (do (let _ (http_reply web 200 "text/html" "<h1>Hello</h1>")))
+    (do (let _ (http_reply web 404 "text/plain" "Nothing here\n")))))
+```
+
+One thread serves many connections. The program provides the memory: two entries of `web` are for the server and each other one is a connection, and `in` is divided equally among the entries. Here 64 connections have 16 KiB each, which is the limit for a request with its body.
+
+| Form | Meaning |
+| --- | --- |
+| `(http_listen web host port)` | Start, with host and port as for `net_listen`. `web` has 3 to 32,767 entries |
+| `(http_port web)` | The port as `i64` |
+| `(http_next web in)` | Wait for the next whole request. The head is `(slice in start body)` of the result and the body `(slice in body end)`. Both are valid until the next call |
+| `(http_reply web status type data)` | Answer the last request, once. The type is that of the data, or `""` |
+| `(http_reply_with web status headers data)` | The same with any header lines, each ending with `\r\n` |
+| `(http_header head name dst)` | Copy the value of a header. The name is in lower case. Returns the length as `i64`, or -1 if it is missing or too long |
+| `(http_field text name dst)` | Copy and decode a field of a form, or of the part of a target after `?`. Returns the length as `i64`, or -1 if it is missing, invalid or too long |
+
+Connections stay open for further requests. Both replies return `false` if the client does not take the answer or there is nothing to answer, which a server can ignore. A request without an answer closes its connection. The module refuses invalid requests itself with 400, 411 for a chunked body, 413 and 431 for too many bytes, and 505. A request has 60 seconds to arrive. When every entry is in use, connections that have waited for more than two seconds make room for new ones. Data from a client never belongs into a type or a header line, because it could contain line breaks. There is no TLS, so put a proxy in front of a public server.
+
+`(http_fetch method url headers data ms xs)` is the other side. It sends a request to an `http` or `https` address, appends the body of the answer to a `u8` list and returns the status as `i64`, or -1 without a valid answer.
+
+```larp
+(import "std/http")
+(list page u8)
+(print (http_fetch "GET" "https://example.com/" "" "" 10000 page))
+(write page)
+```
+
+The headers are lines as above. Windows checks the certificate and unpacks compressed answers. It follows redirects only for a request without headers and data, which could hold secrets, and never sends cookies or logs on by itself. `ms` limits each step, but Windows looks at it only every four seconds. An answer of more than about 1 GiB fails.
+
+### Databases
+
+```larp
+(import "std/sql")
+(let db (sql_open "shop.db"))
+(assert (sql_run db "create table if not exists item (name text, price real)"))
+(let add (sql_query db "insert into item values (?, ?)"))
+(assert (and (sql_put_text add 1 "tea") (sql_put_f64 add 2 2.5) (== (sql_next add) 0)))
+(let all (sql_query db "select name, price from item"))
+(list name u8)
+(while (== (sql_next all) 1)
+  (clear name)
+  (sql_get_text all 0 name)
+  (print name " " (sql_get_f64 all 1)))
+(assert (sql_close db))
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(sql_open path)` | Open or create a SQLite file as an `Sql`. `":memory:"` needs no file |
+| `(sql_is_open db)` | Whether that worked and the database is still open |
+| `(sql_run db text)` | Run statements without values and rows |
+| `(sql_query db text)` | Prepare one statement as an `SqlQuery` |
+| `(sql_put_i64 q i v)`, `_f64`, `_text`, `_blob` | Set the value of the `i`-th `?`, counted from 1 |
+| `(sql_next q)` | 1 for the next row, 0 at the end, -1 on failure, as `i64`. Runs statements without rows too |
+| `(sql_get_i64 q i)`, `(sql_get_f64 q i)` | A column of the row, counted from 0. 0 if it is missing |
+| `(sql_get_text q i xs)` | Append a text or blob to a `u8` list |
+| `(sql_null q i)` | Whether a column has no value |
+| `(sql_again q)` | Start again, with the same values until others replace them |
+| `(sql_end q)` | Free the statement |
+| `(sql_changes db)`, `(sql_last_row db)` | Rows changed by the last statement, and the number of the last new row, as `i64` |
+| `(sql_error db xs)` | Append what went wrong last to a `u8` list |
+| `(sql_close db)` | Close the database and end its queries |
+
+Without a stated result they return `bool` or nothing. All have the effect `fs`. Put text from outside into a `?`, never into the statement. A closed database and an ended query stay safe to use: calls fail. A database waits up to five seconds for another program that is writing. Many statements are much faster between `(sql_run db "begin")` and `(sql_run db "commit")`.
+
+### JSON
+
+```larp
+(import "std/json")
+(let text "{\"name\": \"Ada\", \"years\": [1815, 1852]}")
+(list ns Json)
+(assert (json_parse text ns))
+(list name u8)
+(assert (json_text text ns (json_find text ns 0 "name") name))
+(let years (json_find text ns 0 "years"))
+(print name " " (unwrap (json_i64 text ns (json_item ns years 1))))
+```
+
+`json_parse` turns a text into a flat list of `Json` nodes, and node 0 is the whole value. The `kind` of a node is the first byte of its text, `'{' '[' '"' 't' 'f' 'n'`, or `'0'` for every number. The fields `start` and `end` are its place in the text. The content follows its node, in an object each name before its value, and `next` is the first node after all of it.
+
+| Form | Meaning |
+| --- | --- |
+| `(json_parse text nodes)` | Fill the list. `false` if the text is not valid JSON in UTF-8 |
+| `(json_find text nodes i name)` | The node of a value in object `i`, or `(len nodes)`. The last one counts if a name occurs twice |
+| `(json_item nodes i k)` | The node of value `k` in array `i`, or `(len nodes)` |
+| `(json_count nodes i)` | The number of values in an object or array |
+| `(json_i64 text nodes i)`, `(json_f64 text nodes i)` | A number, as the results `JsonI64` and `JsonF64`. An error if it does not fit or the node is none |
+| `(json_text text nodes i xs)` | Append a decoded text to a `u8` list. `false` if the node is none |
+| `(json_append xs text)` | Append a text in quotes as JSON. Everything else in an answer is ordinary `append` |
+
+Every function accepts `(len nodes)` as a node that does not exist, so calls can be nested and checked once. This module has no effects and works on every target.
 
 ### Functions of the system
 

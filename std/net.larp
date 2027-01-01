@@ -1,0 +1,153 @@
+; TCP. A socket is an i64 and -1 is none. Every socket sends without delay.
+(extern "ws2_32.dll" net
+  (_net_start "WSAStartup" ((version u16) (info (rw u8))) i32)
+  (_net_socket "socket" ((family i32) (kind i32) (protocol i32)) i64)
+  (_net_option "setsockopt" ((s i64) (level i32) (name i32) (value (ro i32)) (n i32)) i32)
+  (_net_mode "ioctlsocket" ((s i64) (command i32) (value (rw u32))) i32)
+  (_net_parse "inet_pton" ((family i32) (text (text u8)) (to (rw u8))) i32)
+  (_net_bind "bind" ((s i64) (at (ro u8)) (n (len at))) i32)
+  (_net_listen "listen" ((s i64) (queue i32)) i32)
+  (_net_accept "accept" ((s i64) (from (rw u8)) (n (rw i32))) i64)
+  (_net_name "getsockname" ((s i64) (at (rw u8)) (n (rw i32))) i32)
+  (_net_connect "WSAConnectByNameA" ((s i64) (host (text u8)) (port (text u8))
+    (n (rw u32)) (local (rw u8)) (m (rw u32)) (remote (rw u8)) (time (ro i32)) (wait i64)) bool)
+  (_net_recv "recv" ((s i64) (to (rw u8)) (n (len to)) (flags i32)) i32)
+  (_net_send "send" ((s i64) (from (ro u8)) (n (len from)) (flags i32)) i32)
+  (_net_end "shutdown" ((s i64) (how i32)) i32)
+  (_net_close "closesocket" ((s i64)) i32)
+  (_net_poll "WSAPoll" ((all (rw NetPoll)) (n (len all)) (ms i32)) i32)
+  (_net_select "select" ((none i32) (read (rw i64)) (write (rw i64)) (failed (rw i64))
+    (time (ro i32))) i32)
+  (_net_error "WSAGetLastError" () i32))
+
+; What net_wait waits for. 256 is data or the end, 16 is room to write.
+(struct NetPoll (socket i64) (wants i16) (ready i16))
+
+(fn _net_new ((family i32)) i64
+  (buf info u8 512)
+  (buf on i32 1)
+  (let _ (_net_start 514 info))
+  (let s (_net_socket family 1 6))
+  ; An IPv6 socket serves IPv4 too.
+  (let _ (_net_option s 41 27 on 4))
+  (put on 0 1)
+  (let _ (_net_option s 6 1 on 4))
+  s)
+
+(fn _net_has ((text (ro u8)) (c u8)) bool
+  (for b text (if (== b c) (return true)))
+  false)
+
+; Copy a name and leave a zero at its end.
+(fn _net_text ((from (ro u8)) (to (rw u8))) bool
+  (if (or (== (len from) 0) (>= (len from) (len to)) (_net_has from 0)) (return false))
+  (copy from to)
+  true)
+
+; An empty host listens on every address, and port 0 takes a free one.
+(fn net_listen ((host (ro u8)) (port u16)) i64
+  (buf name u8 64)
+  (buf at u8 28)
+  (let all (== (len host) 0))
+  (let six (or all (_net_has host ':')))
+  (let family (if six (i32 23) 2))
+  (if (not (or all (and (_net_text host name)
+                        (== (_net_parse family name (slice at (if six 8 4) 28)) 1))))
+    (return -1))
+  (put at 0 (u8 family))
+  (put at 2 (u8 (>> port 8)))
+  (put at 3 (u8 (& port 255)))
+  (let s (_net_new family))
+  (if (and (== (_net_bind s (slice at 0 (if six 28 16))) 0) (== (_net_listen s 0x7fffffff) 0)
+           (_net_never_waits s))
+    (return s))
+  (let _ (net_close s))
+  -1)
+
+; The next connection, if one comes within so many milliseconds.
+(fn net_accept ((s i64) (ms u32)) i64
+  (while true
+    (let c (_net_accept s null null))
+    (if (!= c -1) (do (let _ (_net_never_waits c)) (return c)))
+    (if (or (!= (_net_error) 10035) (not (_net_ready s true ms))) (return -1)))
+  -1)
+
+; Look up the host and try its addresses for at most so many milliseconds.
+(fn net_connect ((host (ro u8)) (port u16) (ms u32)) i64
+  (buf name u8 256)
+  (buf digits u8 6)
+  (buf time i32 2)
+  (if (not (_net_text host name)) (return -1))
+  (var left (u64 port))
+  (for i 0 5
+    (put digits (- 4 i) (u8 (+ 48 (% left 10))))
+    (/= left 10))
+  (_net_time ms time)
+  (let s (_net_new 23))
+  (if (and (_net_connect s name digits null null null null time 0)
+           (== (_net_option s 0xffff 0x7010 null 0) 0)
+           (_net_never_waits s))
+    (return s))
+  (let _ (net_close s))
+  -1)
+
+; What a call that moves bytes returns: -2 is nothing yet.
+(fn _net_moved ((n i32)) i64
+  (if (and (< n 0) (== (_net_error) 10035)) -2 (i64 n)))
+
+; Returns -2 if nothing comes within so many milliseconds.
+(fn net_read ((s i64) (to (rw u8)) (ms u32)) i64
+  (while true
+    (let n (_net_moved (_net_recv s (slice to 0 (min (len to) 0x40000000)) 0)))
+    (if (or (!= n -2) (not (_net_ready s true ms))) (return n)))
+  -1)
+
+; Write what there is room for now.
+(fn net_write ((s i64) (from (ro u8))) i64
+  (_net_moved (_net_send s (slice from 0 (min (len from) 0x40000000)) 0)))
+
+; Gives up when nothing moves for so many milliseconds.
+(fn net_write_all ((s i64) (from (ro u8)) (ms u32)) bool
+  (var at 0)
+  (while (< at (len from))
+    (let n (net_write s (slice from at (len from))))
+    (if (> n 0) (+= at (u64 n))
+      (if (or (!= n -2) (not (_net_ready s false ms))) (return false))))
+  true)
+
+; Tell the other side that nothing follows. Reading goes on.
+(fn net_finish ((s i64)) bool
+  (== (_net_end s 1) 0))
+
+(fn net_close ((s i64)) bool
+  (== (_net_close s) 0))
+
+; No call of the system waits, so that only the limits of this module count.
+(fn _net_never_waits ((s i64)) bool
+  (buf on u32 1)
+  (put on 0 1)
+  (== (_net_mode s -2147195266 on) 0))
+
+(fn _net_time ((ms u32) (to (rw i32))) void
+  (put to 0 (i32 (/ ms 1000)))
+  (put to 1 (i32 (* (% ms 1000) 1000))))
+
+; WSAPoll would also return at once when the other side has finished.
+(fn _net_ready ((s i64) (read bool) (ms u32)) bool
+  (buf one i64 2)
+  (buf time i32 2)
+  (put one 0 1)
+  (put one 1 s)
+  (_net_time ms time)
+  (> (if read (_net_select 0 one null null time) (_net_select 0 null one null time)) 0))
+
+; The number of sockets that are ready, 0 after so many milliseconds.
+(fn net_wait ((all (rw NetPoll)) (ms u32)) i64
+  (i64 (_net_poll all (i32 (min ms 0x7fffffff)))))
+
+(fn net_port ((s i64)) i64
+  (buf at u8 28)
+  (buf n i32 1)
+  (put n 0 28)
+  (if (!= (_net_name s at n) 0) (return -1))
+  (+ (* (i64 (get at 2)) 256) (i64 (get at 3))))

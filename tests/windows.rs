@@ -128,6 +128,81 @@ fn the_file_module() {
 }
 
 #[test]
+fn the_sql_module() {
+    let expected = "1 a'\u{fc}|0.0| 0 0 true 0 true
+2 |0.5| 0.5 0 true 0 true
+3 a'\u{fc}|1.0| 1 3 false 0 true
+near \"selec\": syntax error
+UNIQUE constraint failed: t.id
+the database is not open
+3 1.5
+";
+    run(
+        r#"(import "std/sql")
+        (let db (sql_open "test.db"))
+        (assert (sql_is_open db))
+        (assert (sql_run db "create table t (id integer primary key, name text, n real, b blob); create index i on t (name)"))
+        (let add (sql_query db "insert into t (name, n, b) values (?, ?, ?)"))
+        (buf raw u8 3) (put raw 0 255)
+        (assert (sql_run db "begin"))
+        (for i 0 3
+          (assert (sql_put_text add 1 (if (== i 1) "" "a'\u00fc")))
+          (assert (sql_put_f64 add 2 (* (f64 i) 0.5)))
+          (if (== i 2) (do (assert (sql_put_blob add 3 raw))))
+          (assert (== (sql_next add) 0))
+          (assert (== (sql_changes db) 1))
+          (assert (sql_again add)))
+        (assert (sql_run db "commit"))
+        (assert (not (sql_put_i64 add 9 1)))
+        (assert (== (sql_last_row db) 3))
+        (let all (sql_query db "select id, name, n, b, name is null from t where id >= ?1 order by id"))
+        (assert (sql_put_i64 all 1 1))
+        (list text u8)
+        (while (== (sql_next all) 1)
+          (clear text)
+          (sql_get_text all 1 text)
+          (append text "|")
+          (sql_get_text all 2 text)
+          (append text "|")
+          (let n (len text))
+          (sql_get_text all 3 text)
+          (print (sql_get_i64 all 0) " " (slice text 0 n) " " (sql_get_f64 all 2) " " (- (len text) n) " "
+            (sql_null all 3) " " (sql_get_i64 all 4) " " (sql_null all 77)))
+        ; Wrong statements and ended handles fail without harm.
+        (let bad (sql_query db "selec 1"))
+        (assert (== (sql_next bad) -1))
+        (clear text) (sql_error db text) (print text)
+        (assert (not (sql_run db "insert into t (id) values (1)")))
+        (clear text) (sql_error db text) (print text)
+        (assert (not (sql_run db "select 1\u0000")))
+        (assert (sql_end add))
+        (assert (not (sql_end add)))
+        (assert (== (sql_next add) -1))
+        (assert (not (sql_put_text add 1 "x")))
+        (let copied db)
+        (assert (sql_close db))
+        (assert (not (sql_close copied)))
+        (assert (not (or (sql_is_open copied) (sql_run copied "select 1") (sql_again all))))
+        (assert (and (== (sql_next all) -1) (== (sql_get_i64 all 0) 0) (sql_null all 0)))
+        (sql_get_text all 1 text)
+        (buf none Sql 1) (buf empty SqlQuery 1)
+        (assert (not (or (sql_is_open (get none 0)) (sql_end (get empty 0)))))
+        (assert (== (sql_next (sql_query copied "select 1")) -1))
+        (assert (not (sql_is_open (sql_open "missing/folder.db"))))
+        (assert (not (sql_is_open (sql_open ""))))
+        (clear text) (sql_error copied text) (print text)
+        ; The file is closed, and what was written is there.
+        (let second (sql_open "test.db"))
+        (let count (sql_query second "select count(*), sum(n) from t"))
+        (assert (== (sql_next count) 1))
+        (print (sql_get_i64 count 0) " " (sql_get_f64 count 1))
+        (assert (== (sql_next count) 0))
+        (assert (sql_close second))"#,
+        expected.as_bytes(),
+    );
+}
+
+#[test]
 fn json_bytes() {
     run(
         include_str!("../examples/json.larp"),

@@ -947,6 +947,87 @@ fn standard_import_from_stdin_and_serve() {
 }
 
 #[test]
+fn the_json_module() {
+    let src = r#"(import "std/json")
+(list ns Json)
+(list out u8)
+(for line (lines)
+  (clear out)
+  (if (not (json_parse line ns)) (do (print "invalid") (continue)))
+  (let user (json_find line ns 0 "user"))
+  (let named (json_text line ns (json_find line ns user "na\"me") out))
+  (print (json_count ns 0) " " named " " out)
+  (let age (json_i64 line ns (json_find line ns user "age")))
+  (if (is_ok age) (print (unwrap age)))
+  (let second (json_item ns (json_find line ns 0 "all") 1))
+  (if (< second (len ns))
+    (print (unwrap (json_f64 line ns second)) " " (get ns second next)))
+  (clear out)
+  (json_append out (slice line 0 (min (len line) 9)))
+  (print out))"#;
+    let input = r#"{"user":{"na\u0022me":"\ud83d\ude00\n","age":1,"age":-7}}
+{"all":[[1,{}],2.5e1]}
+["\\",	3]
+[1,2,]
+[01]
+"a
+"#;
+    let output = r#"1 true 😀
+
+-7
+"{\"user\":{"
+1 false 
+25 7
+"{\"all\":[["
+2 false 
+"[\"\\\\\",\u00093]"
+invalid
+invalid
+invalid
+"#;
+    prints(src, input, output);
+}
+
+#[test]
+fn moments_as_text() {
+    let src = r#"(import "std/time")
+(list out u8)
+(for line (lines)
+  (clear out)
+  (let r (time_read line))
+  (if (not (is_ok r)) (do (print "bad") (continue)))
+  (assert (time_text (unwrap r) out))
+  (print (unwrap r) " " out))
+(assert (not (time_text 253402300800000 out)))"#;
+    for (text, expected) in [
+        ("1970-01-01", "0 1970-01-01T00:00:00.000Z"),
+        ("0001-01-01", "-62135596800000 0001-01-01T00:00:00.000Z"),
+        (
+            "2024-02-29T23:59:59.9996",
+            "1709251199999 2024-02-29T23:59:59.999Z",
+        ),
+        (
+            "2000-03-01 00:30+01:00",
+            "951867000000 2000-02-29T23:30:00.000Z",
+        ),
+        (
+            "9999-12-31T23:59:59.999Z",
+            "253402300799999 9999-12-31T23:59:59.999Z",
+        ),
+        ("2023-02-29", "bad"),
+        ("2023-04-31", "bad"),
+        ("2023-13-01", "bad"),
+        ("2023-1-01", "bad"),
+        ("2023-01-01T24:00", "bad"),
+        ("2023-01-01T10:00:00.", "bad"),
+        ("2023-01-01T10:00+1:00", "bad"),
+        ("2023-01-01T10:00Zx", "bad"),
+    ] {
+        prints(src, text, &format!("{expected}\n"));
+    }
+}
+
+#[test]
 fn modules_keep_their_declarations_to_themselves() {
     rejects(r#"(import "std/file") (print (_file_error))"#, "E_FN");
     rejects(

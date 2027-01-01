@@ -1,64 +1,27 @@
-; Local Windows demo. One short GET per recv, no pipelining. GET /quit stops it.
-(struct Poll (fd i64) (events i16) (ready i16))
-(extern "ws2_32.dll"
-  (WSAStartup ((version u16) (info (rw u8))) i32)
-  (socket ((family i32) (kind i32) (protocol i32)) i64)
-  (bind ((s i64) (addr (ro u8)) (n (len addr))) i32)
-  (listen ((s i64) (backlog i32)) i32)
-  (WSAPoll ((fds (rw Poll)) (count (len fds)) (timeout i32)) i32)
-  (accept ((s i64) (addr (rw u8)) (n (rw i32))) i64)
-  (recv ((s i64) (to (rw u8)) (n (len to)) (flags i32)) i32)
-  (send ((s i64) (from (ro u8)) (n (len from)) (flags i32)) i32)
-  (closesocket ((s i64)) i32))
-
-(fn start ((port u64)) i64
-  (buf info u8 512)
-  (assert (== (WSAStartup 514 info) 0))
-  (let s (socket 2 1 6))
-  (buf a u8 16)
-  (put a 0 2) (put a 2 (u8 (>> port 8))) (put a 3 (u8 (& port 255)))
-  (put a 4 127) (put a 7 1)
-  (assert (== (bind s a) 0))
-  (assert (== (listen s 511) 0))
-  s)
-
-(fn reply ((fd i64) (request (ro u8)) (hits u64)) bool
-  (let path (word request 1))
-  (if (text_eq path "/quit") (exit 0))
-  (buf quoted u8 8192)
-  (let n (json_quote path quoted))
-  (if (or (== (len path) 0) (> n (len quoted))) (return false))
-  (list body u8)
-  (append body "{\"path\":" (slice quoted 0 n) ",\"hits\":" hits "}")
-  (list out u8)
-  (append out "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (len body) "\r\n\r\n" body)
-  (var sent 0)
-  (while (< sent (len out))
-    (let k (send fd (slice out sent (len out)) 0))
-    (if (<= k 0) (return false))
-    (+= sent (u64 k)))
-  true)
-
-(list ps Poll)
-(push ps (new Poll (start 8089) 768 0))
-(buf in u8 65536)
+; A web server for 64 connections at once, with room for 16 KiB per request.
+;   larp run examples/extern/web.larp -- 8080
+(import "std/http")
+(buf web Http 66)
+(buf in u8 1081344)
+(list body u8)
+(buf name u8 256)
 (var hits 0)
+
+(let port (if (> (arg_count) 0) (parse u16 (arg 0)) 8080))
+(if (not (http_listen web "127.0.0.1" port))
+  (do (eprint "port " port " is not free") (exit 1)))
+(print "http://127.0.0.1:" port "/?name=you")
+(flush)
 (while true
-  (assert (> (WSAPoll ps -1) 0))
-  ; Walk backwards so removing a client can move the last one into its place.
-  (var i (len ps))
-  (while (> i 1)
-    (-= i 1)
-    (if (== (get ps i ready) 0) (continue))
-    (let fd (get ps i fd))
-    (let n (recv fd in 0))
-    (if (and (> n 0) (reply fd (slice in 0 (u64 n)) (+ hits 1)))
+  (let r (http_next web in))
+  (let head (slice in (field r start) (field r body)))
+  (let target (word head 1))
+  (cond
+    ((text_eq (part target '?' 0) "/")
       (+= hits 1)
-      (do
-        (let _ (closesocket fd))
-        (put ps i (get ps (- (len ps) 1)))
-        (let _ (pop ps)))))
-  (if (!= (get ps 0 ready) 0)
-    (do
-      (let c (accept (get ps 0 fd) null null))
-      (if (!= c -1) (push ps (new Poll c 768 0))))))
+      (let n (http_field (part target '?' 1) "name" name))
+      (clear body)
+      (append body "Hello " (slice name 0 (u64 (max n 0))) ", you are number " hits ".\n")
+      (let _ (http_reply web 200 "text/plain; charset=utf-8" body)))
+    (else
+      (let _ (http_reply web 404 "text/plain" "Nothing here.\n")))))
