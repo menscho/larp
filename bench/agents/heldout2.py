@@ -860,7 +860,7 @@ HELDOUT2 = [
              "that are not covered. If there is free time, print one more line: longest and the longest free time as "
              "HH:MM-HH:MM. On a tie take the earliest. The end of the day is 24:00.",
              events(True), [b"09:00-10:00\n09:30-11:00\n", b"00:00-12:00\n"],
-             [b"", b"01:00-23:00\n", busy(4), busy(9), b"06:00-12:00\n18:00-23:59\n"],
+             [b"", b"01:00-23:00\n", b"12:00-13:00\n08:00-12:00\n", busy(4), busy(9), b"06:00-12:00\n18:00-23:59\n"],
              [events(True, strict_end=True), events(True, unsorted=True)])),
 ]
 
