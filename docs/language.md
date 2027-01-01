@@ -352,7 +352,7 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. They work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, they work on Windows only so far.
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
@@ -493,6 +493,33 @@ Connections stay open for further requests. Both replies return `false` if the c
 | `(sql_close db)` | Close the database and end its queries |
 
 Without a stated result they return `bool` or nothing. All have the effect `fs`. Put text from outside into a `?`, never into the statement. A closed database and an ended query stay safe to use: calls fail. A database waits up to five seconds for another program that is writing. Many statements are much faster between `(sql_run db "begin")` and `(sql_run db "commit")`.
+
+### JSON
+
+```larp
+(import "std/json")
+(let text "{\"name\": \"Ada\", \"years\": [1815, 1852]}")
+(list ns Json)
+(assert (json_parse text ns))
+(list name u8)
+(assert (json_text text ns (json_find text ns 0 "name") name))
+(let years (json_find text ns 0 "years"))
+(print name " " (unwrap (json_i64 text ns (json_item ns years 1))))
+```
+
+`json_parse` turns a text into a flat list of `Json` nodes, and node 0 is the whole value. The `kind` of a node is the first byte of its text, `'{' '[' '"' 't' 'f' 'n'`, or `'0'` for every number. The fields `start` and `end` are its place in the text. The content follows its node, in an object each name before its value, and `next` is the first node after all of it.
+
+| Form | Meaning |
+| --- | --- |
+| `(json_parse text nodes)` | Fill the list. `false` if the text is not valid JSON in UTF-8 |
+| `(json_find text nodes i name)` | The node of a value in object `i`, or `(len nodes)`. The last one counts if a name occurs twice |
+| `(json_item nodes i k)` | The node of value `k` in array `i`, or `(len nodes)` |
+| `(json_count nodes i)` | The number of values in an object or array |
+| `(json_i64 text nodes i)`, `(json_f64 text nodes i)` | A number, as the results `JsonI64` and `JsonF64`. An error if it does not fit or the node is none |
+| `(json_text text nodes i xs)` | Append a decoded text to a `u8` list. `false` if the node is none |
+| `(json_append xs text)` | Append a text in quotes as JSON. Everything else in an answer is ordinary `append` |
+
+Every function accepts `(len nodes)` as a node that does not exist, so calls can be nested and checked once. This module has no effects and works on every target.
 
 ### Functions of the system
 

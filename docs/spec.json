@@ -113,6 +113,15 @@
       "(sql_changes DB) -> i64, rows changed last. (sql_last_row DB) -> i64",
       "(sql_error DB U8_LIST) -> void, appends the last message",
       "(sql_close DB) -> bool, ends its queries"
+    ],
+    "std/json": [
+      "(json_parse TEXT JSON_LIST) -> bool. Fills (list ns Json). Node 0 is the whole value, its content follows, names before values. Fields: kind u8 is the first byte or '0' for numbers, u64 start, end in TEXT, next is the node after the content",
+      "(json_find TEXT NODES OBJECT NAME) -> u64 node of the value, (len NODES) if missing",
+      "(json_item NODES ARRAY K) -> u64 node, (len NODES) if missing",
+      "(json_count NODES NODE) -> u64 values in an object or array",
+      "(json_i64 TEXT NODES NODE) -> JsonI64, (json_f64 ...) -> JsonF64, results for is_ok and unwrap",
+      "(json_text TEXT NODES NODE U8_LIST) -> bool, appends the decoded text",
+      "(json_append U8_LIST TEXT) -> void, appends a text in quotes"
     ]
   },
   "forms": {

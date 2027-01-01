@@ -12,7 +12,7 @@
 **Language**
 
 - `(extern "ws2_32.dll" (recv ((s i64) (to (rw u8)) (n (len to)) (flags i32)) i32))` calls a function of any Windows library. The compiler fills in lengths and the zero at the end of texts. The effect is `native`.
-- `(import "std/time")` adds a module that comes with the compiler. Modules are written in Larp, and a program contains only what it uses. `std/file` opens, reads, writes and renames files of any size and lists folders. `std/net` has TCP connections. `std/http` is a web server for many connections in fixed memory, which refuses invalid, slow and oversized requests itself. `std/sql` has SQLite databases with rows, values and transactions.
+- `(import "std/time")` adds a module that comes with the compiler. Modules are written in Larp, and a program contains only what it uses. `std/file` opens, reads, writes and renames files of any size and lists folders. `std/net` has TCP connections. `std/http` is a web server for many connections in fixed memory, which refuses invalid, slow and oversized requests itself. `std/sql` has SQLite databases with rows, values and transactions. `std/json` reads JSON into a flat list of nodes.
 - Functions can call themselves and each other, with their own buffers in every activation. 100,000 active calls are allowed, then `R_STACK`.
 - `(fn most ((a T) (b T)) T ...)` works for every type. A single uppercase letter in a signature is enough.
 - `(list xs T)` grows without moving, with `push`, `pop`, `append`, `resize` and `clear`. A `u8` list collects text. `(dict d)` without a size grows too.

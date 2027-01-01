@@ -18,6 +18,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("std/net", include_str!("../std/net.larp")),
     ("std/http", include_str!("../std/http.larp")),
     ("std/sql", include_str!("../std/sql.larp")),
+    ("std/json", include_str!("../std/json.larp")),
     #[cfg(test)]
     ("std/handle", tests::HANDLE),
 ];

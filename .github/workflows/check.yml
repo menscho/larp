@@ -24,6 +24,8 @@ jobs:
         run: python tools/fuzz.py --backend eval fast --count 3000 --seed ${{ github.run_number }}600000 --jobs 4
       - name: Closed expressions
         run: python tools/test_direct.py
+      - name: Random JSON against Python
+        run: python tools/test_json.py --seed ${{ github.run_number }}
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -53,6 +55,8 @@ jobs:
           python tools/test_streams.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/test_pe.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/test_json.py --seed ${{ github.run_number }}
   arm64:
     strategy:
       fail-fast: false

@@ -947,6 +947,48 @@ fn standard_import_from_stdin_and_serve() {
 }
 
 #[test]
+fn the_json_module() {
+    let src = r#"(import "std/json")
+(list ns Json)
+(list out u8)
+(for line (lines)
+  (clear out)
+  (if (not (json_parse line ns)) (do (print "invalid") (continue)))
+  (let user (json_find line ns 0 "user"))
+  (let named (json_text line ns (json_find line ns user "na\"me") out))
+  (print (json_count ns 0) " " named " " out)
+  (let age (json_i64 line ns (json_find line ns user "age")))
+  (if (is_ok age) (print (unwrap age)))
+  (let second (json_item ns (json_find line ns 0 "all") 1))
+  (if (< second (len ns))
+    (print (unwrap (json_f64 line ns second)) " " (get ns second next)))
+  (clear out)
+  (json_append out (slice line 0 (min (len line) 9)))
+  (print out))"#;
+    let input = r#"{"user":{"na\u0022me":"\ud83d\ude00\n","age":1,"age":-7}}
+{"all":[[1,{}],2.5e1]}
+["\\",	3]
+[1,2,]
+[01]
+"a
+"#;
+    let output = r#"1 true 😀
+
+-7
+"{\"user\":{"
+1 false 
+25 7
+"{\"all\":[["
+2 false 
+"[\"\\\\\",\u00093]"
+invalid
+invalid
+invalid
+"#;
+    prints(src, input, output);
+}
+
+#[test]
 fn modules_keep_their_declarations_to_themselves() {
     rejects(r#"(import "std/file") (print (_file_error))"#, "E_FN");
     rejects(
