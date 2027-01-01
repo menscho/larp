@@ -84,7 +84,7 @@ fn compile(p: &Program, zig: &Path, small: bool) -> Option<Vec<u8>> {
 
 /// Machine code from the built-in generator. It covers console programs, and
 /// trades some speed of the result for a build without external tools.
-fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Module> {
+fn module(p: &Program, opt: &crate::Options) -> Result<crate::ir::Module> {
     let no = |why: String| failure("E_BACKEND", format!("fast does not support {why}"));
     let m = match &p.module {
         Some(Ok(m)) => m,
@@ -108,6 +108,8 @@ fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Mod
     {
         return Err(no(format!("{} bytes of storage", m.storage)));
     }
+    let mut m = m.clone();
+    crate::ir::opt::optimize(&mut m);
     Ok(m)
 }
 
@@ -118,7 +120,7 @@ pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate
         linux: opt.target == "linux-x64",
         popcnt,
     };
-    crate::ir::x64::compile(m, &config)
+    crate::ir::x64::compile(&m, &config)
         .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
 }
 
@@ -252,7 +254,7 @@ pub fn build(
     let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
         module(p, opt)
             .ok()
-            .map(|m| crate::ir::wasm::compile(m, opt.max_output))
+            .map(|m| crate::ir::wasm::compile(&m, opt.max_output))
     } else if linux || fast && windows && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
