@@ -13,13 +13,19 @@ pub enum Shape {
 pub struct Records {
     pub items: Vec<(String, Shape)>,
     ids: HashMap<String, Ty>,
+    /// How many types come from modules. They are the first ones.
+    pub foreign: usize,
 }
 impl Records {
-    pub fn parse<'a>(nodes: &'a [Node<'a>]) -> Result<(Self, &'a [Node<'a>])> {
-        let mut r = Self::default();
+    /// Add the types at the front of a program or module. Returns where its
+    /// functions and statements begin.
+    pub fn add(&mut self, nodes: &[Node]) -> Result<usize> {
+        let r = self;
         for (i, node) in nodes.iter().enumerate() {
-            let Ok((op @ ("struct" | "enum" | "result"), args)) = node.call() else {
-                return Ok((r, &nodes[i..]));
+            let (op, args) = match node.call() {
+                Ok((op @ ("struct" | "enum" | "result"), args)) => (op, args),
+                Ok(("import" | "extern", _)) => continue,
+                _ => return Ok(i),
             };
             let [id, parts @ ..] = args else {
                 return Err(node.span.err("E_TYPE", "expected type name and fields"));
@@ -76,7 +82,7 @@ impl Records {
                 return Err(id.span.err("E_LIMIT", "maximum 1024 scalars in one value"));
             }
         }
-        Ok((r, &[]))
+        Ok(nodes.len())
     }
     pub fn at(&self, n: &Node) -> Result<Ty> {
         if let Some(t) = self.ids.get(n.atom()?) {
@@ -111,6 +117,14 @@ impl Records {
         }
         (parts, end.next_multiple_of(align))
     }
+    /// Whether any bytes are a value of the type.
+    pub fn open(&self, t: Ty) -> bool {
+        match self.shape(t) {
+            None => t.numeric(),
+            Some(Shape::Struct(fields)) => fields.iter().all(|f| self.open(f.1)),
+            Some(_) => false,
+        }
+    }
     /// Whether equality and searching make sense.
     pub fn compares(&self, t: Ty) -> bool {
         matches!(self.shape(t), None | Some(Shape::Enum(_)))
@@ -135,6 +149,9 @@ impl Records {
             Ty::Named(k) => &self.items[k as usize].0,
             _ => t.word().unwrap_or("void"),
         }
+    }
+    pub fn imported(&self, t: Ty) -> bool {
+        matches!(t, Ty::Named(k) if (k as usize) < self.foreign)
     }
     pub fn shape(&self, t: Ty) -> Option<&Shape> {
         if let Ty::Named(k) = t {

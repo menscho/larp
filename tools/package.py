@@ -29,7 +29,7 @@ for stem in ("counter", "fingerprint", "dashboard", "studio"):
     subprocess.run([compiler, "build", root / "examples" / f"{stem}.larp", "-o", app], check=True)
     files.append(app)
 
-for folder in ("assets", "src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools", "editors/vscode"):
+for folder in ("assets", "src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "examples/extern", "std", "tools", "editors/vscode"):
     files.extend(f for f in (root / folder).iterdir() if f.is_file() and f.suffix not in (".pyc", ".pdb"))
 
 cli = root / "out" / f"larp-{version}-cli-windows-x64.zip"

@@ -148,7 +148,7 @@ pub fn file(image: &Image, arm: bool) -> Vec<u8> {
     cmds.extend(&uuid[..16]);
     words(&mut cmds, &[0x32, 24, 1, 0xb0000, 0xb0000, 0]);
     words(&mut cmds, &[0x80000028, 24, image.entry(), 0, 0, 0]);
-    let lib = image.imports[0].0;
+    let lib = &image.imports[0].0;
     let cmdsize = (25 + lib.len()).next_multiple_of(8);
     words(&mut cmds, &[12, cmdsize as u32, 24, 2, 0x10000, 0x10000]);
     cmds.extend(lib.as_bytes());

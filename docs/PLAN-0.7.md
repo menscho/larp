@@ -1,0 +1,137 @@
+# Plan for Larp 0.7: whole programs
+
+Goal: servers, clients, databases, files, threads and packages, without a larger runtime and without cost for programs that do not use them. Work in the order below. Every step is useful by itself.
+
+## The idea
+
+Do not add services one by one in C and Rust. Add **one** way to call the operating system, and write everything else in Larp as a library that the compiler carries. The linker already removes what a program does not reach.
+
+A trial on 1 January 2027 on top of `df20c4c` supports this. It is a shortcut without type checks, for Windows only, in `target/extern-trial/` (local, not committed: `extern.patch`, three programs, a Rust server and a load test).
+
+| Question | Measured |
+| --- | --- |
+| Size of the change | 51 added lines, compiler + 2,048 bytes |
+| Cost for programs that do not use it | None, all 44 programs of `examples/` and `bench/` that build are byte-identical |
+| Clock | 2,048 bytes, agrees with the system |
+| Text and number rows from SQLite | 3,584 bytes, works |
+| JSON web server for many connections, 43 lines of Larp | 5,120 bytes, a small Rust server with `std` has 140,288 |
+| CPU per request at 8 and 64 connections | 46 to 57 thousand cycles, Rust 63 to 72 |
+| CPU per request at 1 connection | 65 to 77 thousand cycles, Rust 52 to 63. **Larp loses** |
+| Requests per second at 64 connections | 62,000 to 76,000, Rust 145,000 to 196,000. **Larp loses**, it has one thread and Rust one per connection |
+| Peak memory | 4.3 MiB, Rust 4.5 to 7.1 |
+
+Three short runs on a shared computer, so these are directions and no benchmark. They show that the way works and that threads are the next limit.
+
+## 0. Secure what runs now
+
+- Merge the open branches in this order: targets (splits `x64.rs`), optimizer, vector, compact, windows, agents.
+- No program may be slower than 0.6. On `df20c4c` these clearly are, as 0.6 cycles divided by current cycles: `steps_batch` 0.60, `steps_fast` 0.66, `words_fast` 0.75, `sum` 0.77, `steps` 0.78, `words` 0.80. `sort` has 0.96.
+- Fix the wrong `2.0` of the plain form before it reaches `main`.
+- Measure the peers again. README and `RELEASE06.md` describe 0.6 with Clang, not the current generator.
+
+## 1. `extern`
+
+```lisp
+(extern "ws2_32.dll"
+  (recv ((s i64) (to (rw u8)) (n (len to)) (flags i32)) i32)
+  (open "CreateFileW" ((name (text u16)) (access u32)) i64))
+```
+
+- A declaration like a function without a body. Calls use the normal checks for types, effects and aliases. `(ro T)` and `(rw T)` pass the address, `(len to)` the length, which the call does not write. `(text u16)` ends with a zero. Struct layout already follows C.
+- New effect `native`. Only the library of the compiler may name a milder one such as `net` or `fs`. `check` lists the libraries. This is the only place where a wrong declaration can break memory safety, and the documentation must say so.
+- Still missing in the trial: declared types, `f32` and `f64` arguments in XMM registers, narrow results, null, a good error for a missing library or function, names in `link.rs` without leaks.
+- Linux: `(syscall number value...)` with the same rules. Shared libraries follow in step 5.
+- The evaluator stops there and names the function, as it does for services today.
+- Done when: the three trial programs work with declarations, wrong types are compile errors with tests, all other programs stay byte-identical, compiler + 8 KB at most.
+
+State on `w/extern`, Windows x64 only, `(syscall ...)` is still missing:
+
+- Done: the three programs are in `examples/extern/`, and `std/time` has the clocks and sleep. Dates as text are missing. 64 other programs are byte-identical.
+- Missed: the compiler grew by 31 KB (1,525,760 to 1,556,992 bytes), not by 8 KB at most.
+- What a module declares with `extern` or names with a leading `_` is internal to it. Without this rule a program could reach the system without the effect `native`.
+- The fuzzer and `tools/reference.py` do not cover `extern`, because the evaluator and the model cannot call libraries. `tests/forms.rs` covers it with libraries of Windows.
+
+The web server of `examples/extern/` against a small one in Rust with a thread per connection, both on this computer, middle of three runs:
+
+| Connections | Larp cycles per request | Rust | Larp requests per second | Rust |
+| --- | --- | --- | --- | --- |
+| 1 | 66,000 | 62,200 | 35,400 | 35,800 |
+| 8 | 50,000 | 70,400 | 73,500 | 191,000 |
+| 64 | 49,300 | 63,700 | 74,800 | 221,400 |
+
+Larp loses with one connection, and in requests per second with many, because it uses one thread. Step 3 is for that. The programs have 7,680 and 143,872 bytes.
+
+## 2. The library `std`
+
+`(import "std/net")` loads a module that is embedded in the compiler. Definitions that nobody reaches cost nothing.
+
+| Module | First version |
+| --- | --- |
+| `std/time` | wall clock, monotonic clock, sleep, date as text |
+| `std/file` | open, read, write, append, seek, size, remove, rename, walk a folder, whole file into a list |
+| `std/process` | environment, start a program, collect its output and status |
+| `std/net` | TCP listen, accept, connect, send, receive, poll |
+| `std/http` | server on `std/net` with keep-alive and limits, client with methods, headers and bodies |
+| `std/sql` | open, prepare, bind numbers and text, step, columns, transactions |
+| `std/json` | read into a flat list of nodes, write |
+
+- Order: time, file, net, http, sql, process, json.
+- Then rebuild `file_*`, `dir_*`, `http_get`, `sql_i64`, `compress` and `key_*` on it and delete their C code and their special cases in `check/system.rs` and `build/system.rs`. The old names keep working.
+- HTTPS for clients comes from WinHTTP. Write no TLS of our own. Servers stand behind a proxy.
+- Done when: 64 connections that send broken, slow and oversized requests neither stop nor grow the server, every module has tests against the real system, a server builds in 30 ms and has 10 KB at most, `std` adds 60 KB at most.
+
+## 3. Threads that share nothing
+
+- `(spawn f value...)` starts a function with its own storage, lists and output buffer, and `(join t)` returns its scalar result. Scalars such as a socket go in by value. There is nothing to lock and no data race.
+- `(parallel xs n f)` splits a writable view into disjoint parts, one call per part. Read-only views can be shared, since nobody else can write during the call.
+- The generator takes the address of storage in one place (`Op::Addr` in `x64.rs`). In a program with threads it adds a base that each thread has for itself. Programs without threads keep today's code.
+- The global results in `host_more`, the output buffer and the commit handler for growing memory need one instance per thread. Variants for workers exist for two of the services.
+- This replaces `parallel_sum` and its limits.
+- Done when: the server with one poll loop per core reaches the requests per second of the Rust server at 64 connections, 6 cores give at least 4.5 times the speed for a sum over a view, and random programs give the same output with 1 and 8 threads.
+
+## 4. All of it in the plain form
+
+Models need fewer tokens and make fewer errors in the Python form, so new comfort goes there. The prefix form stays the typed language for the library and for exact control. It gets no closures and no generic structs for now.
+
+In the order of measured failures on the held-out tasks:
+
+1. Lists of mixed types (11 of 26 failed first submissions).
+2. Modules (7). Add `json`, `time`, `random`, `os`, `open` with `with`, `itertools`, then `sqlite3`, `socket`, `urllib.request` and `re`.
+3. Integers from 2^63 without a visible limit (3), and the `2.0` from step 0 (3).
+4. Classes with fields and methods, `@dataclass`, functions as values, generator functions.
+
+One rule connects it to `std`: `str` and `bytes` pass as `(ro u8)`, numbers by value, and a last parameter `(list u8)` becomes the result. Try this with `time` and `open` first. If it does not carry, write the modules in the plain prelude on top of `extern`.
+
+Done when: new held-out tasks, never used before, give at least as many accepted stages as Rust with fewer tokens. The pilot costs money, so ask before a run.
+
+## 5. Linux on the same level
+
+- Linux versions of `std` on `syscall`, chosen when the module is loaded.
+- A dynamic ELF with an interpreter and `DT_NEEDED`, written only if a program declares a shared library. That brings SQLite and OpenSSL, and with it HTTPS. All other programs stay static.
+- Then recursion and growing memory on ARM64, then on WebAssembly.
+
+## 6. Packages
+
+`(import "https://.../lib.larp" "sha256-...")` plus `larp add`, which downloads once, writes the hash and keeps a copy in the project. Builds never use the network. No registry, no version solver, no build scripts.
+
+## Target programs
+
+Write these five first, before the features. They decide whether a step is done, and each has a Rust version with the same behavior. Compare cycles, memory, size, source tokens and build time.
+
+1. A notes service: HTTP, JSON, SQLite, one worker per core.
+2. A tool that mirrors a folder, with hashes, threads and a log.
+3. A client that reads a paged HTTPS service and writes CSV.
+4. A chat server with many open connections.
+5. A statistics report over a file of several GB, in parallel.
+
+## Not now
+
+- Own TLS, a package registry, macOS on Intel.
+- Windows and controls for Linux and macOS. A local web server with a page in the browser works everywhere after step 2.
+- The compiler in Larp. It would not make any program faster.
+
+## Order and owners
+
+Steps 1 and 3 change the checker and the generator, so one owner each and no overlap. Step 1 comes after the split of `x64.rs`. Steps 2 and 3 can run side by side after step 1, one owner per `std` module. Step 4 can start with its points 1 and 3 right away. Step 5 belongs to the owner of the targets, step 6 is last.
+
+Every step follows `AGENTS.md`: a test that fails without it, evaluator, generator and model agree where they can, losses are reported.

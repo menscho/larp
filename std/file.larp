@@ -1,0 +1,121 @@
+; Files and folders. Paths are UTF-8, a handle is an i64 and -1 is none.
+(extern "kernel32.dll" fs
+  (_file_wide "MultiByteToWideChar" ((page u32) (flags u32) (from (ro u8)) (n (len from))
+    (to (rw u16)) (room (len to))) i32)
+  (_file_utf8 "WideCharToMultiByte" ((page u32) (flags u32) (from (ro u16)) (n (len from))
+    (to (rw u8)) (room (len to)) (other i64) (used i64)) i32)
+  (_file_open "CreateFileW" ((path (text u16)) (access u32) (share u32) (security i64)
+    (create u32) (flags u32) (template i64)) i64)
+  (_file_read "ReadFile" ((h i64) (to (rw u8)) (n (len to)) (done (rw u32)) (wait i64)) bool)
+  (_file_write "WriteFile" ((h i64) (from (ro u8)) (n (len from)) (done (rw u32)) (wait i64)) bool)
+  (_file_seek "SetFilePointerEx" ((h i64) (at i64) (old (rw i64)) (origin u32)) bool)
+  (_file_size "GetFileSizeEx" ((h i64) (size (rw i64))) bool)
+  (_file_close "CloseHandle" ((h i64)) bool)
+  (_file_remove "DeleteFileW" ((path (text u16))) bool)
+  (_file_move "MoveFileExW" ((from (text u16)) (to (text u16)) (flags u32)) bool)
+  (_file_first "FindFirstFileW" ((path (text u16)) (entry (rw u16))) i64)
+  (_file_next "FindNextFileW" ((h i64) (entry (rw u16))) bool)
+  (_file_end "FindClose" ((h i64)) bool)
+  (_file_error "GetLastError" () u32))
+
+; The path in UTF-16 with room for the zero at the end. Returns its length or 0.
+(fn _file_path ((path (ro u8)) (to (rw u16))) u64
+  (if (or (== (len path) 0) (> (len path) 4096) (!= (count b path (== b 0)) 0)) (return 0))
+  (u64 (_file_wide 65001 8 path (slice to 0 1024))))
+
+; Other programs can open, rename and remove the file meanwhile.
+(fn file_open ((path (ro u8)) (mode (ro u8))) i64
+  (buf name u16 1025)
+  (if (== (_file_path path name) 0) (return -1))
+  (cond
+    ((text_eq mode "r") (_file_open name 0x80000000 7 0 3 0 0))
+    ((text_eq mode "w") (_file_open name 0x40000000 7 0 2 0 0))
+    ((text_eq mode "a") (_file_open name 4 7 0 4 0 0))
+    ((text_eq mode "rw") (_file_open name 0xc0000000 7 0 4 0 0))
+    (else -1)))
+
+; 0 is the end, also that of a pipe whose writer is gone.
+(fn file_read_into ((h i64) (to (rw u8))) i64
+  (buf n u32 1)
+  (cond
+    ((_file_read h (slice to 0 (min (len to) 0x40000000)) n 0) (i64 (get n 0)))
+    ((== (_file_error) 109) 0)
+    (else -1)))
+
+(fn file_write_all ((h i64) (from (ro u8))) bool
+  (buf n u32 1)
+  (var at 0)
+  (while (< at (len from))
+    (let end (min (len from) (+ at 0x40000000)))
+    (if (or (not (_file_write h (slice from at end) n 0)) (== (get n 0) 0)) (return false))
+    (+= at (u64 (get n 0))))
+  true)
+
+(fn file_seek ((h i64) (at i64)) bool
+  (_file_seek h at null 0))
+
+(fn file_size ((h i64)) i64
+  (buf size i64 1)
+  (if (_file_size h size) (get size 0) -1))
+
+; The system accepts -1 here, which stands for the program itself.
+(fn file_close ((h i64)) bool
+  (and (!= h -1) (_file_close h)))
+
+(fn file_remove ((path (ro u8))) bool
+  (buf name u16 1025)
+  (and (!= (_file_path path name) 0) (_file_remove name)))
+
+; Replaces an existing file in one step.
+(fn file_rename ((from (ro u8)) (to (ro u8))) bool
+  (buf old u16 1025)
+  (buf new u16 1025)
+  (and (!= (_file_path from old) 0) (!= (_file_path to new) 0) (_file_move old new 1)))
+
+; Append a whole file, or nothing.
+(fn file_read_all ((path (ro u8)) (to (list u8))) bool
+  (let h (file_open path "r"))
+  (if (== h -1) (return false))
+  (let start (len to))
+  (var end start)
+  ; The byte after the file shows its end without growing again.
+  (resize to (+ start 1 (u64 (max (file_size h) 0))))
+  (var n (i64 1))
+  (while (> n 0)
+    (if (== end (len to)) (resize to (+ end 65536)))
+    (set n (file_read_into h (slice to end (len to))))
+    (if (> n 0) (+= end (u64 n))))
+  (let _ (file_close h))
+  (resize to (if (== n 0) end start))
+  (== n 0))
+
+; An entry has its attributes at 0 and a name of 260 units at 22.
+(fn _file_names ((h i64) (entry (rw u16)) (to (list u8))) bool
+  (buf name u8 1024)
+  (while true
+    (var end 22)
+    (while (and (< end 282) (!= (get entry end) 0)) (+= end 1))
+    (let n (_file_utf8 65001 128 (slice entry 22 end) name 0 0))
+    (if (<= n 0) (return false))
+    (let text (slice name 0 (u64 n)))
+    (if (not (or (text_eq text ".") (text_eq text "..")))
+      (append to text (if (== (& (get entry 0) 16) 0) "\n" "/\n")))
+    (if (not (_file_next h entry)) (return (== (_file_error) 18))))
+  false)
+
+; Append the names in a folder, one per line, those of folders with a slash.
+(fn dir_read_all ((path (ro u8)) (to (list u8))) bool
+  (buf name u16 1027)
+  (let n (_file_path path name))
+  (if (== n 0) (return false))
+  (put name n '/')
+  (put name (+ n 1) '*')
+  (buf entry u16 296)
+  (let h (_file_first name entry))
+  ; An empty drive has no entries at all.
+  (if (== h -1) (return (== (_file_error) 2)))
+  (let start (len to))
+  (let ok (_file_names h entry to))
+  (let _ (_file_end h))
+  (if (not ok) (resize to start))
+  ok)

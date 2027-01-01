@@ -4,7 +4,7 @@
   "extension": ".larp",
   "encoding": "UTF-8",
   "syntax": "Prefix forms. Whitespace separates adjacent atoms. ; starts a line comment. Case sensitive. Local .larp imports from files. Definitions in any order. Recursion allowed.",
-  "name": "Names match [a-zA-Z_][a-zA-Z0-9_]{0,127} except true and false. Function names exclude types and struct, enum, result, import, fn, test, let, var, set, buf, get, put, len, if, do, for, while, break, continue, assert, read, write, print, and, or, not, min, max and slice. A user function wins over any other built-in name.",
+  "name": "Names match [a-zA-Z_][a-zA-Z0-9_]{0,127} except true and false. Function names exclude types and struct, enum, result, import, extern, fn, test, let, var, set, buf, get, put, len, if, do, for, while, break, continue, assert, read, write, print, and, or, not, min, max and slice. A user function wins over any other built-in name.",
   "program": [
     "(fn NAME ((PARAM TYPE) ...) RESULT [(! EFFECT ...)] BODY...)",
     "(test NAME BODY...)",
@@ -55,7 +55,28 @@
     "net": "http_get",
     "vault": "key_save, key_load, key_remove",
     "task": "parallel_sum and start_job",
-    "args": "arg, arg_count"
+    "args": "arg, arg_count",
+    "time": "std/time",
+    "native": "functions declared with extern"
+  },
+  "modules": {
+    "std/time": [
+      "(time_ms) -> i64, milliseconds since 1970 in UTC",
+      "(time_ns) -> i64, nanoseconds of a clock that never goes back, for differences",
+      "(time_sleep U32_MILLISECONDS) -> void"
+    ],
+    "std/file": [
+      "(file_open PATH MODE) -> i64 handle or -1. MODE \"r\", \"w\" empties, \"a\" appends, \"rw\". All but \"r\" create",
+      "(file_read_into HANDLE DEST) -> i64 bytes, 0 at the end, -1 on failure",
+      "(file_write_all HANDLE DATA) -> bool",
+      "(file_seek HANDLE I64_FROM_START) -> bool",
+      "(file_size HANDLE) -> i64 or -1",
+      "(file_close HANDLE) -> bool",
+      "(file_read_all PATH U8_LIST) -> bool, appends the whole file or nothing",
+      "(file_remove PATH) -> bool",
+      "(file_rename FROM TO) -> bool, replaces TO in one step",
+      "(dir_read_all PATH U8_LIST) -> bool, appends one name per line, folders end with /"
+    ]
   },
   "forms": {
     "let": "(let NAME VALUE) immutable scalar, named value or view. The name _ drops the value. VALUE can be text, (slice BUFFER START END), (arg I), (key DICT I), (word TEXT I) or (part TEXT SEPARATOR I).",
@@ -125,7 +146,8 @@
     "aes_seal": "(aes_seal KEY PLAINTEXT [AAD] PACKET) -> void. Windows CNG AES-256-GCM. Fresh random 12-byte nonce, ciphertext, 16-byte tag. Effect random.",
     "aes_open": "(aes_open KEY PACKET [AAD] PLAINTEXT) -> bool. False and zeroed destination on authentication failure. Trap on provider failure.",
     "flush": "(flush) -> void, force pending stdout bytes to the OS. Effect out.",
-    "import": "(import \"relative.larp\") once per canonical path inside the entry directory. CLI files only.",
+    "import": "(import \"relative.larp\") once per canonical path inside the entry directory. CLI files only. (import \"std/NAME\") adds a module of the compiler, see modules, and works everywhere. Its names with a leading _ and its extern functions are internal, E_FN or E_FIELD.",
+    "extern": "(extern \"LIBRARY.dll\" (NAME [\"SYMBOL\"] ((PARAM TYPE) ...) RESULT) ...) declares functions of a Windows library. TYPE is a scalar, (ro T), (rw T), (text u8) or (text u16) for a text ending with a zero, or (len PARAM), which the call leaves out. null is no buffer. RESULT is a scalar or void, void ignores it. Effect native. A wrong declaration breaks memory safety.",
     "struct": "(struct NAME (FIELD TYPE) ...) declares 1 to 64 fields. TYPE is a scalar or an earlier named type. A value holds at most 1024 scalars.",
     "new": "(new NAME VALUE ...) constructs a struct in field order.",
     "field": "(field STRUCT FIELD) reads a field by name.",
@@ -289,7 +311,8 @@
     "subsystem": "For UI or CNG programs, windows or console.",
     "static_bytes": "Buffer storage plus optional stdout buffer.",
     "output_buffer_bytes": "0 or 8192 for redirected repeated writes.",
-    "backend": "fast, or direct if the build stored the output."
+    "backend": "fast, or direct if the build stored the output.",
+    "libraries": "Reachable functions of system libraries, by library."
   },
   "commands": [
     "larp check FILE [--json] [--max-bytes N] [--max-storage N]",
@@ -323,14 +346,14 @@
       "gentests"
     ],
     "open": "{op, source, [max_bytes], [max_storage], [reply], [run]} -> rev. One document. Limits stay until changed.",
-    "apply": "{op, base, edits, [reply], [run], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME} or {script: \"statements\"}. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request is safe.",
-    "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, fuel, output or storage.",
+    "apply": "{op, base, edits, [reply], [run], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME}, where extern and import go by the text behind them, or {script: \"statements\"}. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request is safe.",
+    "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, native with the library function in call, fuel, output or storage.",
     "diff": "diff:true samples up to 512 inputs for each changed pure function with scalar parameters. same:N agreed on N inputs, which is no proof. Otherwise args is a small input with the old and new result. Callers are listed only if their results changed.",
     "reply": "brief (default for apply) or full",
     "patch": "{op, source} replaces one fn.",
     "errors": "ok:false with diagnostics. The document keeps its last valid state. Unknown fields fail with E_REQUEST."
   },
-  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_LIST list at its limit, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds.",
+  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_LIST list at its limit, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds. E_LIBRARY for a library or function that this system lacks.",
   "example": "(fn sq ((x u64)) u64 (!) (* x x)) (test sq12 (== (sq 12) 144)) (print (sq 12))",
   "windows": {
     "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI.",

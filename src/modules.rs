@@ -1,14 +1,79 @@
-//! Explicit local source imports. Flatten in dependency order, once per canonical path.
+//! Explicit local source imports, flattened in dependency order, once per
+//! canonical path. `(import "std/...")` stays in the text and names a module
+//! of the built-in library, which `program.rs` compiles along.
 use crate::{
     driver::io_error,
     failure,
     json::{Value, json},
-    syntax::{self, Error, Form, Result},
+    syntax::{self, Error, Form, Node, Result, Span},
 };
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+/// The built-in library, in the order in which modules may use each other.
+const LIBRARY: &[(&str, &str)] = &[
+    ("std/time", include_str!("../std/time.larp")),
+    ("std/file", include_str!("../std/file.larp")),
+    #[cfg(test)]
+    ("std/handle", tests::HANDLE),
+];
+
+/// The name of a module that a form imports from the built-in library.
+fn standard<'a>(n: &'a Node) -> Option<(&'a str, Span)> {
+    match n.call() {
+        Ok(("import", [file])) => match &file.form {
+            Form::Text(s) if s.starts_with("std/") && !s.ends_with(".larp") => Some((s, file.span)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The source of a module.
+pub fn text(name: &str) -> &'static str {
+    LIBRARY.iter().find(|m| m.0 == name).map_or("", |m| m.1)
+}
+
+/// The module that defines a function, if the program does not import it.
+pub fn offers(name: &str) -> Option<&'static str> {
+    let head = format!("(fn {name} ");
+    LIBRARY.iter().find(|m| m.1.contains(&head)).map(|m| m.0)
+}
+
+/// The modules that a program uses, each after those that it uses itself.
+pub fn library(nodes: &[Node]) -> Result<Vec<(&'static str, Vec<Node<'static>>)>> {
+    let mut wanted = [false; LIBRARY.len()];
+    let want = |wanted: &mut [bool], nodes: &[Node]| -> Result<()> {
+        let imports = |n: &&Node| matches!(n.call(), Ok(("import", _)));
+        for n in nodes.iter().filter(imports) {
+            let (name, span) = standard(n).ok_or_else(|| {
+                let text = "use a source file to resolve local imports";
+                n.span.err("E_IMPORT", text)
+            })?;
+            let k = LIBRARY.iter().position(|m| m.0 == name).ok_or_else(|| {
+                let all: Vec<_> = LIBRARY.iter().map(|m| m.0).collect();
+                let text = format!("no module '{name}', use {}", all.join(", "));
+                span.err("E_IMPORT", text)
+            })?;
+            wanted[k] = true;
+        }
+        Ok(())
+    };
+    want(&mut wanted, nodes)?;
+    let mut out = Vec::new();
+    for k in (0..LIBRARY.len()).rev().filter(|_| !nodes.is_empty()) {
+        if wanted[k] {
+            let (name, source) = LIBRARY[k];
+            let nodes = syntax::parse(source)?;
+            want(&mut wanted, &nodes)?;
+            out.push((name, crate::expand::expand(&nodes)?.unwrap_or(nodes)));
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// Where each part of the combined source came from.
 #[derive(Default)]
 pub struct Sources {
@@ -95,6 +160,9 @@ impl Loader {
         let k = self.sources.files.len();
         self.sources.files.push((show(path), whole.to_owned()));
         for node in forms {
+            if standard(&node).is_some() {
+                continue;
+            }
             if let Ok(("import", [file])) = node.call() {
                 let Form::Text(s) = &file.form else {
                     return Err(file.span.err("E_IMPORT", "expected a relative .larp path"));
@@ -135,7 +203,7 @@ impl Loader {
             } else if !entry
                 && !matches!(
                     node.call(),
-                    Ok(("fn" | "test" | "struct" | "enum" | "result", _))
+                    Ok(("fn" | "test" | "struct" | "enum" | "result" | "extern", _))
                 )
             {
                 return Err(node
@@ -161,7 +229,7 @@ pub fn expand(file: &str, src: &mut String) -> Result<Option<Sources>> {
         || !src.contains("import")
         || !syntax::parse(src)?
             .iter()
-            .any(|n| matches!(n.call(), Ok(("import", _))))
+            .any(|n| matches!(n.call(), Ok(("import", _))) && standard(n).is_none())
     {
         return Ok(None);
     }
@@ -176,4 +244,44 @@ pub fn expand(file: &str, src: &mut String) -> Result<Option<Sources>> {
     )?;
     *src = loader.output;
     Ok(Some(loader.sources))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{Goal, compile};
+    pub const HANDLE: &str = "(struct Handle (_at u64) (size u64))
+(extern \"kernel32.dll\" (sleep \"Sleep\" ((ms u32)) void))
+(fn _close ((h Handle)) u64 (field h _at))
+(fn handle_open () Handle (sleep 0) (new Handle 7 8))
+(fn handle_at ((h Handle)) u64 (_close h))";
+
+    #[test]
+    fn programs_cannot_reach_what_a_module_keeps_to_itself() {
+        let code = |body: &str| {
+            let source = format!("(import \"std/handle\") {body}");
+            let nodes = syntax::parse(&source).unwrap();
+            let result = compile(&nodes, Goal::Validate, None, None);
+            result.err().map_or("ok", |e| e.code)
+        };
+        for (body, expected) in [
+            ("(print (handle_at (handle_open)))", "ok"),
+            ("(print (field (handle_open) size))", "ok"),
+            ("(buf hs Handle 2) (put hs 0 (handle_open))", "ok"),
+            (
+                "(struct Own (_at u64)) (print (field (new Own 1) _at))",
+                "ok",
+            ),
+            ("(fn _own () u64 1) (print (_own))", "ok"),
+            ("(sleep 0)", "E_FN"),
+            ("(print (_close (handle_open)))", "E_FN"),
+            ("(print (handle_at (new Handle 1 2)))", "E_FIELD"),
+            ("(print (field (handle_open) _at))", "E_FIELD"),
+            ("(var h (handle_open)) (set (field h _at) 1)", "E_FIELD"),
+            ("(buf hs Handle 2) (put hs 0 _at 1)", "E_FIELD"),
+            ("(buf hs Handle 2) (print (get hs 0 _at))", "E_FIELD"),
+        ] {
+            assert_eq!(code(body), expected, "{body}");
+        }
+    }
 }

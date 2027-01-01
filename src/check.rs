@@ -105,6 +105,13 @@ pub fn check(
     instances: &Instances,
 ) -> Result<Body> {
     let f = &functions[index];
+    if f.native.is_some() {
+        return Ok(Body {
+            effects: f.allow.unwrap_or(0),
+            uses: SYSTEM,
+            ..Body::default()
+        });
+    }
     let mut c = Check {
         records,
         functions,
@@ -610,10 +617,27 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
+    /// Only modules can use what a module keeps to itself. Otherwise a program
+    /// could call the system without the effect `native`.
+    fn reach(&self, target: usize, span: Span) -> Result<()> {
+        let f = &self.functions[target];
+        match f.module {
+            Some(m) if self.outside() && (f.native.is_some() || f.name.starts_with('_')) => {
+                Err(span.err("E_FN", format!("'{}' is internal to {m}", f.name)))
+            }
+            _ => Ok(()),
+        }
+    }
+    /// Whether the function belongs to the program, not to a module.
+    fn outside(&self) -> bool {
+        self.functions[self.index].module.is_none()
+    }
+
     fn worker(&mut self, name: &Node) -> Result<()> {
         let Some(&target) = self.symbols.get(name.name()?) else {
             return Err(name.span.err("E_FN", "unknown worker function"));
         };
+        self.reach(target, name.span)?;
         let f = &self.functions[target];
         let one = matches!(f.params.as_slice(), [p] if p.ty == U64 && p.mode == Mode::Value);
         if f.ret != U64 || !one {
@@ -635,8 +659,12 @@ impl<'a> Check<'a> {
 
     fn call(&mut self, op: &str, args: &'a [Node<'a>], span: Span) -> Result<Ty> {
         let Some(&j) = self.symbols.get(op) else {
-            return Err(span.err("E_FN", format!("unknown function '{op}'")));
+            let add = crate::modules::offers(op)
+                .map(|m| format!(", add (import \"{m}\")"))
+                .unwrap_or_default();
+            return Err(span.err("E_FN", format!("unknown function '{op}'{add}")));
         };
+        self.reach(j, span)?;
         if op == "main" {
             return Err(span.err("E_MAIN", "main cannot be called"));
         }
@@ -659,6 +687,9 @@ impl<'a> Check<'a> {
         let order = (0..args.len()).filter(|i| !bare(i));
         for i in order.chain((0..args.len()).filter(bare)) {
             let (p, a) = (&f.params[i], &args[i]);
+            if self.constant(f, i, a)? {
+                continue;
+            }
             let ty = resolve(p.ty, &binds);
             let open = matches!(ty, Ty::Any(_));
             let found = if p.mode == Mode::Value {
@@ -705,6 +736,25 @@ impl<'a> Check<'a> {
             worker: false,
         });
         Ok(ret)
+    }
+
+    /// Whether an argument of a library function is `null` or a literal that
+    /// the compiler ends with a zero.
+    fn constant(&self, f: &Function, i: usize, a: &Node) -> Result<bool> {
+        let Some(native) = &f.native else {
+            return Ok(false);
+        };
+        let text = native.args.contains(&Pass::Text(i));
+        match &a.form {
+            Form::Atom("null") if f.params[i].mode != Mode::Value => {
+                Ok(self.lookup("null").is_none())
+            }
+            Form::Text(s) if text && s.contains('\0') => {
+                Err(a.span.err("E_TYPE", "a zero would end this text too early"))
+            }
+            Form::Text(_) => Ok(text),
+            _ => Ok(false),
+        }
     }
 
     /// The place of an instance, which may be a new one behind all functions.

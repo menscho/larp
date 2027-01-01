@@ -116,16 +116,24 @@ fn text<'a>(req: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| bad(format!("{name} must be a string")))
 }
 
-// Definitions live in three namespaces. The script is everything else.
+// Definitions live in four namespaces. The script is everything else.
 #[derive(PartialEq, Clone, Copy)]
 enum Class {
     Type,
+    /// A library with its functions, or an imported module.
+    Library,
     Fn,
     Test,
 }
 fn definition<'a>(n: &'a Node) -> Option<(Class, &'a str)> {
     let (op, args) = n.call().ok()?;
     let class = match op {
+        "extern" | "import" => {
+            return match &args.first()?.form {
+                syntax::Form::Text(s) => Some((Class::Library, s)),
+                _ => None,
+            };
+        }
         "struct" | "enum" | "result" => Class::Type,
         "fn" => Class::Fn,
         "test" => Class::Test,
@@ -158,7 +166,7 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
     let body = script.first().map_or(end, |run| run.0);
     let first = defs
         .iter()
-        .find(|((class, _), _)| *class != Class::Type)
+        .find(|((class, _), _)| matches!(class, Class::Fn | Class::Test))
         .map_or(body, |(_, span)| span.start.min(body));
     let mut changes: Vec<(u32, u32, String)> = Vec::new();
     let mut seen: Vec<(Class, String)> = Vec::new();
@@ -189,14 +197,15 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
                 }
                 for n in &forms {
                     let (class, name) = definition(n).ok_or_else(|| {
-                        bad("put takes fn, test, struct, enum or result definitions")
+                        bad("put takes fn, test, struct, enum, result, extern or import")
                     })?;
                     claim(class, name)?;
                     let text = &value[n.span.start as usize..n.span.end as usize];
                     match defs.iter().find(|(d, _)| *d == (class, name)) {
                         Some((_, span)) => changes.push((span.start, span.end, text.to_owned())),
                         None => {
-                            let at = if class == Class::Type { first } else { body };
+                            let head = matches!(class, Class::Type | Class::Library);
+                            let at = if head { first } else { body };
                             let lead = if at == end && !source.is_empty() && !source.ends_with('\n')
                             {
                                 "\n"
@@ -325,6 +334,7 @@ impl Run {
                 r["exit"] = json!(code as u32);
             }
             eval::End::Fuel => r["status"] = json!("fuel"),
+            eval::End::Native(_) => r["status"] = json!("native"),
             eval::End::Output => r["status"] = json!("output"),
             eval::End::Storage => r["status"] = json!("storage"),
         }
@@ -380,10 +390,14 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
             ));
         }
         out = match p.module.unwrap() {
-            Ok(m) => run.report(
-                &eval::run(&m, m.entry, &run.stdin, &run.args, &run.limits),
-                source,
-            ),
+            Ok(m) => {
+                let o = eval::run(&m, m.entry, &run.stdin, &run.args, &run.limits);
+                let mut r = run.report(&o, source);
+                if let eval::End::Native(k) = o.end {
+                    r["call"] = json!(m.natives[k as usize].parts().1);
+                }
+                r
+            }
             Err(u) => json!({"status":"declined","op":u.op,"at":u.at}),
         };
     }
@@ -406,6 +420,7 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
                             r["status"] = match o.end {
                                 eval::End::Exit(code) => json!(format!("exit({code})")),
                                 eval::End::Fuel => json!("fuel"),
+                                eval::End::Native(_) => json!("native"),
                                 eval::End::Output => json!("output"),
                                 eval::End::Storage => json!("storage"),
                             }
@@ -499,7 +514,7 @@ fn delta(old: &[Fact], new: &[Fact]) -> Value {
     let before: crate::memory::HashMap<_, _> =
         old.iter().map(|f| ((f.test, f.name.as_str()), f)).collect();
     let mut effects = Map::new();
-    for f in new {
+    for f in new.iter().filter(|f| !f.foreign) {
         let past = before
             .get(&(f.test, f.name.as_str()))
             .map_or(0, |f| f.effects);
@@ -510,7 +525,13 @@ fn delta(old: &[Fact], new: &[Fact]) -> Value {
     if !effects.is_empty() {
         r["effects"] = Value::Object(effects);
     }
-    let bytes = |facts: &[Fact]| facts.iter().map(|f| f.buffers).sum::<u64>();
+    let bytes = |facts: &[Fact]| {
+        facts
+            .iter()
+            .filter(|f| !f.foreign)
+            .map(|f| f.buffers)
+            .sum::<u64>()
+    };
     if bytes(old) != bytes(new) {
         r["buffer_bytes"] = json!(bytes(new));
     }
@@ -533,7 +554,7 @@ fn open(doc: &mut Document, req: &Value) -> Result<Value> {
     let mut r = if brief {
         let p = program::compile(&forms, Goal::Facts, budget, storage)?;
         next.facts = p.facts;
-        json!({"functions":next.facts.len()})
+        json!({"functions":next.facts.iter().filter(|f| !f.foreign).count()})
     } else {
         compiled(&forms, &mut next, None)?
     };
@@ -578,9 +599,8 @@ fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
         ));
     };
     let name = id.name()?;
-    let (_, defs) = crate::records::Records::parse(&old)?;
-    let (index, prior) = defs
-        .iter()
+    let defs = |n: &&Node| matches!(n.call(), Ok(("fn" | "test", _)));
+    let (index, prior) = (old.iter().filter(defs))
         .enumerate()
         .find(|(_, n)| matches!(n.call(),Ok(("fn",[a,..])) if a.is(name)))
         .ok_or_else(|| bad("open a program containing this function first"))?;

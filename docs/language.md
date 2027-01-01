@@ -2,7 +2,7 @@
 
 Start with the [one-page card](card.md). Read [Using Larp](guide.md) for modules, named types, UTF-8, JSON, application services, workers, advanced UI, agent editing and cross-compilation.
 
-The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
+The compiler reads UTF-8 with an optional BOM. Every form is an atom, a JSON string or a parenthesized sequence. A semicolon starts a line comment. Whitespace separates adjacent atoms. Names use ASCII letters, digits and underscore, start with a letter or underscore, and occupy at most 128 bytes. Names are case sensitive. `true` and `false` are reserved. Functions have their own namespace. Types and the words `struct`, `enum`, `result`, `import`, `extern`, `fn`, `test`, `let`, `var`, `set`, `buf`, `get`, `put`, `len`, `if`, `do`, `for`, `while`, `break`, `continue`, `assert`, `read`, `write`, `print`, `and`, `or`, `not`, `min`, `max` and `slice` are reserved. A function of the program wins over any other built-in name.
 
 ## Short programs
 
@@ -47,7 +47,7 @@ One uppercase letter that is no declared type stands for any type in a signature
 
 Each call decides the types from its arguments, in order. Bare numbers come last, so `(most 3 x)` uses the type of `x`. If all are bare, the first one counts as `u64`, `i64` or `f64` as usual. Inside the function the letter is a type name like any other, as in `(T 0)`, `(buf b T 9)` or `(list xs T)`. The result can only use a letter that a parameter uses too. The compiler makes and checks one copy for every combination of types in use, reports it as `most:f64` and adds the types to its errors. It does not check a generic function that nothing calls. A program can have 1,024 copies. Worker functions cannot be generic.
 
-The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault` and `task` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
+The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault`, `task`, `time` and `native` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
 
 A test has no parameters, permits no external effects and returns `bool`. Tests are compiled into a separate executable in source order. False, a trap or an abnormal exit stops the run. The normal executable excludes tests and definitions reachable only through tests.
 
@@ -349,6 +349,92 @@ A window needs a literal title and one or more controls. Each control takes a un
 - `(show id value)` accepts a text literal, integer or Boolean. `(show_hex id bytes)` displays up to 128 bytes. Both target a label, output or button. `(read_text input dst)` writes UTF-8 to a writable byte buffer without a terminator, and returns the byte count as `u64`. Use `(slice dst 0 n)`. Empty input yields zero. Insufficient capacity traps with `R_BOUNDS`.
 - Text literals for controls are limited to 1,024 UTF-16 code units, with no NUL or leading U+FFFF. Input is limited to 1,024 UTF-16 units. A 3,072-byte buffer accommodates any valid text of that size. The [fingerprint example](../examples/fingerprint.larp) handles Unicode. The edit control retains its own copy.
 - The [event loop](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage) blocks when idle and uses [dialog keyboard navigation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-isdialogmessagew). All actions run on the same thread. Long computations can block input. A basic window runs alone. Use the 0.5 windows group for multiple simultaneous dialogs. `break` and `continue` cannot target loops outside the handler. GUI failures trap with `R_UI`. A GUI-only process can lack a standard error handle.
+
+## Libraries
+
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. They work on Windows only so far.
+
+A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
+
+### Time
+
+```larp
+(import "std/time")
+(let start (time_ns))
+(time_sleep 20)
+(print (> (- (time_ns) start) 10000000))
+```
+
+- `(time_ms)` is the number of milliseconds since 1970 in UTC, as `i64`.
+- `(time_ns)` reads a clock in nanoseconds that never goes back, as `i64`. Only the difference of two readings means something.
+- `(time_sleep ms)` waits for at least so many milliseconds, given as `u32`.
+
+All three have the effect `time`.
+
+### Files
+
+```larp
+(import "std/file")
+(let log (file_open "log.txt" "a"))
+(if (== log -1) (exit 1))
+(assert (file_write_all log "started\n"))
+(assert (file_close log))
+(list text u8)
+(assert (file_read_all "log.txt" text))
+(write text)
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(file_open path mode)` | A handle as `i64`, or -1. The mode `"r"` reads, `"w"` writes an empty or emptied file, `"a"` adds to the end, `"rw"` reads and writes. All but `"r"` create the file |
+| `(file_read_into h dst)` | Read the next bytes. Returns how many as `i64`, 0 at the end, -1 on failure |
+| `(file_write_all h data)` | Write everything, or return `false` |
+| `(file_seek h at)` | Continue at this byte, counted from the start as `i64` |
+| `(file_size h)` | The length in bytes as `i64`, or -1 |
+| `(file_close h)` | Close the handle. Its number can then stand for another file |
+| `(file_read_all path xs)` | Append a whole file to a `u8` list. On failure the list keeps its length |
+| `(file_remove path)` | Remove a file |
+| `(file_rename from to)` | Rename a file and replace an existing one in one step |
+| `(dir_read_all path xs)` | Append the names in a folder to a `u8` list, one per line, those of folders with a `/` at the end |
+
+Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
+
+### Functions of the system
+
+`extern` declares functions of a library that the system loads with the program. Each declaration has the shape of `fn` without a body. This works on Windows only so far.
+
+```larp
+(extern "kernel32.dll"
+  (GetTickCount64 () u64)
+  (beep "MessageBeep" ((kind u32)) bool))
+(extern "winsqlite3.dll"
+  (sqlite3_open ((path (text u8)) (db (rw i64))) i32)
+  (sqlite3_prepare_v2
+    ((db i64) (sql (ro u8)) (n (len sql)) (query (rw i64)) (rest (rw i64))) i32))
+(buf db i64 1)
+(buf query i64 1)
+(assert (== (sqlite3_open ":memory:" db) 0))
+(assert (== (sqlite3_prepare_v2 (get db 0) "select 1" query null) 0))
+```
+
+A text after the name is the name in the library, if it differs. The name of a library is a plain file name.
+
+| Parameter | What the library gets |
+| --- | --- |
+| a number or `bool` | the value, in the registers and stack slots of the Windows x64 convention |
+| `(ro T)`, `(rw T)` | the address of the first element, for a buffer, list, slice, or text as `(ro u8)` |
+| `(text u8)`, `(text u16)` | the address of a text that ends with a zero |
+| `(len PARAM)` | the number of elements of another parameter. The caller does not write it, so it is always right |
+
+A literal for `(text u16)` becomes UTF-16, and the compiler adds the zero to every literal for `(text T)`. A buffer must have a zero as its last element, or the call traps with `R_BOUNDS`. `null` stands for no buffer and has the length 0. Handles and addresses from a library are `i64`. Structs have the layout of C, so `(rw T)` accepts a declared struct of numbers. A library cannot write to `bool` and enum values, because it could store something that they do not have.
+
+The result is a number, `bool` or `void`. `bool` means the 32-bit `BOOL` of Windows, any value but zero is true. Declare `u8` for a function that returns a single byte. Declare `void` to ignore a result.
+
+**A wrong declaration breaks the safety of the program.** The compiler cannot see what a library does with an address. Check the number, the order and the width of the parameters against its documentation. A library must not keep an address after the call unless the buffer stays in use later in the source, since buffers share storage. Functions with a variable number of arguments only work with integers and addresses. Callbacks are not possible.
+
+Every call has the effect `native`, so a function with `(! in out)` cannot reach one. A program without `native` in its report uses only checked code and the modules of the compiler. `check --json` lists each reachable library with its functions under `libraries`.
+
+`check`, `build` and `run` report `E_LIBRARY` if a library of the system lacks a declared function. `run` also looks beside the source file for a library and fails before the program starts if there is none. The file from `build` uses the search order of Windows, which starts beside the program. The evaluator, `larp eval` and `serve` stop at the first call and name the function.
 
 ## Streams and diagnostics
 

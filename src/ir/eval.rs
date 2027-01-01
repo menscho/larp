@@ -23,6 +23,8 @@ pub enum End {
     /// The program returned or trapped with this status.
     Exit(i32),
     Fuel,
+    /// The program needs this function of a library.
+    Native(u32),
     Output,
     #[default]
     Storage,
@@ -365,6 +367,9 @@ impl<'a> Machine<'a> {
                 Op::Host {
                     h: Host::Sys(_), ..
                 } => break End::Fuel,
+                Op::Host {
+                    h: Host::Native(k), ..
+                } => break End::Native(*k),
                 Op::Host { h, args, d } => {
                     let mut a = [0; 4];
                     for (x, s) in a.iter_mut().zip(args.iter()) {
@@ -560,7 +565,7 @@ impl<'a> Machine<'a> {
                 work = a[1];
                 self.put(1, text.as_bytes());
             }
-            Host::Sys(_) => unreachable!(),
+            Host::Sys(_) | Host::Native(_) => unreachable!(),
             Host::Flush => {}
             Host::Vector(_) => unreachable!("native loop kernel"),
         }

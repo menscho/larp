@@ -343,6 +343,15 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
+    /// Programs cannot touch the fields of a module's type that start with an
+    /// underscore, so they cannot forge a handle.
+    fn visible(&self, of: Ty, field: &(String, Ty), span: Span) -> Result<()> {
+        if field.0.starts_with('_') && self.records.imported(of) && self.outside() {
+            let text = format!("field '{}' is internal to its module", field.0);
+            return Err(span.err("E_FIELD", text));
+        }
+        Ok(())
+    }
     pub(super) fn field(&self, of: Ty, key: &Node) -> Result<Ty> {
         let Some(Shape::Struct(fields)) = self.records.shape(of) else {
             return Err(key.span.err("E_TYPE", "only a struct has fields"));
@@ -354,6 +363,7 @@ impl<'a> Check<'a> {
             key.span
                 .err("E_NAME", format!("unknown field '{id}', expected {known}"))
         })?;
+        self.visible(of, found, key.span)?;
         Ok(found.1)
     }
     pub(super) fn record(&mut self, op: &str, args: &'a [Node<'a>], span: Span) -> Result<Ty> {
@@ -374,8 +384,9 @@ impl<'a> Check<'a> {
                     let text = format!("expected {} values, one per field: {known}", fields.len());
                     return Err(span.err("E_ARITY", text));
                 }
-                for (v, (_, ty)) in values.iter().zip(fields) {
-                    self.typed(v, *ty)?;
+                for (v, field) in values.iter().zip(fields) {
+                    self.visible(ty, field, span)?;
+                    self.typed(v, field.1)?;
                 }
                 Ok(ty)
             }

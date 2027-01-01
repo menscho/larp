@@ -152,6 +152,8 @@ pub enum Host {
     /// Native-only loop kernel, introduced after evaluation and checking.
     Vector(&'static str),
     Sys(build::system::Sys),
+    /// A function of a library, by its place in `Module::natives`.
+    Native(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -305,6 +307,23 @@ pub struct Func {
     pub group: u32,
 }
 
+/// A function that the loader finds in a library.
+#[derive(Clone)]
+pub struct Native {
+    /// `__imp_LIBRARY!NAME`, as the linker expects it.
+    pub symbol: String,
+    /// Which of the first four arguments are floats, and whether the result is.
+    pub floats: u32,
+    pub float: bool,
+    /// Where the program declares it, if it does.
+    pub at: Option<u32>,
+}
+impl Native {
+    pub fn parts(&self) -> (&str, &str) {
+        self.symbol[6..].split_once('!').unwrap()
+    }
+}
+
 /// Equal regions of growing memory at `start`, each `1 << shift` bytes.
 /// Elements never move, and only the pages in use are resident.
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +353,7 @@ pub struct Module {
     /// for its address.
     pub areas: Vec<Area>,
     pub traps: Vec<String>,
+    pub natives: Vec<Native>,
 }
 impl Module {
     /// Bytes of address space to reserve.

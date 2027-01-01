@@ -204,7 +204,11 @@ pub fn build<'a>(
         index: 0,
     };
     for (i, live) in live.iter().enumerate() {
-        let f = match (*live).then(|| b.function(i)) {
+        let declared = functions[i].native.is_some();
+        if *live && declared {
+            b.declared(i);
+        }
+        let f = match (*live && !declared).then(|| b.function(i)) {
             Some(Err(_)) if goal == Goal::Probe => b.stub(i),
             Some(f) => f?,
             None => Func::default(),
@@ -250,7 +254,10 @@ impl<'a> Builder<'a> {
         self.labels[l as usize] = self.ops.len() as u32;
     }
     fn trap(&mut self, code: &str, at: u32) -> u32 {
-        let text = format!("{code}@{at}");
+        let text = match self.functions[self.index].module {
+            Some(m) => format!("{code}@{m}:{at}"),
+            None => format!("{code}@{at}"),
+        };
         self.fault(text)
     }
     fn fault(&mut self, text: String) -> u32 {
@@ -1875,8 +1882,100 @@ impl<'a> Builder<'a> {
         Src::R(d)
     }
 
+    /// The place of a library function in `Module::natives`.
+    fn declared(&mut self, j: usize) -> u32 {
+        let f = &self.functions[j];
+        let native = f.native.as_ref().unwrap();
+        let float = |p: &Pass| match p {
+            Pass::Plain(k) => f.params[*k].mode == Mode::Value && f.params[*k].ty.float(),
+            _ => false,
+        };
+        let args = native.args.iter().take(4).enumerate();
+        let new = super::Native {
+            symbol: format!("__imp_{}!{}", native.library, native.symbol),
+            floats: args.map(|(i, p)| u32::from(float(p)) << i).sum(),
+            float: f.ret.float(),
+            at: f.module.is_none().then_some(f.span.start),
+        };
+        // Two declarations can give one function different types.
+        let all = &mut self.m.natives;
+        let same = |n: &super::Native| {
+            (&n.symbol, n.floats, n.float) == (&new.symbol, new.floats, new.float)
+        };
+        let k = all.iter().position(same).unwrap_or(all.len());
+        if k == all.len() {
+            all.push(new);
+        }
+        k as u32
+    }
+
+    /// Call a function of a library.
+    fn native(&mut self, j: usize, args: &'a [Node<'a>]) -> R<Val> {
+        let f = &self.functions[j];
+        let native = f.native.as_ref().unwrap();
+        let null = |a: &Node| a.is("null") && self.lookup("null").is_none();
+        let empty: Vec<_> = args.iter().map(null).collect();
+        let mut given = Vec::new();
+        for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
+            let text = native.args.contains(&Pass::Text(i));
+            given.push(match &a.form {
+                _ if p.mode == Mode::Value => {
+                    let v = self.typed(a, p.ty)?;
+                    (self.pin(v, &args[i + 1..]).one, Src::K(1))
+                }
+                _ if empty[i] => (Src::K(0), Src::K(0)),
+                Form::Text(s) if text && p.ty == Ty::U(16) => {
+                    (self.wide(s), Src::K(s.encode_utf16().count() as u64))
+                }
+                Form::Text(s) if text => (self.cstr(s), Src::K(s.len() as u64)),
+                _ => {
+                    let b = self.buffer(a)?;
+                    if text {
+                        let at = a.span.start;
+                        self.guard(Bin::Ne, U64, b.len, Src::K(0), "R_BOUNDS", at);
+                        let last = self.bin(Bin::Sub, U64, b.len, Src::K(1));
+                        let end = self.load(p.ty, b.base, last);
+                        self.guard(Bin::Eq, p.ty, end, Src::K(0), "R_BOUNDS", at);
+                    }
+                    (b.base, b.len)
+                }
+            });
+        }
+        let pass = |p: &Pass| match *p {
+            Pass::Plain(k) | Pass::Text(k) => given[k].0,
+            Pass::Len(k) => given[k].1,
+        };
+        let out: Vec<_> = native.args.iter().map(pass).collect();
+        let h = Host::Native(self.declared(j));
+        Ok(match f.ret {
+            Ty::Unit => {
+                self.host(h, &out, []);
+                Val::unit()
+            }
+            ty if ty.float() || ty.bits() == 64 => {
+                let [v] = self.host(h, &out, [ty]);
+                Val::new(ty, v)
+            }
+            // The library leaves the rest of the register undefined. Windows
+            // returns truth as a whole i32.
+            ty => {
+                let [v] = self.host(h, &out, [I64]);
+                let v = if ty == Ty::Bool {
+                    let whole = self.convert(I64, I32, v);
+                    self.bin(Bin::Ne, I32, whole, Src::K(0))
+                } else {
+                    self.convert(I64, ty, v)
+                };
+                Val::new(ty, v)
+            }
+        })
+    }
+
     fn call(&mut self, j: usize, args: &'a [Node<'a>], at: u32) -> R<Val> {
         let f = &self.functions[j];
+        if f.native.is_some() {
+            return self.native(j, args);
+        }
         let mut out = Vec::new();
         for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
             match p.mode {

@@ -41,7 +41,7 @@
     },
     {
       "name": "keyword.control.larp",
-      "match": "(?<=[(\\s])(?:if|cond|else|for|for_u64|while|do|continue|break|return|exit|let|var|buf|dict|set|assert|import|window|app|windows|row|column|on|label|button|input|output)\\b"
+      "match": "(?<=[(\\s])(?:if|cond|else|for|for_u64|while|do|continue|break|return|exit|let|var|buf|dict|set|assert|import|extern|window|app|windows|row|column|on|label|button|input|output)\\b"
     },
     {
       "name": "support.function.larp",

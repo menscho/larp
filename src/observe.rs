@@ -387,6 +387,7 @@ pub fn diff(old: &[Node], new: &[Node], names: Option<&[String]>) -> Result<Valu
     let mut queue = Vec::new();
     for (i, f) in new.p.facts.iter().enumerate() {
         if f.test
+            || f.foreign
             || f.name == "main"
             || names.is_some_and(|n| !n.iter().any(|n| n == source(&f.name)))
         {
@@ -401,7 +402,8 @@ pub fn diff(old: &[Node], new: &[Node], names: Option<&[String]>) -> Result<Valu
         queue.push(i);
     }
     if names.is_none() {
-        for f in old.p.facts.iter().filter(|f| !f.test && f.name != "main") {
+        let own = |f: &&program::Fact| !f.test && !f.foreign && f.name != "main";
+        for f in old.p.facts.iter().filter(own) {
             if new.find(&f.name).is_none() {
                 out.insert(f.name.clone(), json!({"skipped":"removed"}));
             }

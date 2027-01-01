@@ -70,7 +70,7 @@ pub(super) struct Generator<'a, A> {
     pub(super) traps: Vec<(u64, u64)>,
     pub(super) consts: Vec<u8>,
     pub(super) seen: HashMap<u64, u32>,
-    pub(super) symbols: Vec<&'static str>,
+    pub(super) symbols: Vec<&'a str>,
     pub(super) popcnt: bool,
 }
 
@@ -374,6 +374,7 @@ impl Host {
             Host::Flush => "host_flush",
             Host::Vector(name) => name,
             Host::Sys(s) => s.symbol(),
+            Host::Native(_) => unreachable!("only for Windows"),
         };
         (name, extra)
     }
@@ -429,8 +430,8 @@ impl<'a, A: Default> Generator<'a, A> {
         }
     }
 }
-impl<A> Generator<'_, A> {
-    pub fn symbol(&mut self, name: &'static str) -> u32 {
+impl<'a, A> Generator<'a, A> {
+    pub fn symbol(&mut self, name: &'a str) -> u32 {
         let at = self
             .symbols
             .iter()
@@ -766,7 +767,7 @@ impl Registers {
             .iter()
             .filter_map(|op| match op {
                 Op::Host {
-                    h: Host::Sys(_),
+                    h: Host::Sys(_) | Host::Native(_),
                     args,
                     ..
                 } => Some(args.len().saturating_sub(4)),
@@ -1145,7 +1146,7 @@ pub(super) fn object<'a>(
     consts: Vec<u8>,
     texts: Vec<u8>,
     area: u32,
-    symbols: Vec<&'static str>,
+    symbols: Vec<&'a str>,
 ) -> crate::link::Object<'a> {
     use crate::link::{self, Object, Section, Symbol};
     let mut object = Object::default();

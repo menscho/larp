@@ -1,0 +1,25 @@
+; Clocks and waiting.
+(extern "kernel32.dll" time
+  (_time_file "GetSystemTimePreciseAsFileTime" ((out (rw i64))) void)
+  (_time_count "QueryPerformanceCounter" ((out (rw i64))) bool)
+  (_time_rate "QueryPerformanceFrequency" ((out (rw i64))) bool)
+  (_time_sleep "Sleep" ((ms u32)) void))
+
+; Milliseconds since 1970 in UTC.
+(fn time_ms () i64
+  (buf t i64 1)
+  (_time_file t)
+  (- (/ (get t 0) 10000) 11644473600000))
+
+; Nanoseconds of a clock that never goes back. Only differences mean something.
+(fn time_ns () i64
+  (buf t i64 2)
+  (let _ (_time_count (slice t 0 1)))
+  (let _ (_time_rate (slice t 1 2)))
+  (let n (get t 0))
+  (let rate (get t 1))
+  (+ (* (/ n rate) 1000000000) (/ (* (% n rate) 1000000000) rate)))
+
+; Let other programs run for so many milliseconds.
+(fn time_sleep ((ms u32)) void
+  (_time_sleep ms))
