@@ -564,19 +564,20 @@ Without a stated result they return `bool` or nothing. All have the effect `fs`.
 (print name " " (unwrap (json_i64 text ns (json_item ns years 1))))
 ```
 
-`json_parse` turns a text into a flat list of `Json` nodes, and node 0 is the whole value. The `kind` of a node is the first byte of its text, `'{' '[' '"' 't' 'f' 'n'`, or `'0'` for every number. The fields `start` and `end` are its place in the text. The content follows its node, in an object each name before its value, and `next` is the first node after all of it.
+`json_parse` turns a text into a flat list of `Json` nodes, and node 0 is the whole value. The `kind` of a node is the first byte of its text, `'{' '[' '"' 't' 'f' 'n'`, or `'0'` for every number. The fields `start` and `end` are its place in the text. The content follows its node, in an object each name before its value, and `next` is the first node after all of it. All three positions are `u32`, so a node takes 16 bytes and a text may have up to 4 GiB.
 
 | Form | Meaning |
 | --- | --- |
-| `(json_parse text nodes)` | Fill the list. `false` if the text is not valid JSON in UTF-8 |
+| `(json_parse text nodes)` | Fill the list. `false` if the text is not valid JSON in UTF-8 or is longer than 4 GiB |
 | `(json_find text nodes i name)` | The node of a value in object `i`, or `(len nodes)`. The last one counts if a name occurs twice |
 | `(json_item nodes i k)` | The node of value `k` in array `i`, or `(len nodes)` |
+| `(json_next nodes i)` | The node after all of `i`, or `(len nodes)`. For a name it is its value |
 | `(json_count nodes i)` | The number of values in an object or array |
 | `(json_i64 text nodes i)`, `(json_f64 text nodes i)` | A number, as the results `JsonI64` and `JsonF64`. An error if it does not fit or the node is none |
 | `(json_text text nodes i xs)` | Append a decoded text to a `u8` list. `false` if the node is none |
 | `(json_append xs text)` | Append a text in quotes as JSON. Everything else in an answer is ordinary `append` |
 
-Every function accepts `(len nodes)` as a node that does not exist, so calls can be nested and checked once. This module has no effects and works on every target.
+Every function accepts `(len nodes)` as a node that does not exist, so calls can be nested and checked once. `json_item` walks from the start of an array, so use `json_next` in a loop to visit many values. This module has no effects and works on every target.
 
 ### Functions of the system
 

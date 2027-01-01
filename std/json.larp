@@ -1,7 +1,8 @@
 ; JSON as a flat list of nodes. Node 0 is the whole value. The content of an
 ; object or array follows its node, in an object each name before its value.
-; The kind is the first byte of the text, or '0' for all numbers.
-(struct Json (kind u8) (start u64) (end u64) (next u64))
+; The kind is the first byte of the text, or '0' for all numbers. Positions
+; up to 4 GiB fit into 32 bits, which keeps a node at 16 bytes.
+(struct Json (kind u8) (start u32) (end u32) (next u32))
 (result JsonI64 i64)
 (result JsonF64 f64)
 
@@ -82,6 +83,7 @@
 ; Replace the nodes by those of the text. Returns whether it is valid JSON.
 (fn json_parse ((text (ro u8)) (to (list Json))) bool
   (clear to)
+  (if (> (len text) 0xffffffff) (return false))
   (if (not (utf8_valid text)) (return false))
   (let n (len text))
   (var at 0)
@@ -101,9 +103,9 @@
           (do
             (+= at 1)
             (let node (- open 1))
-            (set open (get to node next))
-            (put to node next (len to))
-            (put to node end at)
+            (set open (u64 (get to node next)))
+            (put to node next (u32 (len to)))
+            (put to node end (u32 at))
             (set fresh false)
             (continue)))
         (if (not fresh)
@@ -115,7 +117,7 @@
             (if (or (== at n) (!= (get text at) '"')) (return false))
             (let end (_json_token text at))
             (if (== end 0) (return false))
-            (push to (new Json '"' at end (+ (len to) 1)))
+            (push to (new Json '"' (u32 at) (u32 end) (u32 (+ (len to) 1))))
             (set at (_json_skip text end))
             (if (or (== at n) (!= (get text at) ':')) (return false))
             (set at (_json_skip text (+ at 1)))))
@@ -123,14 +125,14 @@
     (let c (get text at))
     (if (or (== c '{') (== c '['))
       (do
-        (push to (new Json c at 0 open))
+        (push to (new Json c (u32 at) 0 (u32 open)))
         (set open (len to))
         (set fresh true)
         (+= at 1))
       (do
         (let end (_json_token text at))
         (if (== end 0) (return false))
-        (push to (new Json (if (or (== c '-') (<= (- c '0') 9)) '0' c) at end (+ (len to) 1)))
+        (push to (new Json (if (or (== c '-') (<= (- c '0') 9)) '0' c) (u32 at) (u32 end) (u32 (+ (len to) 1))))
         (set fresh false)
         (set at end))))
   false)
@@ -189,50 +191,56 @@
 (fn json_find ((text (ro u8)) (nodes (ro Json)) (object u64) (name (ro u8))) u64
   (var found (len nodes))
   (if (or (>= object (len nodes)) (!= (get nodes object kind) '{')) (return found))
-  (let end (get nodes object next))
+  (let end (u64 (get nodes object next)))
   (var i (+ object 1))
   (while (< i end)
-    (if (_json_same (slice text (get nodes i start) (get nodes i end)) name) (set found (+ i 1)))
-    (set i (get nodes (+ i 1) next)))
+    (if (_json_same (slice text (u64 (get nodes i start)) (u64 (get nodes i end))) name) (set found (+ i 1)))
+    (set i (u64 (get nodes (+ i 1) next))))
   found)
 
 ; The value at a position in an array, or the number of nodes.
 (fn json_item ((nodes (ro Json)) (array u64) (k u64)) u64
   (if (or (>= array (len nodes)) (!= (get nodes array kind) '[')) (return (len nodes)))
-  (let end (get nodes array next))
+  (let end (u64 (get nodes array next)))
   (var i (+ array 1))
   (var left k)
   (while (and (< i end) (> left 0))
-    (set i (get nodes i next))
+    (set i (u64 (get nodes i next)))
     (-= left 1))
   (if (< i end) i (len nodes)))
+
+; The node after all of i, or (len nodes) when i is not a node. Siblings follow
+; each other this way, so a loop steps over them without counting from the start.
+(fn json_next ((nodes (ro Json)) (i u64)) u64
+  (if (>= i (len nodes)) (return (len nodes)))
+  (u64 (get nodes i next)))
 
 ; The number of values in an object or array, 0 for everything else.
 (fn json_count ((nodes (ro Json)) (i u64)) u64
   (if (>= i (len nodes)) (return 0))
   (let kind (get nodes i kind))
   (if (and (!= kind '{') (!= kind '[')) (return 0))
-  (let end (get nodes i next))
+  (let end (u64 (get nodes i next)))
   (var k (+ i 1))
   (var n 0)
   (while (< k end)
     (if (== kind '{') (+= k 1))
-    (set k (get nodes k next))
+    (set k (u64 (get nodes k next)))
     (+= n 1))
   n)
 
 (fn json_i64 ((text (ro u8)) (nodes (ro Json)) (i u64)) JsonI64
   (if (or (>= i (len nodes)) (!= (get nodes i kind) '0')) (return (err JsonI64 1)))
-  (parse JsonI64 (slice text (get nodes i start) (get nodes i end))))
+  (parse JsonI64 (slice text (u64 (get nodes i start)) (u64 (get nodes i end)))))
 
 (fn json_f64 ((text (ro u8)) (nodes (ro Json)) (i u64)) JsonF64
   (if (or (>= i (len nodes)) (!= (get nodes i kind) '0')) (return (err JsonF64 1)))
-  (parse JsonF64 (slice text (get nodes i start) (get nodes i end))))
+  (parse JsonF64 (slice text (u64 (get nodes i start)) (u64 (get nodes i end)))))
 
 ; Append the content of a text. Returns whether the node is one.
 (fn json_text ((text (ro u8)) (nodes (ro Json)) (i u64) (to (list u8))) bool
   (if (or (>= i (len nodes)) (!= (get nodes i kind) '"')) (return false))
-  (_json_decode (slice text (get nodes i start) (get nodes i end)) to)
+  (_json_decode (slice text (u64 (get nodes i start)) (u64 (get nodes i end))) to)
   true)
 
 ; Append a text in quotes as JSON.

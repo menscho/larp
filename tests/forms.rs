@@ -989,6 +989,16 @@ invalid
 }
 
 #[test]
+fn json_next_walks_nodes() {
+    let src = r#"(import "std/json")
+(list ns Json)
+(assert (json_parse "{\"a\":[1,2],\"b\":3}" ns))
+(for i 0 (+ (len ns) 2) (print (json_next ns i) " "))
+(print "" (get ns 0 next) " " (get ns 2 start) " " (get ns 2 end) " " (get ns 2 next))"#;
+    prints(src, "", "7 \n2 \n5 \n4 \n5 \n6 \n7 \n7 \n7 \n7 5 10 5\n");
+}
+
+#[test]
 fn moments_as_text() {
     let src = r#"(import "std/time")
 (list out u8)

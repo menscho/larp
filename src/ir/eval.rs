@@ -162,7 +162,7 @@ fn space(c: &u8) -> bool {
 impl<'a> Machine<'a> {
     /// `None` when the program needs more storage than allowed.
     pub fn new(m: &'a Module, input: &'a [u8], args: &[String], limits: &Limits) -> Option<Self> {
-        if m.storage > limits.storage {
+        if m.storage > limits.storage || !valid(m) {
             return None;
         }
         // Zeroed pages come straight from the system and cost nothing until used.
@@ -225,9 +225,18 @@ impl<'a> Machine<'a> {
     }
 
     #[inline(always)]
+    fn reg(&self, r: Reg) -> u64 {
+        // Machine::new checked every register index of the module.
+        unsafe { *self.regs.get_unchecked(r as usize) }
+    }
+    #[inline(always)]
+    fn set(&mut self, r: Reg, v: u64) {
+        unsafe { *self.regs.get_unchecked_mut(r as usize) = v }
+    }
+    #[inline(always)]
     fn get(&self, s: Src) -> u64 {
         match s {
-            Src::R(r) => self.regs[r as usize],
+            Src::R(r) => self.reg(r),
             Src::K(k) => k,
         }
     }
@@ -257,6 +266,9 @@ impl<'a> Machine<'a> {
 
     fn go(&mut self, entry: u32, fuel: u64) -> End {
         let m = self.m;
+        if m.funcs[entry as usize].ops.is_empty() {
+            return self.trap("empty@0");
+        }
         let mut stack: Vec<(usize, usize, &[Reg])> = Vec::new();
         let mut here = entry as usize;
         let mut ops: &[Op] = &m.funcs[entry as usize].ops;
@@ -268,12 +280,12 @@ impl<'a> Machine<'a> {
                 break End::Fuel;
             }
             left -= 1;
-            let op = &ops[pc];
+            let op = unsafe { ops.get_unchecked(pc) };
             pc += 1;
             match op {
-                Op::Set { d, s } => self.regs[*d as usize] = self.get(*s),
+                Op::Set { d, s } => self.set(*d, self.get(*s)),
                 Op::Bin { op, ty, d, a, b } => {
-                    self.regs[*d as usize] = bin(*op, *ty, self.get(*a), self.get(*b));
+                    self.set(*d, bin(*op, *ty, self.get(*a), self.get(*b)));
                 }
                 Op::Branch {
                     op,
@@ -294,7 +306,7 @@ impl<'a> Machine<'a> {
                 }
                 Op::Load { ty, d, base, i } => {
                     let at = self.get(*base) + self.get(*i) * size(*ty);
-                    self.regs[*d as usize] = self.read(*ty, at);
+                    self.set(*d, self.read(*ty, at));
                 }
                 Op::Store { ty, base, i, v } => {
                     let n = size(*ty) as usize;
@@ -306,13 +318,13 @@ impl<'a> Machine<'a> {
                     }
                 }
                 Op::Jump { to } => pc = *to as usize,
-                Op::Un { op, ty, d, a } => self.regs[*d as usize] = un(*op, *ty, self.get(*a)),
+                Op::Un { op, ty, d, a } => self.set(*d, un(*op, *ty, self.get(*a))),
                 Op::Cast { from, to, d, a } => {
-                    self.regs[*d as usize] = cast(*from, *to, self.get(*a));
+                    self.set(*d, cast(*from, *to, self.get(*a)));
                 }
                 Op::Addr { d, at, data } => {
                     let base = if *data { 0 } else { m.data.len() as u64 };
-                    self.regs[*d as usize] = base + u64::from(*at);
+                    self.set(*d, base + u64::from(*at));
                 }
                 Op::Call { f, args, d } => {
                     let to = *f as usize;
@@ -327,11 +339,11 @@ impl<'a> Machine<'a> {
                             break End::Storage;
                         }
                         for (p, v) in f.params.iter().zip(values) {
-                            self.regs[*p as usize] = v;
+                            self.set(*p, v);
                         }
                     } else {
                         for (p, a) in f.params.iter().zip(args.iter()) {
-                            self.regs[*p as usize] = self.get(*a);
+                            self.set(*p, self.get(*a));
                         }
                     }
                     stack.push((here, pc, d));
@@ -348,15 +360,17 @@ impl<'a> Machine<'a> {
                     if f.group != 0 && f.group == m.funcs[here].group {
                         let values: Vec<_> = v.iter().map(|v| self.get(*v)).collect();
                         let from = self.kept.len() - self.own[to].len();
-                        for (r, v) in self.own[to].iter().zip(self.kept.drain(from..)) {
-                            self.regs[*r as usize] = v;
+                        let own = &self.own[to];
+                        let regs = &mut self.regs;
+                        for (r, v) in own.iter().zip(self.kept.drain(from..)) {
+                            unsafe { *regs.get_unchecked_mut(*r as usize) = v };
                         }
                         for (d, v) in d.iter().zip(values) {
-                            self.regs[*d as usize] = v;
+                            self.set(*d, v);
                         }
                     } else {
                         for (d, v) in d.iter().zip(v.iter()) {
-                            self.regs[*d as usize] = self.get(*v);
+                            self.set(*d, self.get(*v));
                         }
                     }
                     (here, ops, pc) = (to, &f.ops, at);
@@ -378,7 +392,7 @@ impl<'a> Machine<'a> {
                     let (work, r) = self.host(*h, a);
                     left = left.saturating_sub(work);
                     for (d, v) in d.iter().zip(r) {
-                        self.regs[*d as usize] = v;
+                        self.set(*d, v);
                     }
                     if self.o.out.len() + self.o.err.len() > self.limits.output {
                         break End::Output;
@@ -757,6 +771,50 @@ fn cut(text: &[u8], separator: u64, index: u64) -> (usize, usize) {
         }
         (at, left) = (at + size + 1, left - 1);
     }
+}
+
+/// Every register, function, trap and jump of the module is in range, and
+/// execution cannot run past the end of a function. The loop below relies
+/// on this for unchecked indexing.
+fn valid(m: &Module) -> bool {
+    let regs = m.regs.len();
+    let r = |r: Reg| (r as usize) < regs;
+    let s = |s: Src| match s {
+        Src::R(r) => (r as usize) < regs,
+        Src::K(_) => true,
+    };
+    m.funcs.iter().all(|f| {
+        let n = f.ops.len();
+        f.params.iter().copied().all(r)
+            && (n == 0
+                || (f.ops.iter().all(|op| match op {
+                    Op::Set { d, s: a } => r(*d) && s(*a),
+                    Op::Bin { d, a, b, .. } => r(*d) && s(*a) && s(*b),
+                    Op::Un { d, a, .. } | Op::Cast { d, a, .. } => r(*d) && s(*a),
+                    Op::Load { d, base, i, .. } => r(*d) && s(*base) && s(*i),
+                    Op::Store { base, i, v, .. } => s(*base) && s(*i) && s(*v),
+                    Op::Addr { d, .. } => r(*d),
+                    Op::Branch { a, b, to, .. } => s(*a) && s(*b) && (*to as usize) < n,
+                    Op::Guard { a, b, trap, .. } => {
+                        s(*a) && s(*b) && (*trap as usize) < m.traps.len()
+                    }
+                    Op::Jump { to } => (*to as usize) < n,
+                    Op::Trap { trap } => (*trap as usize) < m.traps.len(),
+                    Op::Exit { v } => s(*v),
+                    Op::Call { f, args, d } => {
+                        m.funcs.get(*f as usize).is_some_and(|g| !g.ops.is_empty())
+                            && args.iter().all(|a| s(*a))
+                            && d.iter().copied().all(r)
+                    }
+                    Op::Host { args, d, .. } => {
+                        args.iter().all(|a| s(*a)) && d.iter().copied().all(r)
+                    }
+                    Op::Ret { v: a } => a.iter().all(|v| s(*v)),
+                }) && matches!(
+                    f.ops.last(),
+                    Some(Op::Ret { .. } | Op::Trap { .. } | Op::Exit { .. } | Op::Jump { .. })
+                )))
+    })
 }
 
 /// The registers that calls must keep for a function in a group.
