@@ -198,6 +198,13 @@ impl Asm {
     pub fn alu(&mut self, wide: bool, op: Alu, d: u8, s: Rm) {
         self.op(wide, &[(op as u8) << 3 | 3], d, s);
     }
+    pub fn cmp_byte(&mut self, src: Rm, value: u8) {
+        self.raw(0, false, &[0x80], 7, src, false, 1);
+        self.code.push(value);
+    }
+    pub fn add_byte(&mut self, d: u8, src: Rm) {
+        self.raw(0, false, &[2], d, src, true, 0);
+    }
     pub fn alu_imm(&mut self, wide: bool, op: Alu, d: Rm, v: i32) {
         if let Ok(small) = i8::try_from(v) {
             self.raw(0, wide, &[0x83], op as u8, d, false, 1);
@@ -317,6 +324,14 @@ impl Asm {
         self.u32(0);
         self.code.len() - 4
     }
+    pub fn short_branch(&mut self, c: u8, to: usize) -> bool {
+        if let Ok(delta) = i8::try_from(to as i64 - self.code.len() as i64 - 2) {
+            self.code.extend([0x70 | c, delta as u8]);
+            true
+        } else {
+            false
+        }
+    }
     pub fn branch(&mut self, c: u8) -> usize {
         self.code.extend([0x0f, 0x80 | c]);
         self.u32(0);
@@ -361,5 +376,19 @@ impl Asm {
             self.code.extend_from_slice(NOPS[k - 1]);
             room -= k;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_branch_limit() {
+        let mut a = Asm::default();
+        a.code.resize(126, 0x90);
+        assert!(a.short_branch(cc::B, 0));
+        assert_eq!(&a.code[126..], &[0x72, 0x80]);
+        assert!(!a.short_branch(cc::B, 1));
+        assert_eq!(a.code.len(), 128);
     }
 }

@@ -473,6 +473,20 @@ impl Gen<'_> {
         if !matches!(self.src(a), Loc::R(_)) {
             return None;
         }
+        let (d, end) = if let Some(Op::Set {
+            d: out,
+            s: Src::R(src),
+        }) = ops.get(end)
+            && *src == d
+            && uses[self.local[d as usize] as usize] == 33
+            && incoming[end] == 1
+            && !dead[end]
+        {
+            (*out, end + 1)
+        } else {
+            (d, end)
+        };
+        let mut out = RAX;
         let c = if let Some((tmp, x)) = bit {
             if !matches!(left,Arm::Shift(v,1) if v==x)
                 || !single(tmp)
@@ -483,15 +497,16 @@ impl Gen<'_> {
                 return None;
             }
             self.arm(right, RDX);
-            self.arm(left, RAX);
+            out = self.out(d);
+            self.arm(left, out);
             if op == Bin::Eq { cc::AE } else { cc::B }
         } else {
             self.arm(left, RAX);
             self.arm(right, RDX);
             self.compare(op, ty, a, b)
         };
-        self.a.cmov(c ^ u8::from(!when), RAX, Rm::Reg(RDX));
-        self.done(d, RAX);
+        self.a.cmov(c ^ u8::from(!when), out, Rm::Reg(RDX));
+        self.done(d, out);
         Some(end)
     }
 
@@ -728,6 +743,9 @@ impl Gen<'_> {
             let y = self.operand(b, RCX);
             self.a.alu(true, Alu::Cmp, x, y);
         }
+        Self::condition(op, ty)
+    }
+    fn condition(op: Bin, ty: Ty) -> u8 {
         let signed = matches!(ty, Ty::I(_));
         match op {
             Bin::Eq => cc::E,
@@ -1821,6 +1839,7 @@ impl Gen<'_> {
 
         let mut call_saves = saves.into_iter();
         let mut skip = 0;
+        let mut flags = None;
 
         for k in 0..n {
             if k < skip {
@@ -1832,11 +1851,58 @@ impl Gen<'_> {
                 self.a.align(16);
             }
             spots[k] = self.a.code.len();
+            let previous = flags
+                .take()
+                .filter(|_| incoming[k] == 0 && !(k > 0 && tested(k - 1)));
             if dead[k] {
                 continue;
             }
 
             let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+            if !heads[k + 1]
+                && !dead[k + 1]
+                && let Op::Load {
+                    ty: Ty::U(8),
+                    d,
+                    base,
+                    i,
+                } = ops[k]
+                && single(d)
+            {
+                match ops[k + 1] {
+                    Op::Branch {
+                        op,
+                        ty: Ty::U(8),
+                        a: Src::R(r),
+                        b: Src::K(v @ 0..=255),
+                        when,
+                        to,
+                    } if d == r => {
+                        let mem = self.memory(Ty::U(8), base, i, RCX, RDX);
+                        self.a.cmp_byte(mem, v as u8);
+                        let c = Self::condition(op, Ty::U(8)) ^ u8::from(!when);
+                        jumps.push((self.a.branch(c), to as usize));
+                        skip = k + 2;
+                        continue;
+                    }
+                    Op::Bin {
+                        op: Bin::Add,
+                        ty: Ty::U(8),
+                        d: out,
+                        a,
+                        b: Src::R(r),
+                    } if r == d
+                        && self.src(a) == self.at(out)
+                        && matches!(self.at(out), Loc::R(_)) =>
+                    {
+                        let mem = self.memory(Ty::U(8), base, i, RCX, RDX);
+                        self.a.add_byte(self.out(out), mem);
+                        skip = k + 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if !heads[k + 1]
                 && !dead[k + 1]
                 && let Some((d, x, scale, off, wide)) = scaled(&ops[k..], single)
@@ -1864,8 +1930,23 @@ impl Gen<'_> {
                     let r = self.int(x, RAX);
                     self.a.lea(true, RAX, Rm::Mem(r, None, -lo));
                     self.a.alu_imm(true, Alu::Cmp, Rm::Reg(RAX), width);
-                    jumps.push((self.a.branch(cc::A), end));
-                    skip = k + 2;
+                    if k > 0
+                        && end == k + 3
+                        && incoming[k] == 0
+                        && incoming[k + 2] == 0
+                        && let Op::Set { d, s: Src::K(1) } = ops[k + 2]
+                        && !dead[k + 2]
+                        && matches!(ops[k-1],Op::Set{d:r,s:Src::K(0)} if r==d)
+                    {
+                        self.a.setcc(cc::BE, RAX);
+                        let t = self.out(d);
+                        self.a.extend(t, Rm::Reg(RAX), 8, false);
+                        self.done(d, t);
+                        skip = end;
+                    } else {
+                        jumps.push((self.a.branch(cc::A), end));
+                        skip = k + 2;
+                    }
                     continue;
                 }
                 if to as usize == k + 2
@@ -1934,6 +2015,22 @@ impl Gen<'_> {
                 Op::Un { op, ty, d, a } => self.un(*op, *ty, *d, *a),
                 Op::Cast { from, to, d, a } => self.cast(*from, *to, *d, *a),
                 Op::Guard { op, ty, a, b, trap } => {
+                    let key = (*op, *ty, *a, *b);
+                    if let Some((old, c)) = previous
+                        && old == key
+                    {
+                        self.traps
+                            .push((u64::from(*trap), self.a.branch(c ^ 1) as u64));
+                        flags = previous;
+                        continue;
+                    }
+                    if !ty.float() {
+                        let c = self.compare(*op, *ty, *a, *b);
+                        flags = Some((key, c));
+                        self.traps
+                            .push((u64::from(*trap), self.a.branch(c ^ 1) as u64));
+                        continue;
+                    }
                     for at in self.test(*op, *ty, *a, *b, false) {
                         self.traps.push((u64::from(*trap), at as u64));
                     }
@@ -1969,6 +2066,16 @@ impl Gen<'_> {
                     when,
                     to,
                 } => {
+                    if !ty.float() {
+                        let c = self.compare(*op, *ty, *a, *b);
+                        flags = Some(((*op, *ty, *a, *b), c));
+                        let c = c ^ u8::from(!*when);
+                        let dest = *to as usize;
+                        if dest > k || !self.a.short_branch(c, spots[dest]) {
+                            jumps.push((self.a.branch(c), dest));
+                        }
+                        continue;
+                    }
                     for at in self.test(*op, *ty, *a, *b, *when) {
                         jumps.push((at, *to as usize));
                     }
@@ -1983,6 +2090,8 @@ impl Gen<'_> {
                     self.done(*d, t);
                 }
                 Op::Load { ty, d, base, i } => {
+                    flags =
+                        previous.filter(|((_, _, a, b), _)| *a != Src::R(*d) && *b != Src::R(*d));
                     let from = self.memory(*ty, *base, *i, RCX, RDX);
                     if let Ty::F(n) = ty {
                         let f = if *n == 64 { 0xf2 } else { 0xf3 };
@@ -1997,6 +2106,7 @@ impl Gen<'_> {
                     }
                 }
                 Op::Store { ty, base, i, v } => {
+                    flags = previous;
                     let to = self.memory(*ty, *base, *i, RCX, RDX);
                     let bytes = size(*ty) as u8;
                     let from = self.src(*v);
@@ -2084,7 +2194,7 @@ fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
         seen: HashMap::default(),
         area: 0,
         symbols: Vec::new(),
-        popcnt: popcnt,
+        popcnt,
         local: vec![u32::MAX; m.regs.len()],
         locs: Vec::new(),
         frame: 0,
