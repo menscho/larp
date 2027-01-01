@@ -41,10 +41,138 @@ pub struct Outcome {
     pub read: bool,
 }
 
+/// One instruction of the loop, with common pairs joined into one step.
+enum Ins {
+    Set {
+        d: Reg,
+        s: Src,
+    },
+    Bin {
+        op: Bin,
+        ty: Ty,
+        d: Reg,
+        a: Src,
+        b: Src,
+    },
+    Un {
+        op: Un,
+        ty: Ty,
+        d: Reg,
+        a: Src,
+    },
+    Cast {
+        from: Ty,
+        to: Ty,
+        d: Reg,
+        a: Src,
+    },
+    Guard {
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+        trap: u32,
+    },
+    Jump {
+        to: u32,
+    },
+    Branch {
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+        when: bool,
+        to: u32,
+    },
+    Addr {
+        d: Reg,
+        at: u32,
+        data: bool,
+    },
+    Load {
+        ty: Ty,
+        d: Reg,
+        base: Src,
+        i: Src,
+    },
+    Store {
+        ty: Ty,
+        base: Src,
+        i: Src,
+        v: Src,
+    },
+    Call {
+        f: u32,
+        args: Box<[Src]>,
+        d: Box<[Reg]>,
+    },
+    Host {
+        h: Host,
+        args: Box<[Src]>,
+        d: Box<[Reg]>,
+    },
+    Ret {
+        v: Box<[Src]>,
+    },
+    Trap {
+        trap: u32,
+    },
+    Exit {
+        v: Src,
+    },
+    /// A binary operation followed by a test of its result.
+    BinBranch {
+        bop: Bin,
+        bty: Ty,
+        d: Reg,
+        ba: Src,
+        bb: Src,
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+        when: bool,
+        to: u32,
+    },
+    BinGuard {
+        bop: Bin,
+        bty: Ty,
+        d: Reg,
+        ba: Src,
+        bb: Src,
+        op: Bin,
+        ty: Ty,
+        a: Src,
+        b: Src,
+        trap: u32,
+    },
+    /// A binary operation whose result is stored.
+    BinStore {
+        bop: Bin,
+        bty: Ty,
+        d: Reg,
+        ba: Src,
+        bb: Src,
+        ty: Ty,
+        base: Src,
+        i: Src,
+    },
+    /// A cast whose result is stored.
+    CastStore {
+        from: Ty,
+        to: Ty,
+        d: Reg,
+        a: Src,
+        ty: Ty,
+        base: Src,
+        i: Src,
+    },
+}
+
 pub struct Machine<'a> {
     m: &'a Module,
-    /// Copies of the function programs without redundant register moves.
-    ops: Vec<Vec<Op>>,
+    /// Copies of the function programs without redundant work.
+    ops: Vec<Vec<Ins>>,
     regs: Vec<u64>,
     /// The registers of each function that can call itself, and their values
     /// in the activations that wait for such a call.
@@ -177,7 +305,7 @@ impl<'a> Machine<'a> {
         if !m.areas.is_empty() {
             memory[m.data.len()..][..8].copy_from_slice(&HIGH.to_le_bytes());
         }
-        let ops: Vec<_> = m
+        let prepared: Vec<_> = m
             .funcs
             .iter()
             .map(|f| {
@@ -188,9 +316,10 @@ impl<'a> Machine<'a> {
         let own = m
             .funcs
             .iter()
-            .zip(&ops)
+            .zip(&prepared)
             .map(|(f, ops)| registers(f, ops))
             .collect();
+        let ops = prepared.into_iter().map(compile).collect();
         let mut places = Vec::new();
         if !args.is_empty() {
             places.push(memory.len() as u64);
@@ -311,7 +440,7 @@ impl<'a> Machine<'a> {
         let ops_all = std::mem::take(&mut self.ops);
         let mut stack: Vec<(usize, usize, &[Reg])> = Vec::new();
         let mut here = entry as usize;
-        let mut ops: &[Op] = &ops_all[entry as usize];
+        let mut ops: &[Ins] = &ops_all[entry as usize];
         let mut pc = 0;
         let mut left = fuel;
         self.result = None;
@@ -323,8 +452,8 @@ impl<'a> Machine<'a> {
             let op = unsafe { ops.get_unchecked(pc) };
             pc += 1;
             match op {
-                Op::Set { d, s } => self.set(*d, self.get(*s)),
-                Op::Bin { op, ty, d, a, b } => {
+                Ins::Set { d, s } => self.set(*d, self.get(*s)),
+                Ins::Bin { op, ty, d, a, b } => {
                     let (a, b) = (self.get(*a), self.get(*b));
                     let v = match fast_bin(*op, *ty, a, b) {
                         Some(v) => v,
@@ -333,7 +462,7 @@ impl<'a> Machine<'a> {
                     self.set(*d, v);
                 }
 
-                Op::Branch {
+                Ins::Branch {
                     op,
                     ty,
                     a,
@@ -350,7 +479,7 @@ impl<'a> Machine<'a> {
                         pc = *to as usize;
                     }
                 }
-                Op::Guard { op, ty, a, b, trap } => {
+                Ins::Guard { op, ty, a, b, trap } => {
                     let (x, y) = (self.get(*a), self.get(*b));
                     let truth = match cmp(*op, *ty, x, y) {
                         Some(v) => v,
@@ -360,11 +489,11 @@ impl<'a> Machine<'a> {
                         break self.trap(&m.traps[*trap as usize]);
                     }
                 }
-                Op::Load { ty, d, base, i } => {
+                Ins::Load { ty, d, base, i } => {
                     let v = self.load(*ty, self.get(*base), self.get(*i));
                     self.set(*d, v);
                 }
-                Op::Store { ty, base, i, v } => {
+                Ins::Store { ty, base, i, v } => {
                     let n = size(*ty) as usize;
                     let at = self.get(*base) + self.get(*i) * n as u64;
                     let v = self.get(*v);
@@ -389,16 +518,16 @@ impl<'a> Machine<'a> {
                         }
                     }
                 }
-                Op::Jump { to } => pc = *to as usize,
-                Op::Un { op, ty, d, a } => self.set(*d, un(*op, *ty, self.get(*a))),
-                Op::Cast { from, to, d, a } => {
+                Ins::Jump { to } => pc = *to as usize,
+                Ins::Un { op, ty, d, a } => self.set(*d, un(*op, *ty, self.get(*a))),
+                Ins::Cast { from, to, d, a } => {
                     self.set(*d, cast(*from, *to, self.get(*a)));
                 }
-                Op::Addr { d, at, data } => {
+                Ins::Addr { d, at, data } => {
                     let base = if *data { 0 } else { m.data.len() as u64 };
                     self.set(*d, base + u64::from(*at));
                 }
-                Op::Call { f, args, d } => {
+                Ins::Call { f, args, d } => {
                     let to = *f as usize;
                     let f = &m.funcs[to];
                     if f.group != 0 && f.group == m.funcs[here].group {
@@ -421,7 +550,7 @@ impl<'a> Machine<'a> {
                     stack.push((here, pc, d));
                     (here, ops, pc) = (to, &ops_all[to], 0);
                 }
-                Op::Ret { v } => {
+                Ins::Ret { v } => {
                     let Some((to, at, d)) = stack.pop() else {
                         let v: Vec<_> = v.iter().map(|v| self.get(*v)).collect();
                         let status = v.first().map_or(0, |v| *v as i32);
@@ -447,16 +576,144 @@ impl<'a> Machine<'a> {
                     }
                     (here, ops, pc) = (to, &ops_all[to], at);
                 }
-                Op::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
-                Op::Exit { v } => break End::Exit(self.get(*v) as i32),
+                Ins::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
+                Ins::Exit { v } => break End::Exit(self.get(*v) as i32),
+                Ins::BinBranch {
+                    bop,
+                    bty,
+                    d,
+                    ba,
+                    bb,
+                    op,
+                    ty,
+                    a,
+                    b,
+                    when,
+                    to,
+                } => {
+                    let (x, y) = (self.get(*ba), self.get(*bb));
+                    let v = match fast_bin(*bop, *bty, x, y) {
+                        Some(v) => v,
+                        None => bin(*bop, *bty, x, y),
+                    };
+                    self.set(*d, v);
+                    let (x, y) = (self.get(*a), self.get(*b));
+                    let truth = match cmp(*op, *ty, x, y) {
+                        Some(v) => v,
+                        None => bin(*op, *ty, x, y) != 0,
+                    };
+                    if truth == *when {
+                        pc = *to as usize;
+                    }
+                }
+                Ins::BinGuard {
+                    bop,
+                    bty,
+                    d,
+                    ba,
+                    bb,
+                    op,
+                    ty,
+                    a,
+                    b,
+                    trap,
+                } => {
+                    let (x, y) = (self.get(*ba), self.get(*bb));
+                    let v = match fast_bin(*bop, *bty, x, y) {
+                        Some(v) => v,
+                        None => bin(*bop, *bty, x, y),
+                    };
+                    self.set(*d, v);
+                    let (x, y) = (self.get(*a), self.get(*b));
+                    let truth = match cmp(*op, *ty, x, y) {
+                        Some(v) => v,
+                        None => bin(*op, *ty, x, y) != 0,
+                    };
+                    if !truth {
+                        break self.trap(&m.traps[*trap as usize]);
+                    }
+                }
+                Ins::BinStore {
+                    bop,
+                    bty,
+                    d,
+                    ba,
+                    bb,
+                    ty,
+                    base,
+                    i,
+                } => {
+                    let (x, y) = (self.get(*ba), self.get(*bb));
+                    let v = match fast_bin(*bop, *bty, x, y) {
+                        Some(v) => v,
+                        None => bin(*bop, *bty, x, y),
+                    };
+                    self.set(*d, v);
+                    let n = size(*ty) as usize;
+                    let at = self.get(*base) + self.get(*i) * n as u64;
+                    if at < HIGH {
+                        let f = &mut self.memory.fixed;
+                        let at = at as usize;
+                        match n {
+                            1 => f[at] = v as u8,
+                            2 => f[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+                            4 => f[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes()),
+                            8 => f[at..at + 8].copy_from_slice(&v.to_le_bytes()),
+                            _ => {
+                                let bytes = v.to_le_bytes();
+                                f[at..at + n].copy_from_slice(&bytes[..n]);
+                            }
+                        }
+                    } else {
+                        let bytes = v.to_le_bytes();
+                        self.memory.put(at, &bytes[..n]);
+                        if self.memory.full {
+                            break End::Storage;
+                        }
+                    }
+                }
+                Ins::CastStore {
+                    from,
+                    to,
+                    d,
+                    a,
+                    ty,
+                    base,
+                    i,
+                } => {
+                    let v = cast(*from, *to, self.get(*a));
+                    self.set(*d, v);
+                    let n = size(*ty) as usize;
+                    let at = self.get(*base) + self.get(*i) * n as u64;
+                    if at < HIGH {
+                        let f = &mut self.memory.fixed;
+                        let at = at as usize;
+                        match n {
+                            1 => f[at] = v as u8,
+                            2 => f[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+                            4 => f[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes()),
+                            8 => f[at..at + 8].copy_from_slice(&v.to_le_bytes()),
+                            _ => {
+                                let bytes = v.to_le_bytes();
+                                f[at..at + n].copy_from_slice(&bytes[..n]);
+                            }
+                        }
+                    } else {
+                        let bytes = v.to_le_bytes();
+                        self.memory.put(at, &bytes[..n]);
+                        if self.memory.full {
+                            break End::Storage;
+                        }
+                    }
+                }
                 // Stop speculative evaluation before entering a native service.
-                Op::Host {
+                Ins::Host {
                     h: Host::Sys(_), ..
                 } => break End::Fuel,
-                Op::Host {
+                Ins::Host {
                     h: Host::Native(k), ..
                 } => break End::Native(*k),
-                Op::Host { h, args, d } => {
+                Ins::Host { h, args, d } => {
                     let mut a = [0; 4];
                     for (x, s) in a.iter_mut().zip(args.iter()) {
                         *x = self.get(*s);
@@ -1579,6 +1836,172 @@ fn copies(ops: Vec<Op>, nregs: usize) -> Vec<Op> {
         ops = remove(&ops, at);
     }
     ops
+}
+
+fn one(op: Op) -> Ins {
+    match op {
+        Op::Set { d, s } => Ins::Set { d, s },
+        Op::Bin { op, ty, d, a, b } => Ins::Bin { op, ty, d, a, b },
+        Op::Un { op, ty, d, a } => Ins::Un { op, ty, d, a },
+        Op::Cast { from, to, d, a } => Ins::Cast { from, to, d, a },
+        Op::Guard { op, ty, a, b, trap } => Ins::Guard { op, ty, a, b, trap },
+        Op::Jump { to } => Ins::Jump { to },
+        Op::Branch {
+            op,
+            ty,
+            a,
+            b,
+            when,
+            to,
+        } => Ins::Branch {
+            op,
+            ty,
+            a,
+            b,
+            when,
+            to,
+        },
+        Op::Addr { d, at, data } => Ins::Addr { d, at, data },
+        Op::Load { ty, d, base, i } => Ins::Load { ty, d, base, i },
+        Op::Store { ty, base, i, v } => Ins::Store { ty, base, i, v },
+        Op::Call { f, args, d } => Ins::Call { f, args, d },
+        Op::Host { h, args, d } => Ins::Host { h, args, d },
+        Op::Ret { v } => Ins::Ret { v },
+        Op::Trap { trap } => Ins::Trap { trap },
+        Op::Exit { v } => Ins::Exit { v },
+    }
+}
+
+fn fusable(a: &Op, b: &Op) -> bool {
+    match (a, b) {
+        (Op::Bin { .. }, Op::Branch { .. } | Op::Guard { .. }) => true,
+        (Op::Bin { d, .. }, Op::Store { v: Src::R(x), .. }) => d == x,
+        (Op::Cast { d, .. }, Op::Store { v: Src::R(x), .. }) => d == x,
+        _ => false,
+    }
+}
+
+/// Join a binary or cast operation with the instruction that uses it.
+fn fused(a: Op, b: Op) -> Ins {
+    match (a, b) {
+        (
+            Op::Bin {
+                op: bop,
+                ty: bty,
+                d,
+                a: ba,
+                b: bb,
+            },
+            Op::Branch {
+                op,
+                ty,
+                a,
+                b,
+                when,
+                to,
+            },
+        ) => Ins::BinBranch {
+            bop,
+            bty,
+            d,
+            ba,
+            bb,
+            op,
+            ty,
+            a,
+            b,
+            when,
+            to,
+        },
+        (
+            Op::Bin {
+                op: bop,
+                ty: bty,
+                d,
+                a: ba,
+                b: bb,
+            },
+            Op::Guard { op, ty, a, b, trap },
+        ) => Ins::BinGuard {
+            bop,
+            bty,
+            d,
+            ba,
+            bb,
+            op,
+            ty,
+            a,
+            b,
+            trap,
+        },
+        (
+            Op::Bin {
+                op: bop,
+                ty: bty,
+                d,
+                a: ba,
+                b: bb,
+            },
+            Op::Store { ty, base, i, .. },
+        ) => Ins::BinStore {
+            bop,
+            bty,
+            d,
+            ba,
+            bb,
+            ty,
+            base,
+            i,
+        },
+        (Op::Cast { from, to, d, a }, Op::Store { ty, base, i, .. }) => Ins::CastStore {
+            from,
+            to,
+            d,
+            a,
+            ty,
+            base,
+            i,
+        },
+        _ => unreachable!(),
+    }
+}
+
+/// Join instructions that the loop can run as one step.
+fn compile(ops: Vec<Op>) -> Vec<Ins> {
+    let n = ops.len();
+    let mut target = vec![false; n];
+    for op in &ops {
+        if let Op::Branch { to, .. } | Op::Jump { to } = op
+            && (*to as usize) < n
+        {
+            target[*to as usize] = true;
+        }
+    }
+    let mut map = vec![0u32; n];
+    let mut out: Vec<Ins> = Vec::with_capacity(n);
+    let mut it = ops.into_iter();
+    let mut i = 0;
+    while let Some(op) = it.next() {
+        map[i] = out.len() as u32;
+        if i + 1 < n && !target[i + 1] && fusable(&op, &it.as_slice()[0]) {
+            let next = it.next().unwrap();
+            out.push(fused(op, next));
+            map[i + 1] = out.len() as u32;
+            i += 2;
+        } else {
+            out.push(one(op));
+            i += 1;
+        }
+    }
+    for op in &mut out {
+        match op {
+            Ins::Branch { to, .. } | Ins::Jump { to } | Ins::BinBranch { to, .. } => {
+                *to = map[*to as usize];
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// One operand of a comparison in the facts below.
