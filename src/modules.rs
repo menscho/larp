@@ -1,5 +1,4 @@
 //! Explicit local source imports. Flatten in dependency order, once per canonical path.
-use crate::memory::HashSet;
 use crate::{
     driver::io_error,
     failure,
@@ -55,8 +54,9 @@ impl Sources {
 
 #[derive(Default)]
 struct Loader {
-    active: HashSet<PathBuf>,
-    seen: HashSet<PathBuf>,
+    // Import depth is capped at 32 and the sorted file list at 256.
+    active: Vec<PathBuf>,
+    seen: Vec<PathBuf>,
     output: String,
     bytes: usize,
     sources: Sources,
@@ -84,10 +84,9 @@ impl Loader {
             ));
         }
         self.bytes += source.len();
-        if !self.active.insert(path.to_owned()) {
-            return Err(failure("E_IMPORT", "cyclic import"));
-        }
-        self.seen.insert(path.to_owned());
+        self.active.push(path.to_owned());
+        let at = self.seen.partition_point(|p| p.as_path() < path);
+        self.seen.insert(at, path.to_owned());
         let whole = source;
         let source = source.trim_start_matches('\u{feff}');
         let skipped = whole.len() - source.len();
@@ -118,7 +117,7 @@ impl Loader {
                         .span
                         .err("E_IMPORT", "import cycle or path outside entry directory"));
                 }
-                if !self.seen.contains(&resolved) {
+                if self.seen.binary_search(&resolved).is_err() {
                     let mut contents = String::new();
                     std::fs::File::open(&resolved)
                         .map_err(io_error)?
@@ -149,7 +148,7 @@ impl Loader {
             .push((self.output.len(), k, offset + skipped));
         self.output.push_str(&source[offset..]);
         self.output.push('\n');
-        self.active.remove(path);
+        self.active.pop();
         Ok(())
     }
 }

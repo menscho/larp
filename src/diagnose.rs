@@ -3,7 +3,7 @@ use crate::{
     advisor::spec,
     json::{Value, json},
     program,
-    syntax::{self, Error, Form, Node},
+    syntax::{self, Diagnostic, Form, Node},
     types::*,
 };
 
@@ -215,7 +215,7 @@ fn usage(op: &str) -> Option<String> {
 }
 
 /// Another name for the text at the error, if one is clearly meant.
-fn similar(nodes: &[Node], e: &Error, name: &str) -> Option<String> {
+fn similar(nodes: &[Node], e: &Diagnostic, name: &str) -> Option<String> {
     let functions = nodes.iter().filter_map(|n| match n.call() {
         Ok(("fn", [id, ..])) => id.name().ok(),
         _ => None,
@@ -248,7 +248,7 @@ fn similar(nodes: &[Node], e: &Error, name: &str) -> Option<String> {
 
 /// Where a repair would go. The caller verifies it by compiling.
 fn repair(
-    e: &Error,
+    e: &Diagnostic,
     src: &str,
     nodes: Option<&[Node]>,
     similar: Option<&str>,
@@ -289,11 +289,11 @@ fn repair(
     })
 }
 
-pub fn count(e: &Error) -> usize {
+pub fn count(e: &Diagnostic) -> usize {
     1 + e.more.len()
 }
 
-fn advise(e: &Error, src: &str, nodes: Option<&[Node]>, total: usize) -> Value {
+fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Value {
     let mut diag = e.json(src);
     let at = nodes.and_then(|n| around(n, e.span.start, e.span.end));
     let op = at.and_then(|n| n.call().ok()).map(|c| c.0);
@@ -357,7 +357,7 @@ fn advise(e: &Error, src: &str, nodes: Option<&[Node]>, total: usize) -> Value {
 }
 
 /// Every reported error, the first one first.
-pub fn all(e: &Error, src: &str) -> Vec<Value> {
+pub fn all(e: &Diagnostic, src: &str) -> Vec<Value> {
     let nodes = syntax::parse(src).ok();
     let total = count(e);
     std::iter::once(e)
@@ -367,6 +367,8 @@ pub fn all(e: &Error, src: &str) -> Vec<Value> {
 }
 
 /// A type error that names the conversion, when there is one.
+#[cold]
+#[inline(never)]
 pub fn mismatch(expected: Ty, found: Ty) -> String {
     let mut text = format!("expected {expected}, found {found}");
     if expected.numeric() && (found.numeric() || found == Ty::Bool) {

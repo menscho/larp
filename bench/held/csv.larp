@@ -1,0 +1,8 @@
+; Sensor readings, third column in thousandths.
+(var low 1000000) (var high 0) (var total 0) (var n 0)
+(for line (lines)
+  (let value (parse u64 (part line ',' 2)))
+  (set low (min low value))
+  (set high (max high value))
+  (+= total value) (+= n 1))
+(print low " " high " " (/ total n))

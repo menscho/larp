@@ -62,6 +62,7 @@ pub struct Asm {
 }
 
 impl Asm {
+    #[inline(never)]
     fn u32(&mut self, v: u32) {
         self.code.extend_from_slice(&v.to_le_bytes());
     }
@@ -123,19 +124,23 @@ impl Asm {
             }
         }
     }
+    #[inline(never)]
     fn op(&mut self, wide: bool, op: &[u8], reg: u8, rm: Rm) {
         self.raw(0, wide, op, reg, rm, false, 0);
     }
 
     // Moves.
+    #[inline(never)]
     pub fn load(&mut self, d: u8, s: Rm) {
         if s != Rm::Reg(d) {
             self.op(true, &[0x8b], d, s);
         }
     }
+    #[inline(never)]
     pub fn store(&mut self, d: Rm, s: u8) {
         self.op(true, &[0x89], s, d);
     }
+    #[inline(never)]
     pub fn lea(&mut self, wide: bool, d: u8, s: Rm) {
         self.op(wide, &[0x8d], d, s);
     }
@@ -196,6 +201,7 @@ impl Asm {
     }
 
     // Integer arithmetic.
+    #[inline(never)]
     pub fn alu(&mut self, wide: bool, op: Alu, d: u8, s: Rm) {
         self.op(wide, &[(op as u8) << 3 | 3], d, s);
     }
@@ -218,6 +224,9 @@ impl Asm {
     /// A read-modify-write on memory.
     pub fn alu_to(&mut self, op: Alu, d: Rm, s: u8) {
         self.op(true, &[(op as u8) << 3 | 1], s, d);
+    }
+    pub fn bt(&mut self, bits: u8, index: u8) {
+        self.op(true, &[0x0f, 0xa3], index, Rm::Reg(bits));
     }
     pub fn test(&mut self, a: u8, b: u8) {
         self.op(true, &[0x85], a, Rm::Reg(b));
@@ -320,11 +329,13 @@ impl Asm {
     }
 
     // Control flow. Each returns the place of its distance.
+    #[inline(never)]
     pub fn jump(&mut self) -> usize {
         self.code.push(0xe9);
         self.u32(0);
         self.code.len() - 4
     }
+    #[inline(never)]
     pub fn branch(&mut self, c: u8) -> usize {
         self.code.extend([0x0f, 0x80 | c]);
         self.u32(0);

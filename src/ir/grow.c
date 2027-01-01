@@ -1,3 +1,4 @@
+#if !defined(L_ARM) && !defined(L_MAC_X64)
 /* Memory that grows. Its address space is reserved at the start, and the first
    access to a page commits it. Growth in order commits a megabyte at a time. */
 static void l_exhausted(void) { l_write(2, "R_MEMORY\n", 9); l_exit(101); }
@@ -44,6 +45,8 @@ void host_arena(uint8_t **to, uint64_t bytes) {
     *to = l_arena = VirtualAlloc(0, bytes, 0x2000, 4);
     if (!l_arena || !AddVectoredExceptionHandler(1, l_commit)) l_exhausted();
 }
+#endif
+
 #endif
 
 /* A dict that grows has the same header, but fixed places for its parts. See
@@ -125,7 +128,7 @@ uint64_t host_show_b(uint8_t *to, uint64_t v) {
     return 5 - v;
 }
 uint64_t host_show_f64(uint8_t *to, uint64_t v) { return l_show(to, v, 0); }
-uint64_t host_show_f32(uint8_t *to, uint64_t v) { return l_show(to, v, 1); }
+uint64_t host_show_f32(uint8_t *to, uint64_t v) { return l_show(to, (uint32_t)v, 1); }
 uint64_t host_show_fixed(uint8_t *to, uint64_t v, uint64_t digits) {
     return l_fixed(to, l_from_bits64(v), (unsigned)digits);
 }

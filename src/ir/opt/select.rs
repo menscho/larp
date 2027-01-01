@@ -29,6 +29,73 @@ fn flag(op: &Op, want: bool, d: Reg) -> Op {
     }
 }
 
+// A short-circuit expression inlined into a condition need not store
+// its Boolean. All paths into the final test must come from this chain.
+fn condition(ops: &mut [Op], i: usize, incoming: &mut [usize], uses: &[usize], keep: &mut [bool]) {
+    let Op::Set { d, s: K(0) } = ops[i] else {
+        return;
+    };
+    if uses.get(d as usize) != Some(&1) {
+        return;
+    }
+    let mut end = i + 1;
+    while end < ops.len()
+        && end - i <= 12
+        && incoming[end] == 0
+        && matches!(ops[end], Op::Branch { .. })
+    {
+        end += 1;
+    }
+    if end == i + 1
+        || end + 1 >= ops.len()
+        || !matches!(ops[end],Op::Set{d:r,s:K(1)} if r==d)
+        || incoming[end] + incoming[end + 1] != end - i - 1
+    {
+        return;
+    }
+    let Op::Branch {
+        op: Ne,
+        ty: Ty::Bool,
+        a: R(r),
+        b: K(0),
+        when,
+        to,
+    } = ops[end + 1]
+    else {
+        return;
+    };
+    if r != d
+        || to as usize <= end + 1
+        || !matches!(ops[end-1],Op::Branch{to,..} if to as usize==end+1)
+        || !ops[i + 1..end]
+            .iter()
+            .all(|o| matches!(o,Op::Branch{to,..} if *to as usize==end || *to as usize==end+1))
+    {
+        return;
+    }
+    for (at, o) in ops[i + 1..end].iter_mut().enumerate() {
+        let Op::Branch {
+            to: t, when: sense, ..
+        } = o
+        else {
+            unreachable!()
+        };
+        if i + 2 + at == end {
+            *sense ^= when;
+            *t = to;
+        } else {
+            *t = if (*t as usize == end) == when {
+                to
+            } else {
+                end as u32 + 2
+            };
+        }
+        incoming[*t as usize] += 1;
+    }
+    keep[i] = false;
+    keep[end..=end + 1].fill(false);
+}
+
 pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses: &[usize]) {
     let mut incoming = vec![0; ops.len()];
     for op in &mut *ops {
@@ -38,6 +105,9 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
     }
     let mut keep = vec![true; ops.len()];
     for i in 0..ops.len() {
+        if keep[i] && matches!(ops[i], Op::Set { .. }) {
+            condition(ops, i, &mut incoming, uses, &mut keep);
+        }
         let Op::Branch {
             op,
             ty,
@@ -153,6 +223,40 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_range_branches_without_a_boolean() {
+        for when in [false, true] {
+            let cmp = |op, b| Op::Branch {
+                op,
+                ty: U64,
+                a: R(0),
+                b: K(b),
+                when: false,
+                to: 4,
+            };
+            let mut ops = vec![
+                Op::Set { d: 1, s: K(0) },
+                cmp(Ge, 11),
+                cmp(Le, 42),
+                Op::Set { d: 1, s: K(1) },
+                Op::Branch {
+                    op: Ne,
+                    ty: Ty::Bool,
+                    a: R(1),
+                    b: K(0),
+                    when,
+                    to: 6,
+                },
+                Op::Exit { v: K(0) },
+                Op::Exit { v: K(1) },
+            ];
+            select(&mut ops, &mut vec![U64, Ty::Bool], &[false; 7], &[2, 1]);
+            assert_eq!(ops.len(), 4);
+            assert!(matches!(ops[0],Op::Branch{to,..} if to==if when {2} else {3}));
+            assert!(matches!(ops[1],Op::Branch{when:w,to:3,..} if w==when));
+        }
+    }
+
     #[test]
     fn both_orders_and_polarities() {
         for when in [true, false] {

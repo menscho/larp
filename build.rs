@@ -27,7 +27,17 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/larp.ico");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    // macOS runs a temporary signed executable.
+    println!("cargo:rustc-check-cfg=cfg(larp_jit)");
+    if matches!(
+        (os.as_str(), arch.as_str()),
+        ("windows" | "linux", "x86_64") | ("linux", "aarch64")
+    ) {
+        println!("cargo:rustc-cfg=larp_jit");
+    }
+    if os != "windows" {
         return;
     }
     let dest = PathBuf::from(env::var_os("OUT_DIR").unwrap());

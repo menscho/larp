@@ -1,0 +1,146 @@
+{
+ "rounds": 7,
+ "mean": 1.3073,
+ "programs": {
+  "bank": {
+   "ratio": 1.211,
+   "own_mcycles": 181.7,
+   "clang_mcycles": 155.0,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "bits": {
+   "ratio": 3.009,
+   "own_mcycles": 149.4,
+   "clang_mcycles": 49.5,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "blur": {
+   "ratio": 3.808,
+   "own_mcycles": 111.4,
+   "clang_mcycles": 28.7,
+   "own_bytes": 2560,
+   "clang_bytes": 3072
+  },
+  "csv": {
+   "ratio": 1.302,
+   "own_mcycles": 63.4,
+   "clang_mcycles": 48.5,
+   "own_bytes": 5120,
+   "clang_bytes": 4096
+  },
+  "dice": {
+   "ratio": 0.908,
+   "own_mcycles": 80.1,
+   "clang_mcycles": 88.4,
+   "own_bytes": 2048,
+   "clang_bytes": 2560
+  },
+  "energy": {
+   "ratio": 1.075,
+   "own_mcycles": 104.0,
+   "clang_mcycles": 97.6,
+   "own_bytes": 3072,
+   "clang_bytes": 5632
+  },
+  "factors": {
+   "ratio": 1.082,
+   "own_mcycles": 60.4,
+   "clang_mcycles": 55.2,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "hex": {
+   "ratio": 2.339,
+   "own_mcycles": 96.4,
+   "clang_mcycles": 43.1,
+   "own_bytes": 2560,
+   "clang_bytes": 2560
+  },
+  "knapsack": {
+   "ratio": 1.083,
+   "own_mcycles": 76.0,
+   "clang_mcycles": 74.0,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "ledger": {
+   "ratio": 1.279,
+   "own_mcycles": 67.3,
+   "clang_mcycles": 54.0,
+   "own_bytes": 7168,
+   "clang_bytes": 6144
+  },
+  "levels": {
+   "ratio": 1.316,
+   "own_mcycles": 44.0,
+   "clang_mcycles": 33.5,
+   "own_bytes": 5120,
+   "clang_bytes": 4608
+  },
+  "moving": {
+   "ratio": 1.253,
+   "own_mcycles": 110.3,
+   "clang_mcycles": 87.2,
+   "own_bytes": 3072,
+   "clang_bytes": 5120
+  },
+  "percentile": {
+   "ratio": 1.018,
+   "own_mcycles": 69.1,
+   "clang_mcycles": 69.1,
+   "own_bytes": 3072,
+   "clang_bytes": 4096
+  },
+  "queens": {
+   "ratio": 1.082,
+   "own_mcycles": 111.6,
+   "clang_mcycles": 104.7,
+   "own_bytes": 2048,
+   "clang_bytes": 1536
+  },
+  "ranges": {
+   "ratio": 1.105,
+   "own_mcycles": 92.1,
+   "clang_mcycles": 81.7,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "reverse": {
+   "ratio": 1.311,
+   "own_mcycles": 79.1,
+   "clang_mcycles": 69.1,
+   "own_bytes": 4608,
+   "clang_bytes": 3072
+  },
+  "runs": {
+   "ratio": 0.687,
+   "own_mcycles": 78.9,
+   "clang_mcycles": 116.1,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "search": {
+   "ratio": 1.071,
+   "own_mcycles": 130.6,
+   "clang_mcycles": 120.9,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "transpose": {
+   "ratio": 1.044,
+   "own_mcycles": 155.4,
+   "clang_mcycles": 148.9,
+   "own_bytes": 2048,
+   "clang_bytes": 2048
+  },
+  "utf8": {
+   "ratio": 1.701,
+   "own_mcycles": 101.1,
+   "clang_mcycles": 60.2,
+   "own_bytes": 2560,
+   "clang_bytes": 3584
+  }
+ }
+}

@@ -2,6 +2,7 @@
 //! lexical scope of its window, after the message pump returns.
 use super::system::Sys;
 use super::*;
+use crate::memory::lookup;
 use Src::K;
 
 type Nodes<'a> = &'a [Node<'a>];
@@ -9,7 +10,7 @@ type Action<'a> = (u64, Option<&'a Node<'a>>, Nodes<'a>);
 
 pub(super) struct Panel<'a> {
     h: Src,
-    ids: HashMap<&'a str, (u64, &'a str)>,
+    ids: Vec<(&'a str, (u64, &'a str))>,
     meters: Vec<(Src, &'a Node<'a>)>,
 }
 
@@ -19,9 +20,11 @@ fn string<'a>(n: &'a Node) -> &'a str {
     };
     s
 }
+#[inline(never)]
 fn number(n: &Node) -> u64 {
     int_literal(n.atom().unwrap()).unwrap() as u64
 }
+#[inline(never)]
 fn wide(v: &mut Vec<u16>, s: &str) {
     v.extend(s.encode_utf16().chain([0]));
 }
@@ -35,6 +38,7 @@ fn choice(kind: &str) -> u64 {
 }
 
 impl<'a> Builder<'a> {
+    #[inline(never)]
     fn ui(&mut self, f: Sys, args: &[Src]) {
         self.host(Host::Sys(f), args, []);
     }
@@ -91,7 +95,7 @@ impl<'a> Builder<'a> {
         wide(&mut tpl, string(title));
         tpl.push(10);
         wide(&mut tpl, "Segoe UI");
-        let mut ids = HashMap::default();
+        let mut ids = Vec::new();
         let mut actions = Vec::new();
         let mut handlers = Vec::new();
         let mut setup = Vec::new();
@@ -152,7 +156,7 @@ impl<'a> Builder<'a> {
                 let values = if matches!(values[0].form, Form::Text(_)) {
                     values
                 } else {
-                    ids.insert(values[0].name().unwrap(), (u64::from(id), kind));
+                    ids.push((values[0].name().unwrap(), (u64::from(id), kind)));
                     &values[1..]
                 };
                 let k = K(id.into());
@@ -304,7 +308,7 @@ impl<'a> Builder<'a> {
                 }
                 "on_result" => 4,
                 _ if id.is("start") => 1,
-                _ => ids[id.name().unwrap()].0,
+                _ => lookup(&ids, id.name().unwrap()).unwrap().0,
             };
             actions.push((target, matches!(target, 3 | 4).then_some(id), tail));
         }
@@ -415,11 +419,11 @@ impl<'a> Builder<'a> {
                 return self.service(Sys::Launch, &[f, h, v], Ty::Bool);
             }
             ("selection", [id]) => {
-                let (i, kind) = panel.ids[id.name().unwrap()];
+                let (i, kind) = lookup(&panel.ids, id.name().unwrap()).unwrap();
                 return self.service(Sys::Selection, &[h, K(i), K(choice(kind))], U64);
             }
             ("show" | "show_hex" | "read_text", [id, value]) => {
-                let (i, kind) = panel.ids[id.name().unwrap()];
+                let (i, kind) = lookup(&panel.ids, id.name().unwrap()).unwrap();
                 let id = K(i);
                 if op == "read_text" {
                     let b = self.buffer(value)?;

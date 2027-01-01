@@ -1,0 +1,9 @@
+; Net revenue per merchant and the leading merchant.
+(dict ids 8192) (buf sales i64 8192)
+(for line (lines)
+  (let merchant (slot ids (word line 0)))
+  (+= (get sales merchant) (parse i64 (word line 1))))
+(var best 0)
+(for i 1 (len ids)
+  (if (> (get sales i) (get sales best)) (set best i)))
+(print (key ids best) " " (get sales best))

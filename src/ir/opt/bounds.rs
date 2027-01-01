@@ -14,12 +14,30 @@ fn less(ops: &[Op], edges: &[Option<usize>], at: usize, when: bool, r: Reg, limi
     else {
         return false;
     };
-    sense == when
-        && b == limit
-        && (a == R(r)
-            || (at > 0
-                && edges[at].is_none()
-                && matches!(ops[at-1],Op::Set{d,s} if d==r && s==a && b!=R(d))))
+    // Inlining can leave a private copy of the slice length as well.
+    let same = |v: Src, copy: Src| {
+        if v == copy {
+            return true;
+        }
+        for i in (at.saturating_sub(12)..at).rev() {
+            if edges[i + 1].is_some() {
+                break;
+            }
+            match ops[i] {
+                Op::Set { d, s } if R(d) == copy && s == v => return true,
+                Op::Set { d, .. }
+                | Op::Load { d, .. }
+                | Op::Bin { d, .. }
+                | Op::Un { d, .. }
+                | Op::Cast { d, .. }
+                    if R(d) != v && R(d) != copy => {}
+                Op::Guard { .. } => {}
+                _ => break,
+            }
+        }
+        false
+    };
+    sense == when && same(a, R(r)) && same(b, limit)
 }
 
 // Unsigned upper bounds. A join with an unknown forward edge forgets
@@ -207,6 +225,31 @@ fn upper(high: &[(usize, u64)], epoch: usize, s: Src) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copied_limit_must_still_equal_the_tested_length() {
+        let ops = [
+            Op::Set { d: 2, s: R(0) },
+            Op::Set { d: 1, s: K(0) },
+            Op::Branch {
+                op: Lt,
+                ty: U64,
+                a: K(0),
+                b: R(0),
+                when: false,
+                to: 4,
+            },
+        ];
+        assert!(less(&ops, &[None; 3], 2, false, 1, R(2)));
+        assert!(!less(&ops, &[None, Some(3), None], 2, false, 1, R(2)));
+        let changed = [
+            ops[0].clone(),
+            Op::Set { d: 0, s: K(8) },
+            ops[1].clone(),
+            ops[2].clone(),
+        ];
+        assert!(!less(&changed, &[None; 4], 3, false, 1, R(2)));
+    }
+
     #[test]
     fn loop_bound_and_mask_preserve_first_possible_trap() {
         let guard = |b, trap| Op::Guard {

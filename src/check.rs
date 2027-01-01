@@ -684,7 +684,8 @@ impl<'a> Check<'a> {
                 found
             };
             if let Ty::Any(c) = ty {
-                binds.push((c, found));
+                let at = binds.partition_point(|b| b.0 < c);
+                binds.insert(at, (c, found));
             } else {
                 found.expect(ty, a.span)?;
             }
@@ -693,7 +694,6 @@ impl<'a> Check<'a> {
         let target = if binds.is_empty() {
             j
         } else {
-            binds.sort_unstable_by_key(|b| b.0);
             self.instance((j, binds))
         };
         self.body.calls.push(Call {

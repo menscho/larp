@@ -7,6 +7,7 @@ typedef uint16_t l_wchar;
 #ifdef L_WINSDK
 typedef MSG l_msg;
 #define L_WPARAM wParam
+#define L_LPARAM lParam
 #define L_HWND hwnd
 typedef HWND l_hwnd;
 #else
@@ -20,6 +21,7 @@ typedef struct {
     unsigned private_data;
 } l_msg;
 #define L_WPARAM w
+#define L_LPARAM l
 #define L_HWND window
 typedef void *l_hwnd;
 
@@ -45,7 +47,12 @@ enum { L_WM_CLOSE = 16, L_WM_INITDIALOG = 272, L_WM_COMMAND = 273,
        L_EVENT = 0x8001, L_LIMITTEXT = 0xc5, L_TEXTLENGTH = 14 };
 
 static void l_notify(void *h, unsigned action) {
-    if (!PostMessageW(h, L_EVENT, action, 0)) L_TRAP("R_UI");
+    if (!PostMessageW(h, L_EVENT, action, (intptr_t)h)) L_TRAP("R_UI");
+}
+
+/* An unrelated WM_APP+1 with zero parameters must not mean close. */
+static _Bool l_event(l_hwnd h, const l_msg *m) {
+    return m->L_HWND == h && m->message == L_EVENT && m->L_LPARAM == (intptr_t)h;
 }
 
 #ifdef L_DESKTOP
@@ -77,7 +84,7 @@ static unsigned l_next_event(void *h) {
         int ok = GetMessageW(&event, 0, 0, 0);
         if (ok < 0) L_TRAP("R_UI");
         if (!ok) return 0;
-        if (event.L_HWND == h && event.message == L_EVENT) return (unsigned)event.L_WPARAM;
+        if (l_event(h, &event)) return (unsigned)event.L_WPARAM;
         if (!IsDialogMessageW(h, &event)) {
             TranslateMessage(&event);
             DispatchMessageW(&event);

@@ -24,10 +24,13 @@ pub fn expand<'a>(nodes: &[Node<'a>]) -> Result<Option<Vec<Node<'a>>>> {
 }
 
 fn short(n: &Node, matches: bool) -> bool {
+    let Form::List(items) = &n.form else {
+        return false;
+    };
     match n.call() {
         Ok(("get", [_, _, _, ..]) | ("put", [_, _, _, _, ..])) => true,
         Ok(("match", _)) if matches => true,
-        _ => n.list().is_ok_and(|v| v.iter().any(|n| short(n, matches))),
+        _ => items.iter().any(|n| short(n, matches)),
     }
 }
 

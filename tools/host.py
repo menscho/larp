@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import tempfile
 import subprocess
 import sys
@@ -16,27 +17,60 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/ir/host.c"
 
 
+def strip_coff(obj):
+    """Keep external symbols and relocation targets. Larp links each section
+    independently and never reads file records or auxiliary symbol records."""
+    sections, table, count = struct.unpack_from("<H4xII", obj, 2)
+    out = bytearray(obj[:table])
+    out[4:8] = bytes(4)  # Timestamp
+    refs = {}
+    for i in range(sections):
+        start, n = struct.unpack_from("<I4xH", obj, 20 + 40 * i + 24)
+        for j in range(n):
+            at = start + 10 * j + 4
+            index, = struct.unpack_from("<I", obj, at)
+            refs.setdefault(index, []).append(at)
+
+    i = kept = 0
+    while i < count:
+        at = table + 18 * i
+        kind, extra = obj[at + 16:at + 18]
+        if kind == 2 or i in refs:
+            for at_ref in refs.pop(i, ()):
+                struct.pack_into("<I", out, at_ref, kept)
+            out.extend(obj[at:at + 17])
+            out.append(0)
+            kept += 1
+        i += 1 + extra
+    if refs or i != count:
+        sys.exit("invalid COFF symbol reference")
+    struct.pack_into("<I", out, 12, kept)
+    out.extend(obj[table + 18 * count:])  # String table
+    return bytes(out)
+
+
 def compile_host(source, *flags):
     zig = shutil.which("zig")
     if not zig:
         sys.exit("zig is not on PATH")
     lib = pathlib.Path(zig).resolve().parent / "lib/include"
     sdk = ["-fgnuc-version=4.2.1", "-internal-isystem", str(lib.parent / "libc/include/any-windows-any")]
+    arm = "-DL_ARM" in flags
+    arch = "aarch64" if arm else "x86_64"
     done = subprocess.run(
-        [zig, "clang", "-cc1", "-triple", "x86_64-unknown-windows-gnu", "-emit-obj",
+        [zig, "clang", "-cc1", "-triple", arch + "-unknown-windows-gnu", "-emit-obj",
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
-         "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
+         "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "generic" if arm else "x86-64",
          "-tune-cpu", "generic",
-         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE else ["-Oz"]),
+         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE and not arm and "-DL_MAC_X64" not in flags else ["-Oz"]),
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
          *(["-fno-unroll-loops"] if source == SOURCE else []),
          *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
         cwd=source.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))
-    # The header holds the only time stamp.
-    return done.stdout[:4] + bytes(4) + done.stdout[8:]
+    return strip_coff(done.stdout)
 
 
 def compile_wasi():
@@ -68,6 +102,27 @@ def test_host():
     short = "(print 7) (buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)"
     ramp = "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))"
     cases = [
+        ("""(buf a u64 257) (buf b u64 257)
+            (for j 0 257 (put a j (* j 77777777777)) (put b j (- 0 j)))
+            (print (sum x a (popcnt x)))
+            (var total 7)
+            (for k 1 257
+              (for j k 257 (+= total (popcnt (^ (get a j) (get b (- j k))))))
+              (print total))""", b""),
+        ("""(buf a u8 256) (print 17)
+            (for y 0 16 (for x 0 16 (put a (+ (* y 16) x 1) 7)))""", b""),
+        ("""(buf a u8 256) (print 18)
+            (for y 0 16 (for x 0 16 (put a (- (+ (* y 16) x) 1) 7)))""", b""),
+        ("""(for l (lines 128)
+              (for i 0 9 (print (word l i) "/" (part l ',' i))))""",
+         b"".join(b" " * i + b"ab,,c  d\te\r  ,xx,,\n" for i in range(34))),
+        ("""(for b (chunks)
+              (for i 0 256
+                (let k (u8 i))
+                (print (count x b (< x k)) " " (count x b (<= x k)) " "
+                       (count x b (> x k)) " " (count x b (>= x k)) " "
+                       (count x b (!= x k)) " " (count x b (== x k)))))""",
+         bytes(range(256)) + b"abc"),
         ("""(buf a u8 65567) (for i 0 (len a) (put a i 255))
             (print (sum i 0 (len a) (* (& i 31) (u64 (get a i)))))""", b""),
         (search, b""), (short, b""), (ramp, b""),
@@ -99,6 +154,8 @@ def test_host():
                 (set n (+ n j)))
               (print i (count_eq a true) n))""", b""),
         ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\r\n" + b"z"*32),
+        ("(for x (words 15) (print (len x)))",
+         (b"abc de\txy\r\n" + b"k"*15 + b" ")*320 + b"q"*16 + b" end"),
         ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\t" + b"z"*32),
         ("(print (sum (ints)))", b"42 111111111111111 1 "*100),
         ("""(buf b u8 256) (buf c u8 256) (let n (read b)) (copy b c)
@@ -107,6 +164,29 @@ def test_host():
               (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
          b"a"*96 + b"\n" + b"a"*33 + b"\xf0\x9f\x90\x88" + b"x"*64 + b"\xff"),
     ]
+    for ty in ("u32", "u64", "f32", "f64"):
+        cases.append((f"""(buf a {ty} 263)
+            (for j 0 263 (put a j 9))
+            (map x a (+ x 1)) (map x a (* x 3)) (map x a (- x 2))
+            (put a 249 7)
+            (for i 0 263
+              (let b (slice a 1 (+ i 1)))
+              (print (sum b) " " (count_eq b 28) " " (find_eq b 7) " " (find_eq b 2)))""", b""))
+    for ty, top in (("u32", 2**32-1), ("u64", 2**64-1)):
+        cases.append((f"""(buf a {ty} 257)
+            (for j 0 257 (put a j {top}))
+            (print (sum a))
+            (map x a (+ x 2))
+            (print (sum a) " " (find_eq a 1) " " (count_eq a 1))
+            (print 17)
+            (for j 0 258 (put a j 42))""", b""))
+    cases.append(("""(buf a f64 259)
+        (put a 0 1.0e20) (put a 1 1.0) (put a 2 -1.0e20) (put a 3 2.0)
+        (var total 3.0) (for x (slice a 3 259) (+= total x))
+        (print (sum a) " " total)
+        (put a 15 -0.0) (put a 16 (sqrt -1.0))
+        (print (find_eq a -0.0) " " (count_eq a 0.0) " " (find_eq a (get a 16)))""", b""))
+
     def run(cmd, data):
         result = subprocess.run(cmd, input=data, capture_output=True, timeout=15)
         assert result.returncode in (0, 101), result
@@ -132,7 +212,13 @@ def test_host():
 if __name__ == "__main__":
     if "--test" in sys.argv:
         sys.exit(test_host())
-    for path, new in [(SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
+    arm = ("-DL_ARM", "-U_WIN32", "-U_WIN64", "-fno-jump-tables")
+    io = SOURCE.with_name("unix_io.c")
+    for path, new in [(SOURCE.with_name("mac.obj"), compile_host(SOURCE, "-DL_MAC_X64", *arm[1:])),
+                      (SOURCE.with_name("arm.obj"), compile_host(SOURCE, *arm)),
+                      (SOURCE.with_name("arm_linux.obj"), compile_host(io, *arm, "-DL_LINUX")),
+                      (SOURCE.with_name("arm_mac.obj"), compile_host(io, *arm)),
+                      (SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
                       (SOURCE.with_name("linux.obj"), compile_host(SOURCE, "-DL_LINUX", "-U_WIN32", "-U_WIN64")),
                       (SOURCE.with_suffix(".wasm"), compile_wasi()),
                       *((SOURCE.with_name(f"{name}.obj"), compile_host(SOURCE.with_name(f"{name}.c")))

@@ -1,5 +1,4 @@
-//! Forms added in 0.6, each through the evaluator, the built-in generator and
-//! the C backend, plus the editing protocol.
+//! Forms added in 0.6, through the evaluator, the generator and the editing protocol.
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -27,9 +26,12 @@ impl Program {
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
         let mut modes = vec![vec!["eval", path]];
-        if cfg!(all(
-            any(windows, target_os = "linux"),
-            target_arch = "x86_64"
+        if cfg!(any(
+            larp_jit,
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
         )) {
             modes.push(vec!["run", path, "--backend", "fast"]);
         }
@@ -131,6 +133,13 @@ fn floats_print_the_shortest_exact_text() {
     ] {
         prints(&format!("(print {value})"), "", &format!("{text}\n"));
     }
+    // The upper half of a computed f32 is not defined and must not show.
+    prints(
+        "(result R f32) (let r (parse R \"1e10\"))
+         (list a u8) (append a 1 (min (unwrap r) 3)) (append a (max (unwrap r) 3)) (print a)",
+        "",
+        "1310000000000\n",
+    );
 }
 
 #[test]

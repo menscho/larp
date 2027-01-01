@@ -844,18 +844,20 @@ class Server:
     def ask(self, **request):
         self.p.stdin.write(json.dumps(request).encode() + b"\n")
         self.p.stdin.flush()
-        return json.loads(self.p.stdout.readline())
+        if not (reply := self.p.stdout.readline()):
+            raise SystemExit(f"the compiler ended with {self.p.wait():#x} on\n{request['source']}")
+        return json.loads(reply)
 
 
 class Backends:
     def __init__(self, compiler, folder):
         self.compiler, self.folder, self.local = compiler, Path(folder), threading.local()
 
-    def eval(self, source, stdin, args):
+    def eval(self, source, stdin, args, **limits):
         if not hasattr(self.local, "server"):
             self.local.server = Server(self.compiler)
         r = self.local.server.ask(op="run", source=source, run={
-            "stdin": stdin.decode("latin-1"), "args": list(args), "encoding": "latin-1"})
+            "stdin": stdin.decode("latin-1"), "args": list(args), "encoding": "latin-1", **limits})
         if not r["ok"]:
             return "rejected", r["diagnostics"][0]
         r = r["result"]

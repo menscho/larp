@@ -1,0 +1,11 @@
+; Stereo channel energy and cross-correlation.
+(buf a f32 1048576) (buf b f32 1048576)
+(for i 0 (len a)
+  (put a i (/ (f32 (i16 (* i 751))) 32768.0))
+  (put b i (/ (f32 (i16 (* i 753))) 32768.0)))
+(let aa (sum x a (* x x))) (let bb (sum y b (* y y)))
+(var best 0.0)
+(for lag 0 32
+  (let dot (sum j lag (len a) (* (get a j) (get b (- j lag)))))
+  (set best (max best (/ dot (sqrt (* aa bb))))))
+(print (fixed best 6))

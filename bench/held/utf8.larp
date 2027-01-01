@@ -1,0 +1,7 @@
+; Code points and storage overhead in valid UTF-8.
+(var bytes 0) (var ascii 0) (var wide 0)
+(for block (chunks)
+  (+= bytes (len block))
+  (+= ascii (count c block (< c 128)))
+  (+= wide (count c block (>= c 192))))
+(print (+ ascii wide) " " wide " " (- (- bytes ascii) wide))

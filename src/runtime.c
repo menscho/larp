@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#ifdef L_LINUX
+#if defined(L_LINUX) || defined(L_ARM) || defined(L_MAC_X64)
+#if defined(L_ARM) || defined(L_MAC_X64)
+int64_t l_syscall(int, int, const void *, uint64_t);
+_Noreturn void l_exit(unsigned);
+#else
 uintptr_t *linux_stack;
 /* The kernel supplies a 16-byte aligned stack. Block SIGPIPE so a closed
    pipe returns EPIPE to l_raw. Reserve the Win64 home space before call. */
@@ -30,6 +34,7 @@ _Noreturn static void l_exit(unsigned status) {
     l_syscall(231, (int)status, 0, 0);
     __builtin_unreachable();
 }
+#endif
 static void l_raw(int fd, const void *buf, uint64_t len) {
     const uint8_t *p = buf;
     while (len) {
@@ -153,7 +158,7 @@ static void l_put(int fd, const void *buf, uint64_t len) {
 #endif
 #ifdef L_BUFFER
     if (!l_redirected) {
-#if defined(L_LINUX) || defined(L_WASI)
+#if defined(L_LINUX) || defined(L_WASI) || defined(L_ARM) || defined(L_MAC_X64)
         l_redirected=1;
 #elif defined(_WIN32)
         l_dword mode;
@@ -185,7 +190,7 @@ static void l_write(int fd, const void *buf, uint64_t len) {
 
 static uint64_t l_read(uint8_t *buf, uint64_t len) {
     l_flush();
-#ifdef L_LINUX
+#if defined(L_LINUX) || defined(L_ARM) || defined(L_MAC_X64)
     int64_t n = l_syscall(0, 0, buf, len);
     if (n >= 0) return (uint64_t)n;
 #elif defined(L_WASI)
