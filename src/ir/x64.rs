@@ -92,8 +92,12 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
-fn indexed_after(add: &Op, ops: &[Op]) -> bool {
-    let Op::Bin { d, .. } = add else { return false };
+// A predicted branch can start a dependent load before the comparison
+// finishes. Both a conditional move and a carry would serialize it.
+fn indexed_after(update: &Op, ops: &[Op]) -> bool {
+    let (Op::Bin { d, .. } | Op::Set { d, .. }) = update else {
+        return false;
+    };
     let op = match ops {
         [Op::Guard { .. }, op, ..] | [op, ..] => op,
         _ => return false,
@@ -1457,6 +1461,7 @@ impl Gen<'_> {
                     && incoming[k + 1] == 0
                     && !dead[k + 1]
                     && let Op::Set { d, s: Src::R(src) } = ops[k + 1]
+                    && !indexed_after(&ops[k + 1], &ops[k + 2..])
                     && let Loc::R(t) = self.at(d)
                     && let Op::Branch {
                         op, ty, a, b, when, ..
@@ -1488,9 +1493,7 @@ impl Gen<'_> {
                     && incoming[k + 1..end].iter().all(|i| *i == 0)
                     && (end == k + 2 || matches!(ops[k+2],Op::Set{d,s:Src::R(r)} if d==r))
                     && !dead[k + 1]
-                    // A predicted branch can start a dependent load before
-                    // the comparison finishes. Carry would serialize it.
-                    && !indexed_after(&ops[k+1],&ops[end..])
+                    && !indexed_after(&ops[k + 1], &ops[end..])
                     && self.increment(&ops[k], &ops[k + 1])
                 {
                     skip = end;
@@ -1928,6 +1931,9 @@ mod tests {
         };
         assert!(indexed_after(&inc, &[check, load(1)]));
         assert!(!indexed_after(&inc, &[load(3)]));
+        let select = Op::Set { d: 1, s: Src::R(3) };
+        assert!(indexed_after(&select, &[load(1)]));
+        assert!(!indexed_after(&select, &[load(3)]));
     }
     #[test]
     fn index_displacement_is_in_bytes() {
