@@ -67,6 +67,14 @@ impl<'a> Plain<'a> {
                 self.limit(Bin::Ge, I64, v.p[0], Src::K(0), "R_OVERFLOW", at);
                 v.p.clone()
             }
+            (Mix(_), Mix(m)) => return self.mixed(v, m, at),
+            (_, Mix(m)) if self.mask(v.t) != 0 => return self.mixed(v, m, at),
+            (Mix(_), Float) => return self.mixed_float(v, at),
+            (Mix(_), Int | Nat | Wide) => {
+                let v = self.solo(v, mix::BOOL | mix::INT, "R_TYPE", at);
+                return self.coerce(&Self::whole_of(&v), to, at);
+            }
+            (Mix(_), Bool | Str | Bytes) => return self.solo(v, self.mask(to), "R_TYPE", at),
             (None, Opt(_)) => return self.zero(to),
             (Opt(_), Opt(b)) => {
                 let inner = self.inside(v);
@@ -159,6 +167,7 @@ impl<'a> Plain<'a> {
             T::Int => Ok(v.clone()),
             T::Bool | T::Any => Ok(Value::new(T::Int, &v.p)),
             T::Nat | T::Wide | T::Opt(_) => Ok(self.coerce(v, T::Int, at)),
+            T::Mix(m) if m & (mix::BOOL | mix::INT) != 0 => Ok(self.coerce(v, T::Int, at)),
             t => self.wrong(at, "int", t),
         }
     }
@@ -340,37 +349,13 @@ impl<'a> Plain<'a> {
             }
             ("neg" | "pos" | "~", [x]) => {
                 let v = self.load_at(x)?;
-                match (op, v.t) {
-                    (_, T::Any) | ("pos", T::Int | T::Float | T::Nat | T::Wide) => Ok(v),
-                    ("neg", T::Float) => {
-                        let d = self.b.reg(F64);
-                        let a = v.p[0];
-                        let ty = F64;
-                        self.b.ops.push(Op::Un {
-                            op: Un::Neg,
-                            ty,
-                            d,
-                            a,
-                        });
-                        Ok(Value::new(T::Float, &[Src::R(d)]))
-                    }
-                    ("~", T::Wide) => {
-                        let p = [(U64, 0), (I64, 1)];
-                        let p = p.map(|(ty, i)| self.b.bin(Bin::Xor, ty, v.p[i], Src::K(u64::MAX)));
-                        Ok(Value::new(T::Wide, &p))
-                    }
-                    ("neg", T::Wide) => self.arith("-", &Self::int(0), &v, span, n),
-                    ("~", _) => {
-                        let v = self.as_int(&v, x.span)?;
-                        let r = self.b.bin(Bin::Xor, I64, v.p[0], Src::K(u64::MAX));
-                        Ok(Value::new(T::Int, &[r]))
-                    }
-                    ("neg", T::Nat) if self.wide => self.arith("-", &Self::int(0), &v, span, n),
-                    _ => {
-                        let v = self.as_int(&v, x.span)?;
-                        self.arith("-", &Self::int(0), &v, span, n)
-                    }
-                }
+                let want = if op == "~" {
+                    mix::INT | mix::BOOL
+                } else {
+                    mix::NUMBER
+                };
+                let v = self.solo(&v, want, "R_TYPE", x.span);
+                self.cases(&v, None, "R_TYPE", x.span, &mut |p, v| p.sign(op, v, x, n))
             }
             ("+" | "-" | "*" | "/" | "//" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>", [a, b]) => {
                 self.operation(op, a, b, n)
@@ -388,6 +373,41 @@ impl<'a> Plain<'a> {
             ),
             ("*", _) => self.plain(n, "* is only supported in a list, print or a call of zip"),
             _ => self.plain(n, "this form is not supported"),
+        }
+    }
+    /// A sign in front of a number.
+    fn sign(&mut self, op: &str, v: &Value, x: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
+        let span = n.span;
+        match (op, v.t) {
+            (_, T::Any) | ("pos", T::Int | T::Float | T::Nat | T::Wide) => Ok(v.clone()),
+            ("neg", T::Float) => {
+                let d = self.b.reg(F64);
+                let a = v.p[0];
+                let ty = F64;
+                self.b.ops.push(Op::Un {
+                    op: Un::Neg,
+                    ty,
+                    d,
+                    a,
+                });
+                Ok(Value::new(T::Float, &[Src::R(d)]))
+            }
+            ("~", T::Wide) => {
+                let p = [(U64, 0), (I64, 1)];
+                let p = p.map(|(ty, i)| self.b.bin(Bin::Xor, ty, v.p[i], Src::K(u64::MAX)));
+                Ok(Value::new(T::Wide, &p))
+            }
+            ("neg", T::Wide) => self.arith("-", &Self::int(0), v, span, n),
+            ("~", _) => {
+                let v = self.as_int(v, x.span)?;
+                let r = self.b.bin(Bin::Xor, I64, v.p[0], Src::K(u64::MAX));
+                Ok(Value::new(T::Int, &[r]))
+            }
+            ("neg", T::Nat) if self.wide => self.arith("-", &Self::int(0), v, span, n),
+            _ => {
+                let v = self.as_int(v, x.span)?;
+                self.arith("-", &Self::int(0), &v, span, n)
+            }
         }
     }
     fn branch(&mut self, c: Cell, out: &[Reg], n: &'a Node<'a>) -> Result<()> {
@@ -471,6 +491,13 @@ impl<'a> Plain<'a> {
                 (Bin::Ne, U64, any, zero)
             }
             T::Float => (Bin::Ne, F64, v.p[0], zero),
+            T::Mix(_) => {
+                let r = self.cases(v, Some(T::Bool), "", Span::default(), &mut |p, x| {
+                    let t = p.truth(x);
+                    Ok(p.bool(t))
+                });
+                (Bin::Ne, Ty::Bool, r.map_or(zero, |v| v.p[0]), zero)
+            }
             T::Str | T::Bytes => (Bin::Ne, U64, v.p[1], zero),
             T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => {
                 (Bin::Ne, U64, self.length(v), zero)
@@ -631,6 +658,7 @@ impl<'a> Plain<'a> {
         (Bin::Ne, I64, Src::K(0), Src::K(0))
     }
     pub fn compare(&mut self, op: &str, a: &Value, b: &Value, at: Span) -> Result<Test> {
+        let name = op;
         let op = Bin::parse(op).unwrap();
         if matches!(op, Bin::Eq | Bin::Ne) {
             let t = self.equal(a, b, at)?;
@@ -640,6 +668,10 @@ impl<'a> Plain<'a> {
         let zero = Src::K(0);
         Ok(match (a.t, b.t) {
             (T::Any, _) | (_, T::Any) => Self::never(),
+            (T::Mix(_), _) | (_, T::Mix(_)) => {
+                let r = self.mixed_compare(name, &a, &b, at)?;
+                (Bin::Ne, Ty::Bool, r.p[0], zero)
+            }
             (T::Wide, T::Int | T::Nat | T::Bool | T::Wide)
             | (T::Int | T::Nat | T::Bool, T::Wide) => {
                 let ([al, ah], [bl, bh]) = (self.broad(&a), self.broad(&b));
@@ -702,6 +734,19 @@ impl<'a> Plain<'a> {
         let (a, b) = (self.unwrap(a, at), self.unwrap(b, at));
         Ok(match (a.t, b.t) {
             (T::Any, _) | (_, T::Any) => Src::K(0),
+            (T::Mix(_), _) | (_, T::Mix(_)) => {
+                let want = Some(T::Int);
+                let r = self.pairs(&a, &b, want, at, &mut |p, x, y| {
+                    let mut f = |p: &mut Self, x: &Value, y: &Value| {
+                        Ok(Value::new(T::Int, &[p.order(x, y, at)?]))
+                    };
+                    if p.numeric(x.t) && p.numeric(y.t) {
+                        return p.numbers(x, y, want, at, &mut f);
+                    }
+                    f(p, x, y)
+                })?;
+                r.p[0]
+            }
             (T::Str, T::Str) | (T::Bytes, T::Bytes) => self.lib("_compare", &[a, b], at)?.p[0],
             (T::List(_), T::List(_)) => self.lib("_compare_lists", &[a, b], at)?.p[0],
             (T::Row(_), T::Row(_) | T::Tuple(_)) | (T::Tuple(_), T::Row(_)) => {
@@ -764,6 +809,9 @@ impl<'a> Plain<'a> {
                 self.b.set(d, r);
                 self.b.mark(end);
                 (Bin::Ne, Ty::Bool, Src::R(d), zero)
+            }
+            (Mix(_), t) | (t, Mix(_)) if self.mask(t) != 0 => {
+                (Bin::Ne, Ty::Bool, self.mixed_equal(a, b, at)?, zero)
             }
             (Wide, Int | Nat | Bool | Wide) | (Int | Nat | Bool, Wide) => {
                 let ([al, ah], [bl, bh]) = (self.broad(a), self.broad(b));
@@ -834,7 +882,7 @@ impl<'a> Plain<'a> {
         })
     }
     /// The tag and the inside of a value that may be None.
-    fn opened(&mut self, v: &Value) -> (Src, Value) {
+    pub fn opened(&mut self, v: &Value) -> (Src, Value) {
         match v.t {
             T::Opt(_) => (v.p[0], self.inside(v)),
             _ => (Src::K(1), v.clone()),
@@ -873,7 +921,7 @@ impl<'a> Plain<'a> {
     }
     /// A key as the type of the container, and whether it kept its value. A key
     /// of an unrelated type has no such form.
-    fn fit(&mut self, v: &Value, to: T, at: Span) -> Option<(Value, Src)> {
+    pub fn fit(&mut self, v: &Value, to: T, at: Span) -> Option<(Value, Src)> {
         use T::*;
         let yes = Src::K(1);
         let and = |p: &mut Self, a: Src, b: Src| match (a, b) {
@@ -942,6 +990,9 @@ impl<'a> Plain<'a> {
                 let (x, ok) = self.fit(&inner, to, at)?;
                 (x, and(self, v.p[0], ok))
             }
+            (Mix(m), Mix(n)) if m & n & !mix::WIDE == m & !mix::WIDE => (self.mixed(v, n, at), yes),
+            (Mix(_), _) => self.plain_key(v, to, at)?,
+            (t, Mix(n)) if self.mask(t) != 0 => self.mixed_key(v, n, at),
             (Tuple(_), Tuple(_)) => {
                 let (from, types) = (self.elements(v.t), self.elements(to));
                 if from.len() != types.len() {
@@ -993,9 +1044,12 @@ impl<'a> Plain<'a> {
         Ok(Src::R(d))
     }
     /// Whether a value can be in a container of `t`.
-    fn kin(&self, a: T, b: T) -> bool {
+    pub fn kin(&self, a: T, b: T) -> bool {
         use T::*;
-        let plain = |t| matches!(t, Int | Nat | Wide | Float | Bool);
+        let group = |t| match self.mask(t) {
+            m if m & mix::NUMBER != 0 => m | mix::NUMBER,
+            m => m,
+        };
         match (a, b) {
             (Any, _) | (_, Any) => true,
             (None, Opt(_)) => true,
@@ -1003,7 +1057,9 @@ impl<'a> Plain<'a> {
             (a, Opt(b)) => self.kin(a, self.of(b)),
             (Tuple(x), Tuple(y)) => self.tuples[x as usize].len() == self.tuples[y as usize].len(),
             (Tuple(_), Row(_)) | (Row(_), Tuple(_)) => true,
-            _ => plain(a) && plain(b) || std::mem::discriminant(&a) == std::mem::discriminant(&b),
+            _ => {
+                group(a) & group(b) != 0 || std::mem::discriminant(&a) == std::mem::discriminant(&b)
+            }
         }
     }
     fn contains(&mut self, v: &Value, n: &'a Node<'a>) -> Result<Test> {
@@ -1052,6 +1108,7 @@ impl<'a> Plain<'a> {
             }
         }
         let c = self.load_at(n)?;
+        let c = self.solo(&c, mix::STR | mix::BYTES, "R_TYPE", at);
         let (T::List(k) | T::Set(k) | T::Dict(k, ..)) = c.t else {
             if let (T::Str, T::Str) | (T::Bytes, T::Bytes) = (v.t, c.t) {
                 let end = Value::new(T::Int, &[c.p[1]]);
@@ -1243,6 +1300,7 @@ impl<'a> Plain<'a> {
                 }
                 return Ok(r);
             }
+            (_, Mix(_), _) | (_, _, Mix(_)) => return self.mixed_arith(op, a, b, at, n),
             (_, x, y) if number(x) && number(y) => {}
             (_, x, y) => {
                 let fix = match (op, x, y) {
@@ -1267,12 +1325,18 @@ impl<'a> Plain<'a> {
                 "+" => self.b.bin(Bin::Add, F64, x, y),
                 "-" => self.b.bin(Bin::Sub, F64, x, y),
                 "*" => self.b.bin(Bin::Mul, F64, x, y),
-                "/" | "//" | "%" => {
+                "//" | "%" => {
+                    self.check(Bin::Ne, F64, y, Src::K(0), "R_ZERO", at);
+                    let name = if op == "%" {
+                        "_float_rest"
+                    } else {
+                        "_float_floor"
+                    };
+                    return self.lib(name, &[x, y].map(|p| Value::new(Float, &[p])), at);
+                }
+                "/" => {
                     self.check(Bin::Ne, F64, y, Src::K(0), "R_ZERO", at);
                     let q = self.b.bin(Bin::Div, F64, x, y);
-                    if op != "/" {
-                        return self.plain(n, "// and % work on integers, use math.floor(a / b)");
-                    }
                     if a.t == Int && b.t == Int {
                         // Large numbers would be rounded twice.
                         let d = self.b.reg(F64);
@@ -1302,6 +1366,12 @@ impl<'a> Plain<'a> {
         }
         if a.t == Wide || b.t == Wide || self.wide && !self.library_code() && self.grows(op, a, b) {
             return self.wide_arith(op, a, b, at);
+        }
+        if let (Bool, Bool, "&" | "|" | "^") = (a.t, b.t, op) {
+            let r = self
+                .b
+                .bin(Bin::parse(op).unwrap(), Ty::Bool, a.p[0], b.p[0]);
+            return Ok(Value::new(Bool, &[r]));
         }
         let t = if a.t == Nat || b.t == Nat { Nat } else { Int };
         let ty = if t == Nat { U64 } else { I64 };
@@ -1453,7 +1523,7 @@ impl<'a> Plain<'a> {
         self.limit(Bin::Ne, Ty::Bool, p[0], Src::K(0), "R_OVERFLOW", at);
         Ok(Value::new(T::Wide, &p[1..]))
     }
-    fn pick(&mut self, test: Src, yes: Src, no: Src) -> Src {
+    pub fn pick(&mut self, test: Src, yes: Src, no: Src) -> Src {
         let d = self.b.reg(I64);
         let end = self.b.label();
         self.b.set(d, yes);
@@ -1777,6 +1847,7 @@ impl<'a> Plain<'a> {
     /// A list with the same elements, or the list itself.
     pub fn list_of(&mut self, v: &Value, at: Span) -> Result<Value> {
         let v = self.unwrap(v, at);
+        let v = self.solo(&v, mix::STR | mix::BYTES, "R_TYPE", at);
         match v.t {
             T::List(_) => Ok(v),
             T::Row(c) => Ok(Value::new(T::List(c), &v.p)),
@@ -1867,6 +1938,7 @@ impl<'a> Plain<'a> {
     }
     /// The element of a container at an index or a key.
     pub fn item(&mut self, c: &Value, i: &Value, at: Span) -> Result<Value> {
+        let c = &self.solo(c, mix::STR | mix::BYTES, "R_TYPE", at);
         match c.t {
             T::Any => Ok(self.any()),
             T::Row(_) => {
@@ -1888,14 +1960,15 @@ impl<'a> Plain<'a> {
                 Ok(Value::new(T::Str, &[p, Src::K(1)]))
             }
             T::Dict(k, values, kind) => {
-                if kind == 1 {
+                let makes = !matches!(kind, 0 | 2);
+                if makes {
                     self.merge(k, i.t, "a key", at)?;
                 }
                 let t = self.of(k);
                 if !self.kin(i.t, t) {
                     return self.wrong(at, &format!("a key of type {}", self.show(t)), i.t);
                 }
-                let e = if kind == 1 {
+                let e = if makes {
                     let key = self.coerce(i, t, at);
                     self.lib("_slot", &[c.clone(), key], at)?.p[0]
                 } else {
@@ -2085,6 +2158,7 @@ impl<'a> Plain<'a> {
         step: Option<&'a Node<'a>>,
         at: Span,
     ) -> Result<Value> {
+        let c = &self.solo(c, mix::STR | mix::BYTES, "R_TYPE", at);
         let text = matches!(c.t, T::Str | T::Bytes);
         if c.t == T::Any {
             return Ok(self.any());
@@ -2222,6 +2296,14 @@ impl<'a> Plain<'a> {
                     }
                     let types: Vec<_> = items.iter().map(|n| self.annotation(n)).collect();
                     return self.tuple_at(n, &types);
+                }
+                if base.is("Union") {
+                    let c = self.cell_at(n, "");
+                    for n in items {
+                        let t = self.annotation(n);
+                        self.join(c, t);
+                    }
+                    return self.of(c);
                 }
                 if base.is("Optional") {
                     let inner = self.annotation(&items[0]);

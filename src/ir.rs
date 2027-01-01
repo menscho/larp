@@ -83,6 +83,8 @@ pub enum Un {
     Ctz,
     Abs,
     Sqrt,
+    /// The same bits in a register of the other kind. The type is the new one.
+    Bits,
 }
 
 /// Services outside the register machine. Addresses are arena offsets in the
@@ -495,6 +497,7 @@ pub fn un(op: Un, ty: Ty, a: u64) -> u64 {
     let bits = u32::from(ty.bits());
     let raw = if bits == 64 { a } else { a & ((1 << bits) - 1) };
     match (op, ty) {
+        (Un::Bits, _) => a,
         (Un::Neg, Ty::F(64)) => a ^ 1 << 63,
         (Un::Neg, Ty::F(_)) => a ^ 1 << 31,
         (Un::Neg, _) => extend(ty, a.wrapping_neg()),

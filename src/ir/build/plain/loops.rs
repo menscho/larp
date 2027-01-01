@@ -222,7 +222,8 @@ impl<'a> Plain<'a> {
         Ok(Iter::Dict { d, i, live, what })
     }
     pub fn over(&mut self, v: &Value, at: Span) -> Result<Iter<'a>> {
-        let v = self.keep(v);
+        let v = self.solo(v, mix::STR | mix::BYTES, "R_TYPE", at);
+        let v = self.keep(&v);
         Ok(match v.t {
             T::Dict(..) => return self.entries(&v, 0, at),
             T::Set(_) => {

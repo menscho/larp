@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod calls;
 mod format;
 mod loops;
+mod mix;
 mod values;
 
 type Cell = u32;
@@ -33,12 +34,14 @@ enum T {
     List(Cell),
     Set(Cell),
     /// Keys, values, and what a missing key does: 0 fails, 1 gets an empty
-    /// value, 2 counts as zero.
+    /// value, 2 counts as zero, and from 3 on gets the zero of a scalar.
     Dict(Cell, Cell, u8),
     Tuple(u32),
     /// A tuple of any length, kept like a list.
     Row(Cell),
     Opt(Cell),
+    /// One of several scalars, as the kinds of mix.rs.
+    Mix(u8),
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +104,7 @@ const KINDS: &[(&str, &str)] = &[
     ("OverflowError", "ArithmeticError"),
     ("OSError", "Exception"),
     ("UnicodeDecodeError", "ValueError"),
+    ("AttributeError", "Exception"),
 ];
 
 static PRELUDE: &str = include_str!("plain/prelude.larp");
@@ -180,6 +184,8 @@ struct Plain<'a> {
     kinds: Vec<(&'a str, &'a str)>,
     /// What earlier passes found, which also must come to rest.
     flagged: BTreeSet<(usize, &'a str)>,
+    /// Variables that need one type for all versions.
+    loose: BTreeSet<Cell>,
     /// Assignments that start another version of a variable.
     split: HashMap<(usize, u32), u32>,
     /// Variables that come around a loop with another version.
@@ -254,6 +260,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         instances: HashMap::default(),
         kinds: KINDS.to_vec(),
         flagged: BTreeSet::new(),
+        loose: BTreeSet::new(),
         split: HashMap::default(),
         turned: BTreeSet::new(),
         caught: BTreeSet::new(),
@@ -707,7 +714,7 @@ impl<'a> Plain<'a> {
     fn join(&mut self, c: Cell, t: T) -> bool {
         let before = self.of(c);
         // A failed attempt must not leave a mark.
-        if !self.agree(before, t, 0) {
+        if !self.agree(before, t, false, 0) {
             return false;
         }
         let fits = self.join_types(c, t);
@@ -719,18 +726,21 @@ impl<'a> Plain<'a> {
         }
         fits
     }
-    /// Whether one type can hold the values of both.
-    fn agree(&self, a: T, b: T, depth: u32) -> bool {
+    /// Whether one type can hold the values of both, when `strict` without
+    /// mixing kinds that are apart so far.
+    fn agree(&self, a: T, b: T, strict: bool, depth: u32) -> bool {
         use T::*;
-        let inner = |x: Cell, y: Cell| self.agree(self.of(x), self.of(y), depth + 1);
-        let number = |t| matches!(t, Int | Nat | Wide | Float);
+        let inner = |x: Cell, y: Cell| self.agree(self.of(x), self.of(y), strict, depth + 1);
+        let whole = |t| matches!(t, Int | Nat | Wide);
         match (a, b) {
             _ if a == b || depth > 20 => true,
             (Any | None, _) | (_, Any | None) => true,
-            (Opt(x), y) => self.agree(self.of(x), y, depth + 1),
-            (x, Opt(y)) => self.agree(x, self.of(y), depth + 1),
+            (Opt(x), y) => self.agree(self.of(x), y, strict, depth + 1),
+            (x, Opt(y)) => self.agree(x, self.of(y), strict, depth + 1),
             (List(x), List(y)) | (Set(x), Set(y)) | (Row(x), Row(y)) => inner(x, y),
-            (Dict(k, v, _), Dict(l, w, _)) => inner(k, l) && inner(v, w),
+            (Dict(k, v, f), Dict(l, w, g)) => {
+                (f == g || f < 3 || g < 3) && inner(k, l) && inner(v, w)
+            }
             (Tuple(x), Tuple(y)) => {
                 let (x, y) = (&self.tuples[x as usize], &self.tuples[y as usize]);
                 let same = x.len() == y.len();
@@ -741,7 +751,8 @@ impl<'a> Plain<'a> {
             (Tuple(x), Row(y)) | (Row(y), Tuple(x)) => {
                 self.tuples[x as usize].iter().all(|x| inner(*x, y))
             }
-            _ => number(a) && number(b),
+            _ if strict => whole(a) && whole(b),
+            _ => self.mask(a) != 0 && self.mask(b) != 0,
         }
     }
     /// Whether a value would be a part of itself.
@@ -770,13 +781,13 @@ impl<'a> Plain<'a> {
                 self.put_cell(c, t);
                 true
             }
-            (_, Any) | (Opt(_), None) | (Float, Int | Nat | Wide) | (Wide, Int | Nat) => true,
+            (_, Any) | (Opt(_), None) | (Wide, Int | Nat) => true,
             (Int, Nat) | (Nat, Int) if self.wide => {
                 self.put_cell(c, Wide);
                 true
             }
             (Nat, Int) => true,
-            (None, Opt(_)) | (Int | Nat | Wide, Float) | (Int, Nat) | (Int | Nat, Wide) => {
+            (None, Opt(_)) | (Int, Nat) | (Int | Nat, Wide) => {
                 self.put_cell(c, t);
                 true
             }
@@ -817,6 +828,10 @@ impl<'a> Plain<'a> {
                 self.put_cell(c, t);
                 self.join(c, now)
             }
+            _ if self.mask(now) != 0 && self.mask(t) != 0 => {
+                self.put_cell(c, Mix(self.mask(now) | self.mask(t)));
+                true
+            }
             _ => false,
         }
     }
@@ -826,16 +841,7 @@ impl<'a> Plain<'a> {
             return Ok(());
         }
         let (a, b) = (self.show(now), self.show(t));
-        let fix = match (now, t) {
-            (T::Str, T::Int | T::Nat | T::Wide | T::Float) => ", convert with str(...)",
-            (T::Int, T::Bool | T::Str) => ", convert with int(...)",
-            (T::Bool, T::Int) => ", use True and False",
-            _ => "",
-        };
-        Err(at.err(
-            "E_TYPE",
-            format!("{what} is {a} elsewhere and {b} here{fix}"),
-        ))
+        Err(at.err("E_TYPE", format!("{what} is {a} elsewhere and {b} here")))
     }
     fn show(&self, t: T) -> String {
         self.describe(t, 0)
@@ -860,6 +866,11 @@ impl<'a> Plain<'a> {
             T::Dict(k, v, _) => format!("dict[{}, {}]", c(k), c(v)),
             T::Opt(a) => format!("{} | None", c(a)),
             T::Row(a) => format!("tuple[{}, ...]", c(a)),
+            T::Mix(m) => {
+                let names = ["bool", "int", "float", "str", "bytes"];
+                let all = names.iter().enumerate().filter(|(i, _)| m >> i & 1 != 0);
+                all.map(|(_, s)| *s).collect::<Vec<_>>().join(" | ")
+            }
             T::Tuple(id) => {
                 let v: Vec<_> = self.tuples[id as usize].iter().map(|x| c(*x)).collect();
                 format!("tuple[{}]", v.join(", "))
@@ -900,6 +911,7 @@ impl<'a> Plain<'a> {
             T::Nat | T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => vec![U64],
             T::Wide => vec![U64, I64],
             T::Str | T::Bytes => vec![U64; 2],
+            T::Mix(m) => vec![U64; 1 + Self::width(m)],
             T::Opt(c) => {
                 let mut v = vec![Ty::Bool];
                 v.extend(self.parts(self.of(c)));
@@ -963,6 +975,8 @@ impl<'a> Plain<'a> {
             "R_ZERO" => ("ZeroDivisionError", "division by zero"),
             "R_KEY" => ("KeyError", "missing key"),
             "R_NONE" => ("TypeError", "the value is None"),
+            "R_TYPE" => ("TypeError", "the value has another type"),
+            "R_ATTRIBUTE" => ("AttributeError", "the value has no such method"),
             "R_ASSERT" => ("AssertionError", ""),
             "R_EMPTY" => ("IndexError", "pop from empty list"),
             "R_END" => ("EOFError", "end of input"),
@@ -1145,8 +1159,15 @@ impl<'a> Plain<'a> {
                 self.changed = true;
             }
         }
-        let k = self.known.version(self.vars[v].cell);
+        let first = self.vars[v].cell;
+        let k = match self.loose.contains(&first) {
+            true => 0,
+            false => self.known.version(first),
+        };
         if k == MIXED {
+            if self.mixable(v) {
+                return Value::new(T::Any, &[Src::K(0)]);
+            }
             let text = format!("'{name}' has another type on one of the ways to this place");
             self.errors.push(at.err("E_TYPE", text));
             return Value::new(T::Any, &[Src::K(0)]);
@@ -1155,6 +1176,20 @@ impl<'a> Plain<'a> {
         let t = self.of(self.vars[v].cell);
         let p = self.regs(v).into_iter().map(Src::R).collect();
         Value { t, p }
+    }
+    /// Let one type hold all versions of a variable, if there is one.
+    fn mixable(&mut self, v: usize) -> bool {
+        let first = self.vars[v].cell;
+        let all = (1..).map_while(|k| self.versions.get(&(v, k)));
+        let all: Vec<T> = all.map(|v| self.of(self.vars[*v].cell)).collect();
+        let fits = |a: T, b: T| self.agree(a, b, false, 0);
+        let good = all
+            .iter()
+            .all(|a| all.iter().all(|b| fits(*a, *b)) && fits(self.of(first), *a));
+        if good && self.loose.insert(first) {
+            self.changed = true;
+        }
+        good
     }
     fn write_var(&mut self, v: usize, name: &str, value: &Value, at: Span) -> Result<()> {
         let first = self.vars[v].cell;
@@ -1169,6 +1204,10 @@ impl<'a> Plain<'a> {
             self.known.insert(v);
             return Ok(());
         }
+        let loose = self.loose.contains(&first);
+        if loose {
+            self.merge(first, value.t, &format!("'{name}'"), at)?;
+        }
         let site = (self.me, at.start);
         let mut k = self.split.get(&site).copied().unwrap_or_else(|| {
             // A type that is not known yet most likely stays what it was.
@@ -1176,15 +1215,20 @@ impl<'a> Plain<'a> {
             let fits = now != MIXED && now != 0;
             let cell = fits.then(|| self.versions.get(&(v, now))).flatten();
             let t = cell.map(|v| self.of(self.vars[*v].cell));
-            if t.is_some_and(|t| self.agree(t, value.t, 0)) {
+            if t.is_some_and(|t| self.agree(t, value.t, true, 0)) {
                 self.split.insert(site, now);
                 now
             } else {
                 0
             }
         });
+        if loose {
+            k = 0;
+        }
         let mut slot = self.version(v, k);
-        while !self.join(self.vars[slot].cell, value.t) {
+        while !loose && !self.agree(self.of(self.vars[slot].cell), value.t, true, 0)
+            || !self.join(self.vars[slot].cell, value.t)
+        {
             k += 1;
             slot = self.version(v, k);
             self.split.insert(site, k);

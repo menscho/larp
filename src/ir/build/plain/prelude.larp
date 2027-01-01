@@ -372,6 +372,11 @@ def _hash_int(k):
     h = k * -7046029254386353131
     return (h ^ (h >> 32)) & 9223372036854775807
 
+def _hash_float(x):
+    t = _trunc(x)
+    if x > -9.2e18 and x < 9.2e18 and float(t) == x: return _hash_int(t)
+    return _hash_int(_signed(_bits(x + 0.0)))
+
 def _find_key(d, k):
     ix = _index(d)
     m = len(ix) - 1
@@ -882,6 +887,33 @@ def _floor(x):
     t = float(_trunc(x))
     if t > x: t = t - 1.0
     return t
+
+def _float_rest(x, y):
+    a = x
+    b = y
+    if a < 0.0: a = -a
+    if b < 0.0: b = -b
+    if a - a != 0.0 or b != b: return x * 0.0 + y * 0.0
+    if a >= b:
+        t = b
+        while t <= a * 0.5: t = t + t
+        while t >= b:
+            if a >= t: a = a - t
+            t = t * 0.5
+    if a == 0.0:
+        if y < 0.0: return -0.0
+        return 0.0
+    if x < 0.0: a = -a
+    if (a < 0.0) != (y < 0.0): return a + y
+    return a
+
+def _float_floor(x, y):
+    m = _float_rest(x, y)
+    d = (x - m) / y
+    if d == 0.0: return x / y * 0.0
+    f = _floor(d)
+    if d - f > 0.5: return f + 1.0
+    return f
 
 def _round(x):
     f = _floor(x)

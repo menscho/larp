@@ -228,6 +228,9 @@ impl Gen {
 
     fn unary(&mut self, op: Un, ty: Ty, a: Src) {
         use Un::*;
+        if op == Bits {
+            return self.get(a);
+        }
         if ty.float() {
             self.value(a, ty);
             let base = if ty == Ty::F(32) { 0x8b } else { 0x99 };
@@ -283,7 +286,7 @@ impl Gen {
                     self.b.push(0x7d);
                 }
             }
-            Sqrt => unreachable!(),
+            Sqrt | Bits => unreachable!(),
         }
     }
 

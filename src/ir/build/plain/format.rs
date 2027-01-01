@@ -61,6 +61,7 @@ impl<'a> Plain<'a> {
                 let inner = self.inside(v);
                 self.either_text(v.p[0], &inner, false, at)
             }
+            T::Mix(_) => self.cases(v, Some(T::Str), "", at, &mut |p, x| p.text(x, at)),
             _ => self.repr(v, at),
         }
     }
@@ -120,6 +121,7 @@ impl<'a> Plain<'a> {
                 pieces.push(Piece::Text(end.to_vec()));
                 self.glue(pieces, at)
             }
+            T::Mix(_) => self.cases(v, Some(T::Str), "", at, &mut |p, x| p.repr(x, at)),
             _ => self.text(v, at),
         }
     }
@@ -277,6 +279,11 @@ impl<'a> Plain<'a> {
     }
     pub fn format(&mut self, v: &Value, s: &Spec, at: Span) -> Result<Value> {
         let v = self.unwrap(v, at);
+        if let T::Mix(_) = v.t {
+            return self.cases(&v, Some(T::Str), "R_VALUE", at, &mut |p, x| {
+                p.format(x, s, at)
+            });
+        }
         let v = match v.t {
             T::Bool => Value::new(T::Int, &v.p),
             T::Any => return Ok(self.zero(T::Str)),

@@ -513,6 +513,11 @@ impl<'a> Plain<'a> {
         } else {
             self.unwrap(v, at)
         };
+        if let T::Mix(_) = v.t
+            && !matches!(name, "str" | "repr" | "ascii" | "bool" | "print")
+        {
+            return self.cases(v, None, "R_TYPE", at, &mut |p, v| p.convert(name, v, n));
+        }
         let number = matches!(v.t, T::Int | T::Nat | T::Wide | T::Bool | T::Any);
         let text = matches!(v.t, T::Str | T::Bytes);
         match name {
@@ -700,12 +705,11 @@ impl<'a> Plain<'a> {
                 Ok(Value::none())
             }
             _ => {
-                let text = if self.known_name(name) {
-                    format!("{name} does not work for {}", self.show(v.t))
-                } else {
-                    format!("{name} is not supported")
-                };
-                Err(at.err("E_PLAIN", text))
+                if self.known_name(name) {
+                    let text = format!("{name} does not work for {}", self.show(v.t));
+                    return Err(at.err("E_TYPE", text));
+                }
+                Err(at.err("E_PLAIN", format!("{name} is not supported")))
             }
         }
     }
@@ -820,9 +824,12 @@ impl<'a> Plain<'a> {
             return Err(n.span.err("E_ARGS", format!("{name} takes a list")));
         };
         let mut f = Fold::new(self, name, n);
-        if let Some(from) = rest.first().copied().or_else(|| take(&named, "start")) {
-            let v = self.expr(from)?;
-            f.take(self, &v, n)?;
+        let start = match rest.first().copied().or_else(|| take(&named, "start")) {
+            Some(x) => self.load_at(x)?,
+            None => Self::int(0),
+        };
+        if name == "sum" {
+            f.begin(self, start, n)?;
         }
         self.each(x, &mut |p, v| f.take(p, v, n))?;
         f.finish(self, None, n)
@@ -1011,7 +1018,9 @@ impl<'a> Plain<'a> {
                 let (k, v) = (self.cell_at(n, "key"), self.cell_at(n, "value"));
                 let t = self.made_by(make)?;
                 self.merge(v, t, "a value", make.span)?;
-                Ok(self.empty(T::Dict(k, v, 1), 0))
+                let zeros = [T::Int, T::Float, T::Str, T::Bool, T::None, T::Bytes];
+                let kind = zeros.iter().position(|z| *z == t).map_or(1, |i| i + 3);
+                Ok(self.empty(T::Dict(k, v, kind as u8), 0))
             }
             ("collections.Counter", _) => {
                 let (k, v) = (self.cell_at(n, "key"), self.cell_at(n, "value"));
@@ -1066,12 +1075,15 @@ impl<'a> Plain<'a> {
             }
             ("round", [x, digits]) => {
                 let v = self.load_at(x)?;
-                if v.t != T::Float {
-                    return Ok(v);
-                }
                 let digits = self.digits(digits)?;
-                let s = self.decimals(&v, digits, span)?;
-                self.convert("float", &s, n)
+                let v = self.solo(&v, mix::NUMBER, "R_TYPE", span);
+                self.cases(&v, None, "R_TYPE", span, &mut |p, v| {
+                    if v.t != T::Float {
+                        return p.as_int(v, span);
+                    }
+                    let s = p.decimals(v, digits, span)?;
+                    p.convert("float", &s, n)
+                })
             }
             ("divmod", [a, b]) => {
                 let x = self.load_at(a)?;
@@ -1102,16 +1114,23 @@ impl<'a> Plain<'a> {
                     Ok(("tuple", all)) => all,
                     _ => std::slice::from_ref(*t),
                 };
-                let mut r = false;
+                let (tag, v) = self.opened(&v);
+                let (mut r, mut kinds) = (false, 0);
                 for t in names {
                     let want = self.annotation(t);
-                    if let T::Opt(_) = v.t {
-                        return self.plain(n, "use x is None to tell the two kinds apart");
+                    r |= std::mem::discriminant(&want) == std::mem::discriminant(&v.t);
+                    kinds |= self.mask(want);
+                    if want == T::Int {
+                        kinds |= mix::BOOL;
                     }
-                    let same = std::mem::discriminant(&want) == std::mem::discriminant(&v.t);
-                    r |= same || want == T::Int && matches!(v.t, T::Bool | T::Nat | T::Wide);
                 }
-                Ok(flag(r))
+                let r = if r {
+                    Src::K(1)
+                } else {
+                    self.is_kind(&v, kinds)
+                };
+                let r = self.b.bin(Bin::And, Ty::Bool, tag, r);
+                Ok(Value::new(T::Bool, &[r]))
             }
             ("format", [x, spec]) => {
                 let v = self.expr(x)?;
@@ -1221,7 +1240,7 @@ impl<'a> Plain<'a> {
             }
             ("math.prod", [x]) => {
                 let mut f = Fold::new(self, "prod", n);
-                f.take(self, &Self::int(1), n)?;
+                f.begin(self, Self::int(1), n)?;
                 self.each(x, &mut |p, v| f.take(p, v, n))?;
                 f.finish(self, None, n)
             }
@@ -1325,6 +1344,7 @@ impl<'a> Plain<'a> {
                     return match (method, &all[..]) {
                         ("write", [x]) => {
                             let v = self.expr(x)?;
+                            let v = self.solo(&v, mix::STR, "R_TYPE", x.span);
                             if !matches!(v.t, T::Str | T::Bytes | T::Any) {
                                 return self.wrong(x.span, "str", v.t);
                             }
@@ -1643,6 +1663,20 @@ impl<'a> Plain<'a> {
                 return Ok(self.zero(sep.t));
             }
             t if t == sep.t => {}
+            t if self.kin(t, sep.t) && !matches!(t, T::Mix(m) if m & self.mask(sep.t) == 0) => {
+                let c = self.cell_at(x, "texts");
+                let all = self.empty(T::List(c), 0);
+                let mut it = self.over(list, x.span)?;
+                let (head, stop) = (self.b.label(), self.b.label());
+                self.b.mark(head);
+                let v = self.step(&mut it, stop, x.span)?;
+                let v = self.unwrap(&v, x.span);
+                let v = self.solo(&v, self.mask(sep.t), "R_TYPE", x.span);
+                self.append(&all, &v, x.span)?;
+                self.b.jump(head);
+                self.b.mark(stop);
+                return self.lib("_join", &[sep.clone(), all], x.span);
+            }
             t => {
                 let text = format!("join needs str, found {}, use map(str, ...)", self.show(t));
                 return Err(x.span.err("E_TYPE", text));
@@ -1658,6 +1692,20 @@ impl<'a> Plain<'a> {
         n: &'a Node<'a>,
     ) -> Result<Value> {
         let v = self.unwrap(v, n.span);
+        if let T::Mix(m) = v.t {
+            let texts = mix::STR | mix::BYTES;
+            let want = match name {
+                "bit_length" | "bit_count" => mix::INT | mix::BOOL,
+                "is_integer" => mix::INT | mix::BOOL | mix::FLOAT,
+                _ => texts,
+            };
+            if m & want != 0 {
+                let v = self.solo(&v, want, "R_ATTRIBUTE", n.span);
+                return self.cases(&v, None, "R_ATTRIBUTE", n.span, &mut |p, v| {
+                    p.method(v, name, args, n)
+                });
+            }
+        }
         let (all, named) = split(args);
         let found = match v.t {
             T::Any => {
@@ -1726,6 +1774,7 @@ impl<'a> Plain<'a> {
     /// A text argument.
     fn word_arg(&mut self, v: &Value, x: &'a Node<'a>) -> Result<Value> {
         let s = self.load_at(x)?;
+        let s = self.solo(&s, self.mask(v.t), "R_TYPE", x.span);
         if s.t != v.t && s.t != T::Any {
             return self.wrong(x.span, &self.show(v.t), s.t);
         }
@@ -2404,10 +2453,18 @@ impl<'a> Plain<'a> {
             "_blank" => {
                 if let T::Dict(_, c, kind) = v[0].t {
                     let t = self.of(c);
-                    let blank = if kind == 1 {
-                        self.blank(t)
-                    } else {
-                        self.zero(t)
+                    let blank = match (kind, t) {
+                        (1, T::Opt(c)) => {
+                            let v = self.blank(self.of(c));
+                            self.coerce(&v, t, at)
+                        }
+                        (1, _) => self.blank(t),
+                        (4, _) => self.coerce(&Value::new(T::Float, &[Src::K(0)]), t, at),
+                        (5, _) => self.coerce(&Value::new(T::Str, &[Src::K(0); 2]), t, at),
+                        (6, _) => self.coerce(&flag(false), t, at),
+                        (7, _) => self.coerce(&Value::none(), t, at),
+                        (8, _) => self.coerce(&Value::new(T::Bytes, &[Src::K(0); 2]), t, at),
+                        _ => self.coerce(&Self::int(0), t, at),
                     };
                     let values = self.column(&v[0], 1);
                     self.append(&values, &blank, at)?;
@@ -2433,7 +2490,7 @@ impl<'a> Plain<'a> {
             "_seek" => int(self.seek(&v[0], &v[1], at)?),
             "_hash" => int(self.hash(&v[0], at)?),
             "_cmp" => int(self.order(&v[0], &v[1], at)?),
-            "_bits" => Ok(Value::new(T::Nat, &v[0].p[..1])),
+            "_bits" => Ok(Value::new(T::Nat, &[self.bits(U64, a(0))])),
             "_signed" => int(a(0)),
             "_trunc" => int(self.b.convert(F64, I64, a(0))),
             "_inf" => Ok(Value::new(T::Float, &[Src::K(f64::INFINITY.to_bits())])),
@@ -2483,9 +2540,10 @@ impl<'a> Plain<'a> {
             _ => self.zero(t),
         }
     }
-    fn hash(&mut self, v: &Value, at: Span) -> Result<Src> {
+    pub fn hash(&mut self, v: &Value, at: Span) -> Result<Src> {
         Ok(match v.t {
             T::Any | T::None => Src::K(0),
+            T::Mix(_) => self.mixed_hash(v, at)?,
             T::Int | T::Nat | T::Bool => {
                 self.lib("_hash_int", &[Value::new(T::Int, &v.p)], at)?.p[0]
             }
@@ -2553,6 +2611,8 @@ struct Fold<'a> {
     found: Reg,
     key: Option<&'a Node<'a>>,
     best: Vec<Reg>,
+    /// What a sum starts with, and what it is when nothing follows.
+    start: Value,
     /// What rounding took from a sum, added at the end like CPython does.
     lost: Reg,
     end: u32,
@@ -2564,7 +2624,6 @@ impl<'a> Fold<'a> {
         let cell = p.cell_at(n, "fold");
         match *name {
             "any" | "all" => p.join(cell, T::Bool),
-            "sum" | "prod" if p.of(cell) == T::Any => p.join(cell, T::Int),
             _ => true,
         };
         let t = p.of(cell);
@@ -2585,6 +2644,7 @@ impl<'a> Fold<'a> {
             found,
             key: None,
             best: Vec::new(),
+            start: Value::none(),
             lost,
             end,
         }
@@ -2610,17 +2670,15 @@ impl<'a> Fold<'a> {
             "sum" | "prod" => {
                 let op = if self.name == "sum" { "+" } else { "*" };
                 let v = p.unwrap(v, at);
-                // The first value replaces the start, so a list or float stays one.
-                if !matches!(
-                    v.t,
-                    T::Int | T::Nat | T::Wide | T::Bool | T::Float | T::Any | T::List(_)
-                ) {
+                let v = p.solo(&v, mix::NUMBER, "R_TYPE", at);
+                if !p.numeric(v.t) && !matches!(v.t, T::Any | T::List(_)) {
                     return p.wrong(at, "a number", v.t);
                 }
-                let t = if v.t == T::Bool { T::Int } else { v.t };
-                if let (T::List(_), T::Int) = (v.t, p.of(self.cell)) {
-                    p.put_cell(self.cell, t);
-                }
+                let t = match v.t {
+                    _ if self.start.t == T::Float => T::Float,
+                    T::Bool => T::Int,
+                    t => t,
+                };
                 p.merge(self.cell, t, "the sum", at)?;
                 if let T::List(_) = self.t {
                     let (old, next) = (self.value(), p.b.label());
@@ -2636,25 +2694,14 @@ impl<'a> Fold<'a> {
                     p.b.mark(fresh);
                     return Ok(());
                 }
-                if self.name == "prod" && v.p == [Src::K(1)] && v.t == T::Int {
-                    // The start of a product.
-                    let one = p.coerce(&v, self.t, at);
-                    p.hold(&self.out, &one);
-                    return Ok(());
-                }
-                let r = p.arith(op, &self.value(), &v, at, n)?;
+                let old = self.value();
+                let r = p.arith(op, &old, &v, at, n)?;
                 p.merge(self.cell, r.t, "the sum", at)?;
-                if (op, self.t, r.t) == ("+", T::Float, T::Float) {
-                    let old = Src::R(self.out[0]);
-                    let x = p.coerce(&v, T::Float, at).p[0];
-                    let (new, sub) = (r.p[0], Bin::Sub);
-                    let part = p.b.bin(sub, F64, new, old);
-                    let rest = p.b.bin(sub, F64, new, part);
-                    let a = p.b.bin(sub, F64, old, rest);
-                    let b = p.b.bin(sub, F64, x, part);
-                    let both = p.b.bin(Bin::Add, F64, a, b);
-                    let all = p.b.bin(Bin::Add, F64, Src::R(self.lost), both);
-                    p.b.set(self.lost, all);
+                if op == "+" {
+                    self.round(p, &old, &v, &r);
+                }
+                if self.t == T::Float {
+                    p.b.set(self.found, Src::K(1));
                 }
                 let r = p.coerce(&r, self.t, at);
                 p.hold(&self.out, &r);
@@ -2724,22 +2771,99 @@ impl<'a> Fold<'a> {
             }
         }
         p.b.mark(self.end);
-        if let ("sum", T::Float) = (self.name, self.t) {
-            let (lost, end) = (Src::R(self.lost), p.b.label());
-            // Infinite sums have lost nothing that counts.
-            let finite = p.b.bin(Bin::Sub, F64, lost, lost);
-            p.b.branch(Bin::Eq, F64, finite, Src::K(0), false, end);
-            let all = p.b.bin(Bin::Add, F64, Src::R(self.out[0]), lost);
-            p.b.set(self.out[0], all);
-            p.b.mark(end);
+        if let "sum" | "prod" = self.name {
+            return self.total(p, at);
         }
-        if let ("sum", T::List(_)) = (self.name, self.t) {
-            let end = p.b.label();
+        Ok(self.value())
+    }
+    /// The result of a sum or a product.
+    fn total(self, p: &mut Plain<'a>, at: Span) -> Result<Value> {
+        if self.t == T::Any {
+            return Ok(self.start);
+        }
+        let end = p.b.label();
+        if let T::List(_) = self.t {
             p.b.branch(Bin::Ne, Ty::Bool, Src::R(self.found), Src::K(0), true, end);
             let none = p.empty(self.t, 0);
             p.hold(&self.out, &none);
             p.b.mark(end);
+            return Ok(self.value());
         }
-        Ok(self.value())
+        if p.mask(self.t) & mix::FLOAT != 0 && self.name == "sum" {
+            let v = self.value();
+            p.float_or(&v, end);
+            let lost = Src::R(self.lost);
+            // Infinite sums have lost nothing that counts.
+            let finite = p.b.bin(Bin::Sub, F64, lost, lost);
+            p.b.branch(Bin::Eq, F64, finite, Src::K(0), false, end);
+            let x = p.part(&v, mix::FLOAT).p[0];
+            let all = p.b.bin(Bin::Add, F64, x, lost);
+            let all = p.coerce(&Value::new(T::Float, &[all]), self.t, at);
+            p.hold(&self.out, &all);
+        }
+        p.b.mark(end);
+        let v = self.value();
+        if self.t != T::Float || self.start.t == T::Float {
+            return Ok(v);
+        }
+        // Without any value the start stays what it was.
+        let (mut w, none) = (p.ways(None), p.b.label());
+        p.b.branch(
+            Bin::Ne,
+            Ty::Bool,
+            Src::R(self.found),
+            Src::K(0),
+            false,
+            none,
+        );
+        p.way(&mut w, "", at, &mut |_| Ok(v.clone()))?;
+        p.b.mark(none);
+        p.way(&mut w, "", at, &mut |_| Ok(self.start.clone()))?;
+        p.joined(w, at)
+    }
+    /// Start a sum or a product.
+    fn begin(&mut self, p: &mut Plain<'a>, start: Value, n: &'a Node<'a>) -> Result<()> {
+        if let T::List(_) = start.t {
+            return self.take(p, &start, n);
+        }
+        if p.mask(start.t) & mix::FLOAT != 0 {
+            p.merge(self.cell, start.t, "the sum", n.span)?;
+        }
+        self.start = p.keep(&start);
+        if p.numeric(self.t) {
+            let v = p.coerce(&start, self.t, n.span);
+            p.hold(&self.out, &v);
+        }
+        Ok(())
+    }
+    /// Collect what an addition of two floats lost.
+    fn round(&mut self, p: &mut Plain<'a>, old: &Value, v: &Value, new: &Value) {
+        let all = [old, v, new];
+        if all.iter().any(|v| p.mask(v.t) & mix::FLOAT == 0) {
+            return;
+        }
+        let skip = p.b.label();
+        if old.t == T::Float && self.start.t != T::Float && self.start.p[0] != Src::K(0) {
+            p.b.branch(
+                Bin::Ne,
+                Ty::Bool,
+                Src::R(self.found),
+                Src::K(0),
+                false,
+                skip,
+            );
+        }
+        p.float_or(old, skip);
+        p.float_or(v, skip);
+        let [old, x, new] = all.map(|v| p.part(v, mix::FLOAT).p[0]);
+        let sub = Bin::Sub;
+        let part = p.b.bin(sub, F64, new, old);
+        let rest = p.b.bin(sub, F64, new, part);
+        let a = p.b.bin(sub, F64, old, rest);
+        let b = p.b.bin(sub, F64, x, part);
+        let both = p.b.bin(Bin::Add, F64, a, b);
+        let all = p.b.bin(Bin::Add, F64, Src::R(self.lost), both);
+        p.b.set(self.lost, all);
+        p.b.mark(skip);
     }
 }
