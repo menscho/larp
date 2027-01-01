@@ -139,6 +139,41 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
     else (void)l_copy(from, n, to, n);
 }
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
+uint64_t host_bit(const uint8_t *p, uint64_t i) { return l_bit_get(p,i); }
+void host_put_bit(uint8_t *p, uint64_t i, uint64_t v) { l_bit_put(p,i,v!=0); }
+uint64_t host_count_bits(const uint8_t *p, uint64_t n, uint64_t key) {
+    uint64_t ones = l_count_bits(p,0,n);
+    return key ? ones : n-ones;
+}
+uint64_t host_mark_bytes(uint8_t *p, uint64_t i, uint64_t end, uint64_t step) {
+    do {
+        p[i] = 1;
+        i += step;
+    } while (i < end);
+    return i;
+}
+uint64_t host_mark(uint8_t *p, uint64_t i, uint64_t end, uint64_t step) {
+    if (i < end) {
+        i = l_fill_words(p,i,end,step,1);
+        if (i >= end) return i;
+    }
+    do {
+        l_bit_put(p,i,1);
+        i += step;
+    } while (i < end);
+    return i;
+}
+/* Leave the last iteration to the existing branch on a miss. */
+uint64_t host_next_clear(const uint8_t *p, uint64_t i, uint64_t end, uint64_t cap) {
+    if (cap < end) end = cap;
+    if (i < end) {
+        i = l_skip_bits(p,i,end,1);
+        if (i == end) --i;
+    }
+    host_more[0] = l_bit_get(p,i);
+    return i;
+}
+
 void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     for (uint64_t i = 0; i <= mask / 2; ++i) d[L_INDEX + i] = 0;
     l_dict(d, keys, bytes, mask);

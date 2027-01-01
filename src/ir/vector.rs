@@ -49,6 +49,208 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         true
     }
 
+    // A bit representation is private to one allocation. Count *all* uses:
+    // passing the buffer, taking a slice or observing its bytes rules it out.
+    fn flags(&self, ops: &mut [Op]) {
+        let mut uses = vec![0; self.reads.len()];
+        let mut local = vec![false; uses.len()];
+        let mut strided = local.clone();
+        let base = |op: &Op| match op {
+            Load {
+                ty: Ty::Bool, base, ..
+            }
+            | Op::Store {
+                ty: Ty::Bool, base, ..
+            } => Some(*base),
+            Op::Host {
+                h: Host::Zero,
+                args,
+                ..
+            } if matches!(&**args, [_, K(_)]) => Some(args[0]),
+            Op::Host {
+                h: Host::Count8 | Host::Vector("host_mark"),
+                args,
+                ..
+            } => Some(args[0]),
+            _ => None,
+        };
+        for op in ops.iter() {
+            if let Op::Addr { d, data: false, .. } = op {
+                local[(self.local)(*d)] = true;
+            }
+            if let Some(R(r)) = base(op) {
+                let k = (self.local)(r);
+                uses[k] += 1;
+                strided[k] |= matches!(
+                    op,
+                    Op::Host {
+                        h: Host::Vector("host_mark"),
+                        ..
+                    }
+                );
+            }
+        }
+        for k in 0..ops.len() {
+            let Some(R(r)) = base(&ops[k]) else { continue };
+            let t = (self.local)(r);
+            if !local[t] || !strided[t] || self.writes[t] != 1 || uses[t] != self.reads[t] {
+                if let Op::Host {
+                    h: h @ Host::Vector("host_mark"),
+                    ..
+                } = &mut ops[k]
+                {
+                    *h = Host::Vector("host_mark_bytes");
+                }
+                continue;
+            }
+            match &mut ops[k] {
+                Load { d, i, .. } => {
+                    let (d, i) = (*d, *i);
+                    ops[k] = self
+                        .skip(ops, k, i, d, r)
+                        .unwrap_or_else(|| kernel(Host::Vector("host_bit"), &[R(r), i], &[d]));
+                }
+                Op::Store { i, v, .. } => {
+                    ops[k] = kernel(Host::Vector("host_put_bit"), &[R(r), *i, *v], &[])
+                }
+                Op::Host {
+                    h: Host::Zero,
+                    args,
+                    ..
+                } => {
+                    if let K(n) = args[1] {
+                        args[1] = K(n.div_ceil(8));
+                    }
+                }
+                Op::Host {
+                    h: h @ Host::Count8,
+                    ..
+                } => *h = Host::Vector("host_count_bits"),
+                _ => (),
+            }
+        }
+    }
+
+    fn skip(&self, ops: &[Op], k: usize, i: Src, d: Reg, r: Reg) -> Option<Op> {
+        let R(index) = i else { return None };
+        let Guard {
+            op: Lt,
+            ty: U,
+            a,
+            b: cap,
+            ..
+        } = ops[k.checked_sub(1)?]
+        else {
+            return None;
+        };
+        let [
+            Branch {
+                op: Ne,
+                ty: Ty::Bool,
+                a: test,
+                b: K(0),
+                when: false,
+                to,
+            },
+            Jump { to: inc },
+        ] = ops.get(k + 1..k + 3)?
+        else {
+            return None;
+        };
+        let j = *inc as usize;
+        let [
+            Bin {
+                op: Add,
+                ty: U,
+                d: next,
+                a: old,
+                b: K(1),
+            },
+            Branch {
+                op: Lt,
+                ty: U,
+                a: lhs,
+                b: n,
+                when: true,
+                to: back,
+            },
+        ] = ops.get(j..j + 2)?
+        else {
+            return None;
+        };
+        if a != i
+            || *test != R(d)
+            || *to as usize != k + 3
+            || *next != index
+            || *old != i
+            || *lhs != i
+            || *back as usize != k - 1
+            || *n == i
+            || *n == R(d)
+            || cap == i
+            || self.edges[k] != 0
+        {
+            return None;
+        }
+        Some(kernel(
+            Host::Vector("host_next_clear"),
+            &[R(r), i, *n, cap],
+            &[index, d],
+        ))
+    }
+
+    fn stride(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        let [
+            Guard {
+                op: Lt,
+                ty: U,
+                a,
+                b: cap,
+                ..
+            },
+            Op::Store {
+                ty: Ty::Bool,
+                base,
+                i: index,
+                v: K(1),
+            },
+            Bin {
+                op: Add,
+                ty: U,
+                d: t,
+                a: old,
+                b: step,
+            },
+            Set { d, s: R(tmp) },
+        ] = &ops[start..end]
+        else {
+            return None;
+        };
+        if *a != R(i)
+            || *index != R(i)
+            || *old != R(i)
+            || *t != *tmp
+            || *d != i
+            || [*base, *step, *cap, n].contains(&R(i))
+            || !self.closed(&ops[start..=end], &[i])
+        {
+            return None;
+        }
+        // Stop at the first unproven index. The original loop backedge and
+        // guard then report precisely the scalar trap, including its position.
+        let (base, step, cap, t) = (*base, *step, *cap, *t);
+        ops[start + 1] = Bin {
+            op: Min,
+            ty: U,
+            d: t,
+            a: cap,
+            b: n,
+        };
+        ops[start + 2] = kernel(Host::Vector("host_mark"), &[base, R(i), R(t), step], &[i]);
+        ops[start + 3] = Set { d: i, s: R(i) };
+        Some(())
+    }
+
     fn digits(&self, ops: &mut [Op], k: usize) -> Option<()> {
         let start = k.checked_sub(4)?;
         let [
@@ -267,12 +469,16 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
         if start + 2 > end
             || facts.edges[start] != 1
             || facts.edges[start + 1..=end].iter().any(|e| *e != 0)
-            || !matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i)
         {
             continue;
         }
-        facts.reduce(ops, start, end, i, n);
+        if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
+            facts.reduce(ops, start, end, i, n);
+        } else {
+            facts.stride(ops, start, end, i, n);
+        }
     }
+    facts.flags(ops);
 }
 
 #[cfg(test)]
@@ -293,6 +499,18 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o,Op::Host{h,..} if *h==kernel))
         })
+    }
+
+    #[test]
+    fn flags() {
+        assert!(uses(
+            include_str!("../../bench/sieve.larp"),
+            Host::Vector("host_next_clear")
+        ));
+        assert!(uses(
+            include_str!("../../bench/sieve_fast.larp"),
+            Host::Vector("host_count_bits")
+        ));
     }
 
     #[test]
