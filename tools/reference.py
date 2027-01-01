@@ -14,8 +14,9 @@ import re
 import struct
 import sys
 
-sys.setrecursionlimit(20000)
+sys.setrecursionlimit(5_000_000)
 MAX = 2**64 - 1
+NEST = 100_000
 
 
 class Unsupported(Exception):
@@ -332,6 +333,26 @@ class Machine:
                 script.append(n)
         if script:
             self.fns["main"] = [[], "void", script, None]
+        # Functions that can call each other count their active calls together.
+        calls = {name: set().union(*map(self.called, f[2])) for name, f in self.fns.items()}
+        reach = {}
+        for name in calls:
+            seen, todo = set(), list(calls[name])
+            while todo:
+                callee = todo.pop()
+                if callee not in seen:
+                    seen.add(callee)
+                    todo += calls[callee]
+            reach[name] = seen
+        self.group = {a: min(b for b in reach if b in reach[a] and a in reach[b])
+                      for a in reach if a in reach[a]}
+        self.active, self.current = {}, None
+
+    def called(self, n):
+        if n.kind != "list":
+            return set()
+        here = {n.head} if n.head in self.fns else set()
+        return here.union(*map(self.called, n.value))
 
     def spend(self):
         self.fuel -= 1
@@ -342,14 +363,17 @@ class Machine:
         f = self.fns[name]
         if f[3] is None:
             scope = {p[0]: ("buf" if p[2] else "let", p[1]) for p in f[0]}
-            outer, self.ret = getattr(self, "ret", None), f[1]
+            self.ret, self.current = f[1], name
             f[3] = self.body(f[2], f[1], [scope])[1]
-            self.ret = outer
         self.spend()
+        group = self.group.get(name)
+        self.active[group] = self.active.get(group, 0) + 1
         try:
             return f[3]([dict(zip((p[0] for p in f[0]), args))])
         except Return as r:
             return r.value
+        finally:
+            self.active[group] -= 1
 
     def leaves(self, n):
         """Whether control never comes back from a form."""
@@ -542,7 +566,7 @@ class Machine:
             return t, self.load(raw)
         op, a, at = n.head, n.args, n.start
         if op in self.fns:
-            return self.invoke(op, a, s)
+            return self.invoke(op, a, s, at)
         if want not in (None, "void") and self.leaves(n):
             return want, self.expr(n, "void", s)[1]
         if want == "void" and op in ("copy", "slot"):
@@ -579,11 +603,19 @@ class Machine:
                 return
         raise AssertionError(name)
 
-    def invoke(self, name, a, s):
+    def invoke(self, name, a, s, at):
         params, ret = self.fns[name][:2]
         assert len(params) == len(a)
         fs = [self.buffer(x, s)[1] if p[2] else self.typed(x, p[1], s) for p, x in zip(params, a)]
-        return ret, lambda e: self.call(name, [f(e) for f in fs])
+        group = self.group.get(name)
+        if group is None or group != self.group.get(self.current):
+            return ret, lambda e: self.call(name, [f(e) for f in fs])
+        def go(e):
+            args = [f(e) for f in fs]
+            if self.active[group] == NEST:
+                raise Trap("R_STACK", at)
+            return self.call(name, args)
+        return ret, go
 
     def binary(self, op, a, b, want, s):
         return self.combine(op, self.expr(a, None if op in COMPARE else want, s), b, s)

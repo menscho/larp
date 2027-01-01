@@ -79,6 +79,13 @@ pub struct Builder<'a> {
     // The deepest call below each function decides which storage it can share.
     depth: Vec<u32>,
     pools: Vec<u32>,
+    /// Functions that can call each other keep storage for every activation.
+    groups: Vec<u32>,
+    /// What the function adds to every offset in its storage, once needed.
+    frame: Option<Reg>,
+    framed: bool,
+    frames: Vec<(usize, u32, u64)>,
+    level: Src,
     ops: Vec<Op>,
     labels: Vec<u32>,
     scopes: Vec<HashMap<&'a str, Local>>,
@@ -88,6 +95,9 @@ pub struct Builder<'a> {
     once: bool,
     index: usize,
 }
+
+/// Instructions that find the storage of one activation.
+const PROLOGUE: usize = 5;
 
 fn writes(n: &Node) -> bool {
     let Form::List(items) = &n.form else {
@@ -107,7 +117,7 @@ pub fn build<'a>(
     symbols: &'a HashMap<&'a str, usize>,
     records: &'a Records,
     live: &[bool],
-    depth: impl Fn(usize) -> usize,
+    level: impl Fn(usize) -> (usize, u32),
     roots: &[usize],
     goal: Goal,
 ) -> R<Module> {
@@ -117,8 +127,13 @@ pub fn build<'a>(
         records,
         m: Module::default(),
         params: vec![None; functions.len()],
-        depth: (0..functions.len()).map(|i| depth(i) as u32).collect(),
+        depth: (0..functions.len()).map(|i| level(i).0 as u32).collect(),
         pools: Vec::new(),
+        groups: (0..functions.len()).map(|i| level(i).1).collect(),
+        frame: None,
+        framed: false,
+        frames: Vec::new(),
+        level: Src::K(0),
         ops: Vec::new(),
         labels: Vec::new(),
         scopes: Vec::new(),
@@ -139,7 +154,7 @@ pub fn build<'a>(
     if goal != Goal::Probe {
         b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
     }
-    b.place();
+    b.place()?;
     Ok(b.m)
 }
 
@@ -265,7 +280,19 @@ impl<'a> Builder<'a> {
         self.active = end as u32;
         self.peak = self.peak.max(self.active);
         let d = self.reg(U64);
-        self.ops.push(Op::Addr { d, at, data: false });
+        if let Some(frame) = self.frame {
+            self.framed = true;
+            let (a, b) = (Src::R(frame), Src::K(at.into()));
+            self.ops.push(Op::Bin {
+                op: Bin::Add,
+                ty: U64,
+                d,
+                a,
+                b,
+            });
+        } else {
+            self.ops.push(Op::Addr { d, at, data: false });
+        }
         if zero && !fresh {
             self.host(Host::Zero, &[Src::R(d), Src::K(bytes)], []);
         }
@@ -344,8 +371,41 @@ impl<'a> Builder<'a> {
                 regs.extend([self.reg(U64), self.reg(U64)]);
             }
         }
+        if self.groups[i] != 0 {
+            regs.push(self.reg(U64));
+        }
         self.params[i] = Some(regs.clone());
         regs
+    }
+    /// Where this activation keeps its storage. `place` fills in the sizes.
+    fn prologue(&mut self) {
+        let [word, base, skip, first, frame] = [U64; 5].map(|t| self.reg(t));
+        self.ops.push(Op::Addr {
+            d: word,
+            at: 0,
+            data: false,
+        });
+        self.ops.push(Op::Load {
+            ty: U64,
+            d: base,
+            base: Src::R(word),
+            i: Src::K(0),
+        });
+        for (op, d, a, b) in [
+            (Bin::Mul, skip, self.level, Src::K(0)),
+            (Bin::Add, first, Src::R(base), Src::K(0)),
+            (Bin::Add, frame, Src::R(first), Src::R(skip)),
+        ] {
+            self.ops.push(Op::Bin {
+                op,
+                ty: U64,
+                d,
+                a,
+                b,
+            });
+        }
+        self.frame = Some(frame);
+        self.framed = false;
     }
     fn function(&mut self, i: usize) -> R<Func> {
         let f = &self.functions[i];
@@ -370,6 +430,12 @@ impl<'a> Builder<'a> {
         self.once = !f.test && f.name == "main";
         self.index = i;
         (self.active, self.peak) = (0, 0);
+        self.frame = None;
+        let group = self.groups[i];
+        if group != 0 {
+            self.level = Src::R(*params.last().unwrap());
+            self.prologue();
+        }
         let ret = if f.script { Ty::Unit } else { f.ret };
         let v = self.sequence(f.body, Some(ret))?;
         let v = if f.script {
@@ -378,14 +444,23 @@ impl<'a> Builder<'a> {
             self.returned(&v)
         };
         self.ops.push(Op::Ret { v: v.into() });
-        let depth = self.depth[i] as usize;
-        if self.pools.len() <= depth {
-            self.pools.resize(depth + 1, 0);
+        if group == 0 {
+            let depth = self.depth[i] as usize;
+            if self.pools.len() <= depth {
+                self.pools.resize(depth + 1, 0);
+            }
+            self.pools[depth] = self.pools[depth].max(self.peak);
+        } else if self.framed {
+            let n = u64::from(self.peak).next_multiple_of(16);
+            self.frames.push((i, group, n));
+        } else {
+            self.ops.drain(..PROLOGUE);
+            self.labels.iter_mut().for_each(|l| *l -= PROLOGUE as u32);
         }
-        self.pools[depth] = self.pools[depth].max(self.peak);
         Ok(Func {
             ops: self.finish(),
             params,
+            group,
             returns: if f.script {
                 vec![I32]
             } else if f.ret == Ty::Unit {
@@ -406,6 +481,7 @@ impl<'a> Builder<'a> {
         Func {
             ops: vec![Op::Trap { trap }],
             params: self.signature(i),
+            group: self.groups[i],
             returns: Vec::new(),
         }
     }
@@ -460,17 +536,59 @@ impl<'a> Builder<'a> {
         self.m.funcs.push(Func {
             ops,
             params: Vec::new(),
+            group: 0,
             returns: vec![I32],
         });
     }
+    /// Reserve equal regions of growing memory.
+    fn area(&mut self, size: u64, count: u64, n: u32) -> R<u64> {
+        let shift = size.max(4096).next_power_of_two().ilog2();
+        let start = self.m.arena().next_multiple_of(1 << shift.min(16));
+        let area = Area {
+            start,
+            shift,
+            count,
+        };
+        if area.end() > ARENA {
+            return Err(Unsupported {
+                op: "more than 32 TiB of address space".into(),
+                at: n,
+            });
+        }
+        self.m.areas.push(area);
+        Ok(start)
+    }
     /// Functions at the same depth cannot call each other and share storage.
-    fn place(&mut self) {
+    fn place(&mut self) -> R<()> {
+        let frames = std::mem::take(&mut self.frames);
+        let mut groups: Vec<u32> = frames.iter().map(|f| f.1).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let mine = frames.iter().filter(|f| f.1 == group);
+            let size = mine.clone().map(|f| f.2).max().unwrap();
+            let start = self.area(size * NEST, 1, 0)?;
+            for (i, ..) in mine {
+                for (k, v) in [(2, size), (3, start)] {
+                    let Op::Bin { b, .. } = &mut self.m.funcs[*i].ops[k] else {
+                        unreachable!()
+                    };
+                    *b = Src::K(v);
+                }
+            }
+        }
+        if !self.m.areas.is_empty() {
+            self.m.storage = 16;
+        }
         let mut base = Vec::new();
         for n in &self.pools {
             base.push(self.m.storage);
             self.m.storage = (self.m.storage + n).next_multiple_of(16);
         }
         for (i, f) in self.m.funcs.iter_mut().enumerate() {
+            if f.group != 0 {
+                continue;
+            }
             let shift = self.depth.get(i).and_then(|d| base.get(*d as usize));
             for op in &mut f.ops {
                 if let (
@@ -484,6 +602,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     // Statements.
@@ -752,7 +871,7 @@ impl<'a> Builder<'a> {
             return self.no("form", n);
         };
         if let Some(&j) = self.symbols.get(op) {
-            return self.call(j, args);
+            return self.call(j, args, n.span.start);
         }
         match want {
             Some(Ty::Unit) if matches!(op, "copy" | "slot") => {
@@ -1342,7 +1461,7 @@ impl<'a> Builder<'a> {
         Src::R(d)
     }
 
-    fn call(&mut self, j: usize, args: &'a [Node<'a>]) -> R<Val> {
+    fn call(&mut self, j: usize, args: &'a [Node<'a>], at: u32) -> R<Val> {
         let f = &self.functions[j];
         let mut out = Vec::new();
         for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
@@ -1356,6 +1475,14 @@ impl<'a> Builder<'a> {
             }
         }
         self.signature(j);
+        let group = self.groups[j];
+        if group != 0 && group == self.groups[self.index] {
+            let last = Src::K(NEST - 1);
+            self.guard(Bin::Ne, U64, self.level, last, "R_STACK", at);
+            out.push(self.bin(Bin::Add, U64, self.level, Src::K(1)));
+        } else if group != 0 {
+            out.push(Src::K(0));
+        }
         let d = self.fresh(f.ret);
         self.ops.push(Op::Call {
             f: j as u32,
@@ -1433,7 +1560,8 @@ impl<'a> Builder<'a> {
                 };
                 let text = matches!(op, "lines" | "words");
                 let (limit, cap) = (cap, room(op, cap));
-                let p = self.storage(cap, false, n)?;
+                // The system cannot fill pages that were never touched.
+                let p = self.storage(cap, self.frame.is_some(), n)?;
                 if op == "ints" {
                     return self.digits(p, Src::K(cap), ty, n);
                 }

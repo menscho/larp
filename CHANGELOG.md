@@ -1,5 +1,11 @@
 # Changes
 
+## Next
+
+**Language**
+
+- Functions can call themselves and each other, with their own buffers in every activation. 100,000 active calls are allowed, then `R_STACK`.
+
 ## 0.6
 
 The [report](bench/RELEASE06.md) has measurements against Rust, Zig, Blood and 0.5.

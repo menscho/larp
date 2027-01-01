@@ -431,7 +431,6 @@ fn rejects_bad_forms_and_calls() {
         ("(fn f () void (break))", "E_LOOP"),
         ("(fn f () u64 (if true 2))", "E_BRANCH"),
         ("(fn f () u64 (do (let x 1)) x)", "E_NAME"),
-        ("(fn f () u64 (g)) (fn g () u64 (f))", "E_RECURSION"),
         ("(fn f () u64 (buf a u64 3) (get a 3))", "E_BOUNDS"),
         ("(fn f () void (buf a u8 0))", "E_LENGTH"),
         ("(fn f ((a (ro u8))) void (put a 0 42))", "E_READONLY"),

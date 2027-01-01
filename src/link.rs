@@ -159,7 +159,10 @@ fn library(name: &str) -> Option<&'static str> {
         | "ExitProcess"
         | "GetConsoleMode"
         | "IsProcessorFeaturePresent"
-        | "GetCommandLineW" => "KERNEL32.dll",
+        | "GetCommandLineW"
+        | "VirtualAlloc"
+        | "VirtualQuery"
+        | "AddVectoredExceptionHandler" => "KERNEL32.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,
     })
@@ -181,6 +184,8 @@ pub struct Image {
     /// Reachable public symbols.
     names: Vec<(String, u32)>,
     pub size: u32,
+    /// Address space for the stack. Windows commits it page by page.
+    pub stack: u64,
 }
 
 pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
@@ -370,6 +375,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         directories,
         names,
         size: end,
+        stack: 1 << 20,
     })
 }
 pub const BASE: u64 = 0x1_4000_0000;
@@ -513,7 +519,8 @@ impl Image {
             (36, 512),
             (56, self.size),
             (60, HEADERS as u32),
-            (72, 1 << 20),
+            (72, self.stack as u32),
+            (76, (self.stack >> 32) as u32),
             (80, 4096),
             (88, 1 << 20),
             (96, 4096),

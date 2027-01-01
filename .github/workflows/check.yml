@@ -13,13 +13,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      # Only on the path: LARP_ZIG would select the C route for everything.
       - name: Zig for the C route
         shell: pwsh
         run: |
           python -m pip install --quiet ziglang==0.16.0
           $zig = python -c "import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).parent)"
           Add-Content $env:GITHUB_PATH $zig
-          Add-Content $env:GITHUB_ENV "LARP_ZIG=$zig\zig.exe"
       - name: Compiler
         run: |
           rustc --version

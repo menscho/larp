@@ -18,6 +18,8 @@ pub struct Program {
     pub gui: bool,
     pub has_main: bool,
     pub constant: Option<(Vec<u8>, i32)>,
+    /// What keeps this program from the C route, if anything.
+    pub modern: Option<&'static str>,
     pub module: Option<std::result::Result<ir::Module, ir::build::Unsupported>>,
     /// Entry functions, in source order for tests.
     pub roots: Vec<usize>,
@@ -34,81 +36,133 @@ pub struct Fact {
 
 #[derive(Default, Copy, Clone)]
 struct State {
-    visiting: bool,
+    /// Position in the walk, from one, and the first one that it can reach.
+    order: u32,
+    low: u32,
+    done: bool,
     scratch: bool,
+    /// Functions that can call each other form one level.
     depth: usize,
+    /// The most calls that can be active below and including this one.
+    nest: u64,
     effects: u16,
+    /// Functions that can call each other share a number, others have zero.
+    group: u32,
 }
 
-fn visit(
-    i: usize,
-    fs: &[Function],
-    code: &[Body],
-    state: &mut [State],
-    level: usize,
-) -> Result<State> {
-    let f = &fs[i];
-    if state[i].visiting {
-        return Err(f.span.err(
-            "E_RECURSION",
-            format!("call cycle through '{}', use a loop", f.name),
-        ));
+/// Visit callees first and settle each group of mutual callers at once.
+struct Walk<'a> {
+    fs: &'a [Function<'a>],
+    code: &'a [Body],
+    state: Vec<State>,
+    open: Vec<usize>,
+    order: u32,
+    groups: u32,
+}
+
+impl Walk<'_> {
+    fn visit(&mut self, i: usize, level: usize) -> Result<()> {
+        if level > 128 {
+            return Err(self.fs[i].span.err("E_LIMIT", "maximum call depth 128"));
+        }
+        self.order += 1;
+        (self.state[i].order, self.state[i].low) = (self.order, self.order);
+        let mut low = self.order;
+        self.open.push(i);
+        let code = self.code;
+        for call in &code[i].calls {
+            let j = call.target;
+            if self.state[j].order == 0 {
+                self.visit(j, level + 1)?;
+            }
+            if !self.state[j].done {
+                low = low.min(self.state[j].low);
+            }
+        }
+        self.state[i].low = low;
+        if low == self.state[i].order {
+            let at = self.open.iter().rposition(|k| *k == i).unwrap();
+            let mut members = self.open.split_off(at);
+            members.sort_unstable();
+            self.settle(&members)?;
+        }
+        Ok(())
     }
-    if level > 128 {
-        return Err(f.span.err("E_LIMIT", "maximum call depth 128"));
+
+    fn settle(&mut self, members: &[usize]) -> Result<()> {
+        let code = self.code;
+        let calls = || members.iter().flat_map(|&i| &code[i].calls);
+        let cyclic = calls().any(|c| members.contains(&c.target));
+        let mut s = State {
+            done: true,
+            depth: 1,
+            ..State::default()
+        };
+        for &i in members {
+            s.effects |= code[i].effects;
+            s.scratch |= code[i].buffers != 0;
+        }
+        for c in calls().filter(|c| !members.contains(&c.target)) {
+            let child = self.state[c.target];
+            s.effects |= child.effects;
+            s.scratch |= child.scratch;
+            s.depth = s.depth.max(1 + child.depth);
+            s.nest = s.nest.max(child.nest);
+            if s.depth > 128 {
+                return Err(c.span.err("E_LIMIT", "maximum call depth 128"));
+            }
+        }
+        s.nest += 1;
+        if cyclic {
+            self.groups += 1;
+            s.group = self.groups;
+            s.nest += ir::NEST - 1;
+        }
+        for &i in members {
+            self.state[i] = State {
+                order: self.state[i].order,
+                ..s
+            };
+        }
+        members.iter().try_for_each(|&i| self.allowed(i))
     }
-    if state[i].depth != 0 {
-        return Ok(state[i]);
-    }
-    state[i].visiting = true;
-    let mut effects_used = code[i].effects;
-    let mut scratch = code[i].buffers != 0;
-    let mut depth = 1;
-    let mut effect_site = f.span;
-    for call in &code[i].calls {
-        let span = call.span;
-        let child = visit(call.target, fs, code, state, level + 1)?;
-        scratch |= child.scratch;
-        if call.worker && (child.effects != 0 || child.scratch) {
-            return Err(span.err(
+
+    fn allowed(&self, i: usize) -> Result<()> {
+        let f = &self.fs[i];
+        let mut effect_site = f.span;
+        for call in &self.code[i].calls {
+            let span = call.span;
+            let child = self.state[call.target];
+            if call.worker && (child.effects != 0 || child.scratch) {
+                return Err(span.err(
+                    "E_EFFECT",
+                    "workers require pure functions without static buffers",
+                ));
+            }
+            if call.in_window && child.effects & UI != 0 {
+                return Err(span.err("E_UI", "cannot open another window inside a window action"));
+            }
+            if call.stdin_borrowed && child.effects & INPUT != 0 {
+                return Err(span.err(
+                    "E_EFFECT",
+                    "cannot call an input function inside a stdin loop",
+                ));
+            }
+            if f.allow.is_some_and(|mask| child.effects & !mask != 0) {
+                effect_site = span;
+            }
+        }
+        if let Some(mask) = f.allow
+            && self.state[i].effects & !mask != 0
+        {
+            let extra = effects(self.state[i].effects & !mask).join(" ");
+            return Err(effect_site.err(
                 "E_EFFECT",
-                "workers require pure functions without static buffers",
+                format!("'{}' uses undeclared effects: {extra}", f.name),
             ));
         }
-        if call.in_window && child.effects & UI != 0 {
-            return Err(span.err("E_UI", "cannot open another window inside a window action"));
-        }
-        if call.stdin_borrowed && child.effects & INPUT != 0 {
-            return Err(span.err(
-                "E_EFFECT",
-                "cannot call an input function inside a stdin loop",
-            ));
-        }
-        depth = depth.max(1 + child.depth);
-        if depth > 128 {
-            return Err(span.err("E_LIMIT", "maximum call depth 128"));
-        }
-        effects_used |= child.effects;
-        if f.allow.is_some_and(|mask| child.effects & !mask != 0) {
-            effect_site = span;
-        }
+        Ok(())
     }
-    if let Some(mask) = f.allow
-        && effects_used & !mask != 0
-    {
-        let extra = effects(effects_used & !mask).join(" ");
-        return Err(effect_site.err(
-            "E_EFFECT",
-            format!("'{}' uses undeclared effects: {extra}", f.name),
-        ));
-    }
-    state[i] = State {
-        visiting: false,
-        scratch,
-        depth,
-        effects: effects_used,
-    };
-    Ok(state[i])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,13 +294,26 @@ pub fn compile_inner(
     if let Some(e) = failed {
         return Err(e);
     }
-    let mut state = vec![State::default(); functions.len()];
+    let mut walk = Walk {
+        fs: &functions,
+        code: &bodies,
+        state: vec![State::default(); functions.len()],
+        open: Vec::new(),
+        order: 0,
+        groups: 0,
+    };
+    for i in 0..functions.len() {
+        if walk.state[i].order == 0 {
+            walk.visit(i, 1)?;
+        }
+    }
+    let (state, groups) = (walk.state, walk.groups);
     let mut report = Vec::new();
     let mut roots = Vec::new();
     let mut facts = Vec::new();
     let detailed = goal == Goal::Facts || probing || session.is_some();
     for (i, f) in functions.iter().enumerate() {
-        let s = visit(i, &functions, &bodies, &mut state, 1)?;
+        let s = state[i];
         let plain = |p: &Param| p.mode == Mode::Value && !matches!(p.ty, Ty::Named(_) | Ty::Unit);
         let root = match goal {
             Goal::Probe => s.effects == 0 && f.name != "main" && f.params.iter().all(plain),
@@ -279,8 +346,11 @@ pub fn compile_inner(
             })
             .collect::<Vec<_>>();
         let mut info = json!({"name":f.name,"test":f.test,"result":records.name(f.ret),
-            "effects":effects(s.effects),"depth":s.depth,"own_buffer_bytes":bodies[i].buffers});
+            "effects":effects(s.effects),"depth":s.nest,"own_buffer_bytes":bodies[i].buffers});
         info["params"] = Value::Array(params);
+        if s.group != 0 {
+            info["recursive"] = json!(true);
+        }
         report.push(info);
     }
     let max = budget.unwrap_or(0x7fff_ffff).min(0x7fff_ffff);
@@ -311,6 +381,9 @@ pub fn compile_inner(
     let mut byte_finds = 0;
     let mut byte_sums = 0;
     let mut pools: Vec<Layout> = Vec::new();
+    // The largest activation in each group of functions that call each other.
+    let mut frames = vec![0; groups as usize + 1];
+    let (mut modern, mut own) = (None, 0);
     let mut batch_ops = 0;
     let mut decimal_input = false;
     let (mut cuts, mut dicts, mut items, mut sorts, mut int_parse, mut float_parse) =
@@ -325,7 +398,18 @@ pub fn compile_inner(
         }
         live[i] = true;
         bytes += bodies[i].buffers;
-        if bodies[i].buffers != 0 {
+        let group = state[i].group as usize;
+        if group != 0 {
+            modern = modern.or(Some("recursion"));
+            own += bodies[i].buffers;
+            if bodies[i].activation > ir::ACTIVATION {
+                return Err(functions[i].span.err(
+                    "E_LENGTH",
+                    "a function that calls itself can hold at most 64 MiB of buffers, pass them in",
+                ));
+            }
+            frames[group] = bodies[i].activation.max(frames[group]);
+        } else if bodies[i].buffers != 0 {
             let depth = state[i].depth;
             if pools.len() <= depth {
                 pools.resize(depth + 1, Layout::default());
@@ -369,13 +453,19 @@ pub fn compile_inner(
         ));
     }
     let storage: u64 = pools.iter().map(Layout::bytes).sum();
+    let growing = frames.iter().map(|n| n * ir::NEST).sum::<u64>();
     if let Some(limit) = storage_limit
-        && storage > limit
+        && storage + growing > limit
     {
-        return Err(Span::default().err(
-            "E_STORAGE",
-            format!("buffer storage requires {storage} bytes after reuse, limit {limit}"),
-        ));
+        let text = if growing == 0 {
+            format!("buffer storage requires {storage} bytes after reuse, limit {limit}")
+        } else {
+            format!(
+                "storage can grow to {} bytes, limit {limit}",
+                storage + growing
+            )
+        };
+        return Err(Span::default().err("E_STORAGE", text));
     }
     let mut c = String::new();
     let ui = effects_used & UI != 0;
@@ -391,8 +481,8 @@ pub fn compile_inner(
     let gui = ui && effects_used & (INPUT | OUTPUT) == 0;
     let wanted = !matches!(goal, Goal::Check | Goal::Validate | Goal::Facts);
     let module = (wanted && !roots.is_empty()).then(|| {
-        let depth = |i: usize| state[i].depth;
-        ir::build::build(&functions, &symbols, &records, &live, depth, &roots, goal)
+        let level = |i: usize| (state[i].depth, state[i].group);
+        ir::build::build(&functions, &symbols, &records, &live, level, &roots, goal)
     });
     if brief {
         return Ok(Program {
@@ -407,11 +497,14 @@ pub fn compile_inner(
     let mut summary = json!({"buffer_bytes":bytes,"tests":tests,
         "copies_removed":copies,"loops_fused":fused,"narrowed_bytes":narrowed,"checks_eliminated":checks,"zero_fill_elided_bytes":zero,
         "output_buffer_bytes":out_bytes,"static_bytes":storage+out_bytes,
-        "storage_bytes":storage,"reused_bytes":bytes-storage,"byte_sum_ops":byte_sums,
+        "storage_bytes":storage,"reused_bytes":bytes-own-storage,"byte_sum_ops":byte_sums,
         "byte_find_ops":byte_finds,
         "packed_bool_elements":packed_bits,"byte_count_ops":byte_counts,"batch_ops":batch_ops,
-        "max_call_depth":roots.iter().map(|&i|state[i].depth).max().unwrap_or(0)});
+        "max_call_depth":roots.iter().map(|&i|state[i].nest).max().unwrap_or(0)});
     summary["functions"] = Value::Array(report);
+    if growing != 0 {
+        summary["growing_bytes"] = json!(growing);
+    }
     if ui || crypto {
         summary["uses_crypto"] = json!(crypto);
         summary["uses_ui"] = json!(ui);
@@ -453,6 +546,27 @@ pub fn compile_inner(
         }
         _ => None,
     };
+    if modern.is_some() {
+        // Nothing compiles this text, but it identifies the program.
+        if let Some((cache, _)) = session {
+            publish(cache, bodies);
+        }
+        return Ok(Program {
+            c: format!("{nodes:?}"),
+            report: summary,
+            tests,
+            features,
+            crypto,
+            ui,
+            gui,
+            has_main,
+            constant,
+            modern,
+            module,
+            roots,
+            facts,
+        });
+    }
     if !records.items.is_empty() {
         c.push_str("#define L_RECORDS\n");
     }
@@ -604,6 +718,7 @@ pub fn compile_inner(
         features,
         has_main,
         constant,
+        modern: None,
         module,
         roots,
         facts,

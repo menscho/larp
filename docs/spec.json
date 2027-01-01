@@ -3,7 +3,7 @@
   "version": "0.6.0",
   "extension": ".larp",
   "encoding": "UTF-8",
-  "syntax": "Prefix forms. Whitespace separates adjacent atoms. ; starts a line comment. Case sensitive. Local .larp imports from files. Types before functions. Forward calls allowed.",
+  "syntax": "Prefix forms. Whitespace separates adjacent atoms. ; starts a line comment. Case sensitive. Local .larp imports from files. Definitions in any order. Recursion allowed.",
   "name": "Names match [a-zA-Z_][a-zA-Z0-9_]{0,127} except true and false. Function names exclude types and struct, enum, result, import, fn, test, let, var, set, buf, get, put, len, if, do, for, while, break, continue, assert, read, write, print, and, or, not, min, max and slice. A user function wins over any other built-in name.",
   "program": [
     "(fn NAME ((PARAM TYPE) ...) RESULT [(! EFFECT ...)] BODY...)",
@@ -96,7 +96,7 @@
     "eprint": "(eprint ITEM...) -> void, like print to stderr",
     "fixed": "(fixed FLOAT DIGITS) as a print item: 0..17 literal decimals, rounded half to even from the exact value",
     "cast": "(SCALAR_TYPE VALUE) -> scalar. Integer casts wrap. Float to integer truncates after a range check, R_CAST.",
-    "call": "(NAME ARG...) -> declared result. Buffers can be names or slices.",
+    "call": "(NAME ARG...) -> declared result. Buffers can be names or slices. Recursion is allowed, up to 100000 active calls per group of functions, then R_STACK at the call. Each activation has its own zeroed buffers.",
     "count": "(count NAME SOURCE PREDICATE) or (count NAME U64_START U64_END PREDICATE) -> u64. SOURCE is a buffer or stream. End exclusive. Counts true results.",
     "find_eq": "(find_eq BUFFER ELEMENT) -> u64. First matching index relative to the view, or its length on a miss.",
     "map": "(map NAME WRITABLE_BUFFER EXPR) -> void. Replace each element in order. Expression has the same element type.",
@@ -265,10 +265,13 @@
     "max_depth_zero_based": 64,
     "params": 64,
     "call_depth": 128,
+    "recursive_calls": 100000,
+    "recursive_buffer_bytes": 67108864,
     "buffer_bytes": 2147483647
   },
   "report": {
     "storage_bytes": "Static buffer payload after reusing disjoint lifetimes. Limit with --max-storage N.",
+    "growing_bytes": "Most memory that recursive calls can add to storage_bytes. Committed only when touched. --max-storage counts it.",
     "reused_bytes": "buffer_bytes minus storage_bytes.",
     "byte_sum_ops": "Reachable u8 sums including recognized loops.",
     "byte_count_ops": "Number of reachable byte count operations, including recognized equality loops.",
@@ -328,7 +331,7 @@
     "patch": "{op, source} replaces one fn. emit:true returns C.",
     "errors": "ok:false with diagnostics. The document keeps its last valid state. Unknown fields fail with E_REQUEST."
   },
-  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds.",
+  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds.",
   "example": "(fn sq ((x u64)) u64 (!) (* x x)) (test sq12 (== (sq 12) 144)) (print (sq 12))",
   "windows": {
     "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI. CLI without these forms keeps its ordinary backend.",

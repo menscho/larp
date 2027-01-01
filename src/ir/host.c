@@ -18,6 +18,39 @@
 #include "../dict.c"
 #include "../cut.c"
 
+/* Memory that grows. Its address space is reserved at the start, and the first
+   access to a page commits it. Growth in order commits a megabyte at a time. */
+typedef struct {
+    unsigned code, flags;
+    void *next, *at;
+    unsigned count;
+    uint64_t info[2];
+} l_record;
+typedef struct { uint8_t *base, *allocation; uint64_t protect, size; unsigned state, now, kind; } l_pages;
+OS void *__stdcall VirtualAlloc(void *, uint64_t, unsigned, unsigned);
+OS uint64_t __stdcall VirtualQuery(const void *, l_pages *, uint64_t);
+OS void *__stdcall AddVectoredExceptionHandler(unsigned, long (__stdcall *)(l_record **));
+static uint8_t *l_arena;
+static uint64_t l_reserved;
+
+static __declspec(noreturn) void l_exhausted(void) { l_write(2, "R_MEMORY\n", 9); l_exit(101); }
+static long __stdcall l_commit(l_record **what) {
+    const uint64_t at = (*what)->info[1] - (uint64_t)l_arena;
+    if ((*what)->code != 0xc0000005 || at >= l_reserved) return 0;
+    const uint64_t page = at & ~4095ULL;
+    l_pages before;
+    const _Bool more = page && VirtualQuery(l_arena + page - 1, &before, sizeof before) && before.state == 0x1000;
+    uint64_t n = more ? 1 << 20 : 1 << 14;
+    if (n > l_reserved - page) n = l_reserved - page;
+    if (!VirtualAlloc(l_arena + page, n, 0x1000, 4)) l_exhausted();
+    return -1;
+}
+void host_arena(uint8_t **to, uint64_t bytes) {
+    l_reserved = bytes;
+    *to = l_arena = VirtualAlloc(0, bytes, 0x2000, 4);
+    if (!l_arena || !AddVectoredExceptionHandler(1, l_commit)) l_exhausted();
+}
+
 uint64_t host_more[2];
 /* A program inside the compiler's process gets its own command line. */
 const uint16_t *host_command;
