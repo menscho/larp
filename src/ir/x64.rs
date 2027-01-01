@@ -1644,6 +1644,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
+    if std::env::var_os("LARP_NO_AVX2").is_some() {
+        let f = g.symbol("host_baseline");
+        g.a.call_symbol(f);
+    }
     if args || config.max_output.is_some() {
         g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
         g.a.imm(RDX, args.into());

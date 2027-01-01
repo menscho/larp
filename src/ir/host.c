@@ -6,6 +6,15 @@
 #define L_FLOAT_PRINT
 #define L_MAX_OUTPUT UINT64_MAX
 #include "../runtime.c"
+#define L_HOST_AVX2 __attribute__((target("avx2")))
+OS int __stdcall IsProcessorFeaturePresent(unsigned);
+static int cpu;
+void host_baseline(void) { cpu = -1; }
+static inline _Bool avx2(void) {
+    if (!cpu) cpu = IsProcessorFeaturePresent(40) ? 1 : -1;
+    return cpu > 0;
+}
+typedef char block32 __attribute__((vector_size(32)));
 #include "../count.c"
 #include "../decimal.c"
 #include "../items.c"
@@ -41,10 +50,13 @@ void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }
 void host_flush(void) { l_flush(); }
 uint64_t host_read(uint8_t *p, uint64_t n) { return l_read(p, n); }
 
-static inline __attribute__((always_inline))
-uint64_t digits(l_digits *s, uint8_t *p, uint64_t cap, unsigned bits, _Bool is_signed) {
+L_HOST_AVX2 static int scan256(l_digits *s, unsigned bits, _Bool sign) {
+    return l_scan_mode(s, host_more, bits, sign, 1);
+}
+static uint64_t digits(l_digits *s, uint8_t *p, uint64_t cap, unsigned bits, _Bool is_signed) {
     if (!s->buf) { s->buf = p; s->cap = cap; }
-    const int status = l_scan(s, host_more, bits, is_signed);
+    const int status = avx2() ? scan256(s, bits, is_signed) :
+                                l_scan_mode(s, host_more, bits, is_signed, 0);
     return status < 0 ? 2 : (uint64_t)status;
 }
 uint64_t host_digits(l_digits *s, uint8_t *p, uint64_t cap) { return digits(s, p, cap, 0, 0); }
@@ -75,8 +87,16 @@ uint64_t host_arg(uint64_t i) { return (uint64_t)l_arg(i, host_more); }
 uint64_t host_count8(const uint8_t *p, uint64_t n, uint64_t key) { return l_count_u8(p, n, (uint8_t)key); }
 uint64_t host_find8(const uint8_t *p, uint64_t n, uint64_t key) { return l_find_u8(p, n, (uint8_t)key); }
 uint64_t host_sum8(const uint8_t *p, uint64_t n) { return l_sum_u8(p, n); }
-void host_zero(uint8_t *p, uint64_t n) { l_zero(p, n); }
-void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) { (void)l_copy(from, n, to, n); }
+L_HOST_AVX2 static void zero256(uint8_t *p, uint64_t n) { l_zero(p, n); }
+L_HOST_AVX2 static void copy256(const uint8_t *p, uint64_t n, uint8_t *to) { (void)l_copy(p, n, to, n); }
+void host_zero(uint8_t *p, uint64_t n) {
+    if (n >= 128 && avx2()) zero256(p, n);
+    else l_zero(p, n);
+}
+void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
+    if (n >= 128 && avx2()) copy256(from, n, to);
+    else (void)l_copy(from, n, to, n);
+}
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
 void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     for (uint64_t i = 0; i <= mask / 2; ++i) d[L_INDEX + i] = 0;
@@ -87,7 +107,19 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
     return (uint64_t)l_cut(p, n, (unsigned)sep, i, host_more);
 }
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
-uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
+L_HOST_AVX2 static uint64_t utf256(const uint8_t *p, uint64_t n) {
+    uint64_t i = 0;
+    for (; n - i >= 32; i += 32) {
+        block32 v;
+        __builtin_memcpy(&v, p+i, 32);
+        if (__builtin_ia32_pmovmskb256(v)) break;
+    }
+    uint64_t rest = l_utf8(p+i, n-i);
+    return rest == UINT64_MAX ? rest : i + rest;
+}
+uint64_t host_utf8(const uint8_t *p, uint64_t n) {
+    return n >= 32 && avx2() ? utf256(p,n) : l_utf8(p,n);
+}
 
 __declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
 __declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }

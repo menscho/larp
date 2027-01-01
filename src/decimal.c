@@ -1,6 +1,11 @@
 /* Buffered, zero-allocation unsigned decimal scanner. Each successful call
    finishes one token. The carry is local even if a number crosses many reads. */
-#if defined(__AVX2__) && !defined(LARP_SMALL)
+#ifdef L_HOST_AVX2
+#define L_SCAN_TARGET L_HOST_AVX2
+#else
+#define L_SCAN_TARGET
+#endif
+#if (defined(__AVX2__) || defined(L_HOST_AVX2)) && !defined(LARP_SMALL)
 #define L_SIMD_SCAN
 typedef char l_s16 __attribute__((vector_size(16)));
 typedef short l_i16x8 __attribute__((vector_size(16)));
@@ -30,7 +35,7 @@ static inline uint64_t l_decimal8(uint64_t v) {
 #if defined(L_SIMD_SCAN)
 /* Mark all separators at once. Defer checking their values until consumption
    so breaking out of a loop cannot report an error in a later token. */
-static inline uint64_t l_separators(const uint8_t *p) {
+L_SCAN_TARGET static inline uint64_t l_separators(const uint8_t *p) {
 #if defined(__AVX512BW__)
     typedef unsigned char block __attribute__((vector_size(64)));
     block v;
@@ -49,7 +54,7 @@ static inline uint64_t l_separators(const uint8_t *p) {
 
 /* end is inside a fully loaded 64-byte block. Any partial group can
    therefore be read from either side without crossing a buffer boundary. */
-static inline uint64_t l_full_token(const uint8_t *p, uint64_t first, uint64_t end) {
+L_SCAN_TARGET static inline uint64_t l_full_token(const uint8_t *p, uint64_t first, uint64_t end) {
     uint64_t word;
     unsigned n = (unsigned)(end - first);
     if (n <= 16 && end >= 16) {
@@ -86,7 +91,7 @@ static inline uint64_t l_full_token(const uint8_t *p, uint64_t first, uint64_t e
 /* Constant arguments select one of two scanners. Without a type, values wrap
    modulo 2^64. With one, a sign and the range are checked. */
 static inline __attribute__((always_inline))
-int l_scan(l_digits *s, uint64_t *out, const unsigned bits, const _Bool is_signed) {
+int l_scan_mode(l_digits *s, uint64_t *out, const unsigned bits, const _Bool is_signed, _Bool simd) {
     uint64_t value = 0;
     _Bool started = 0, minus = 0, over = 0;
 #define L_APPEND(scale, add) do { \
@@ -98,7 +103,7 @@ int l_scan(l_digits *s, uint64_t *out, const unsigned bits, const _Bool is_signe
     } while (0)
 #if defined(L_SIMD_SCAN)
     /* The common token is short and ends in a block already marked. */
-    if (s->ends) {
+    if (simd && s->ends) {
         const uint64_t start = s->pos, end = s->base + __builtin_ctzll(s->ends);
         const unsigned ch = s->buf[end];
         if (end - start - 1 < 16 && end >= 16 && (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t')) {
@@ -111,7 +116,7 @@ int l_scan(l_digits *s, uint64_t *out, const unsigned bits, const _Bool is_signe
 #endif
     for (;;) {
 #if defined(L_SIMD_SCAN)
-        if (!started) {
+        if (simd && !started) {
             if (!s->ends) {
                 /* Without a mark, everything before pos is consumed. */
                 if (s->scan < s->pos) s->scan = s->pos;
@@ -202,5 +207,8 @@ done:
         return -1;
     *out = minus ? 0 - value : value;
     return 1;
+}
+static inline int l_scan(l_digits *s, uint64_t *out, unsigned bits, _Bool sign) {
+    return l_scan_mode(s, out, bits, sign, 1);
 }
 static inline int l_next_uint(l_digits *s, uint64_t *out) { return l_scan(s, out, 0, 0); }

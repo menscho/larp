@@ -44,6 +44,11 @@ static inline uint64_t l_horizontal(l_lanes v) {
    Small views avoid dispatch overhead. Size builds retain one scalar path. */
 #if defined(_WIN64) && defined(__x86_64__) && defined(__clang__) && L_WIDTH == 16 && !defined(LARP_SMALL)
 #define L_DISPATCH
+#ifdef L_HOST_AVX2
+#define L_HAS_AVX2 avx2
+#else
+#define L_HAS_AVX2() IsProcessorFeaturePresent(40)
+#endif
 #ifndef L_WINSDK
 OS int __stdcall IsProcessorFeaturePresent(unsigned);
 #endif
@@ -67,7 +72,7 @@ __attribute__((target("avx2"))) static uint64_t l_scan256(const uint8_t *p,uint6
 #endif
 static uint64_t l_sum_u8(const uint8_t *p, uint64_t n) {
 #ifdef L_DISPATCH
-    if(n>=1024 && IsProcessorFeaturePresent(40))return l_scan256(p,n,0,0);
+    if(n>=1024 && L_HAS_AVX2())return l_scan256(p,n,0,0);
 #endif
     uint64_t result = 0;
 #ifdef L_WIDTH
@@ -85,7 +90,7 @@ static uint64_t l_sum_u8(const uint8_t *p, uint64_t n) {
 
 static uint64_t l_count_u8(const uint8_t *p, uint64_t n, uint8_t key) {
 #ifdef L_DISPATCH
-    if(n>=1024 && IsProcessorFeaturePresent(40))return l_scan256(p,n,key,1);
+    if(n>=1024 && L_HAS_AVX2())return l_scan256(p,n,key,1);
 #endif
     uint64_t result = 0;
 #if defined(L_WIDTH) && defined(__POPCNT__)
@@ -107,7 +112,26 @@ static uint64_t l_count_u8(const uint8_t *p, uint64_t n, uint8_t key) {
     return result;
 }
 
+#ifdef L_HOST_AVX2
+L_HOST_AVX2 static uint64_t find256(const uint8_t *p, uint64_t n, uint8_t key, _Bool word) {
+    uint64_t i = 0;
+    for (; n-i >= 32; i += 32) {
+        block32 v;
+        __builtin_memcpy(&v,p+i,32);
+        block32 match = (block32)(v == (char)key);
+        if (word) match |= (block32)((v == 9) | (v == 10) | (v == 13));
+        unsigned m = (unsigned)__builtin_ia32_pmovmskb256(match);
+        if (m) return i + (unsigned)__builtin_ctz(m);
+    }
+    for (; i < n; ++i)
+        if (p[i] == key || (word && (p[i] == 9 || p[i] == 10 || p[i] == 13))) break;
+    return i;
+}
+#endif
 static uint64_t l_find_u8(const uint8_t *p, uint64_t n, uint8_t key) {
+#ifdef L_HOST_AVX2
+    if (n >= 32 && avx2()) return find256(p,n,key,0);
+#endif
     uint64_t i = 0;
 #ifdef L_WIDTH
 #if L_WIDTH == 16

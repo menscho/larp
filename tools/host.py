@@ -3,10 +3,12 @@
     python tools/host.py            rewrite the object
     python tools/host.py --check    fail when the stored object is out of date
 """
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/ir/host.c"
@@ -33,7 +35,38 @@ def compile_host():
     return done.stdout[:4] + bytes(4) + done.stdout[8:]
 
 
+def test_host():
+    larp = ROOT / "larp.exe"
+    cases = [
+        ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\\r\\n" + b"z"*32),
+        ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\\t" + b"z"*32),
+        ("(print (sum (ints)))", b"42 111111111111111 1 "*100),
+        ("""(buf b u8 256) (buf c u8 256) (let n (read b)) (copy b c)
+            (for i 0 64
+              (let s (slice c i (- n i)))
+              (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
+         b"a"*96 + b"\\n" + b"a"*33 + b"\\xf0\\x9f\\x90\\x88" + b"x"*64 + b"\\xff"),
+    ]
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        src = pathlib.Path(tmp) / "host.larp"
+        for code, data in cases:
+            src.write_text(code)
+            want = subprocess.check_output([larp, "eval", src], input=data)
+            paths = [src.with_suffix(f".{i}.exe") for i in range(2)]
+            env = os.environ.copy()
+            env.pop("LARP_NO_AVX2", None)
+            for path in paths:
+                subprocess.check_output([larp, "build", src, "--backend", "fast",
+                                         "--fresh", "-o", path], env=env)
+                assert subprocess.check_output([path], input=data) == want
+                env["LARP_NO_AVX2"] = "1"
+            assert paths[0].read_bytes() != paths[1].read_bytes()
+    print("ok  host dispatch")
+
+
 if __name__ == "__main__":
+    if "--test" in sys.argv:
+        sys.exit(test_host())
     new = compile_host()
     if "--check" in sys.argv[1:]:
         if OBJECT.read_bytes() != new:
