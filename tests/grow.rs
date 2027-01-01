@@ -300,3 +300,89 @@ fn workers_can_recurse() {
     );
     assert_eq!(String::from_utf8_lossy(&o.stdout), "true\n", "{o:?}");
 }
+
+const GENERIC: &str = "(struct P (x i32) (y f64))
+(fn most ((a T) (b T)) T (if (> a b) a b))
+(fn swap ((xs (rw T)) (i u64) (j u64)) void (let t (get xs i)) (put xs i (get xs j)) (put xs j t))
+(fn total ((xs (ro T))) T (var s (T 0)) (for x xs (+= s x)) s)
+(fn insert ((xs (list T)) (i u64) (x T)) void
+  (var k (len xs)) (push xs x)
+  (while (> k i) (swap xs (- k 1) k) (-= k 1)))
+(fn show ((a A) (b B)) B (print a ',' b) b)
+(fn down ((n u64) (x T)) T (if (== n 0) x (down (- n 1) x)))
+";
+
+#[test]
+fn generic_functions_fit_every_type() {
+    let main = "(buf b i32 3) (put b 0 -5) (put b 2 2) (swap b 0 2) (print (get b 0) ' ' (total b))
+        (list ps P) (insert ps 0 (new P 1 1.5)) (insert ps 0 (new P 2 2.5)) (insert ps 1 (new P 3 3.5))
+        (for p ps (print (field p x) ' ' (field p y)))
+        (list q bool) (insert q 0 true) (insert q 0 false) (print (get q 0) (get q 1))
+        (print (show (i8 -1) (show 2.5 true)))
+        (print (field (down 9 (new P 1 2.5)) y) ' ' (down 99999 (u8 7)))
+        (print (down 100000 (f32 1)))";
+    let src = format!("{GENERIC}{main}").replace("' '", "\" \"");
+    let o = all(&src, "");
+    let text = "2 -3\n2 2.5\n3 3.5\n1 1.5\nfalsetrue\n2.544true\n-144true\ntrue\n2.5 7\n";
+    assert_eq!(String::from_utf8_lossy(&o.stdout), text, "{o:?}");
+    let at = src.find("(down (- n").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        format!("R_STACK@{at}\n")
+    );
+}
+
+#[test]
+fn a_bare_number_follows_the_other_arguments() {
+    prints(
+        &format!("{GENERIC}(print (most 3 (i8 -4)) (most (u8 250) 251) (most 1.5 2))"),
+        "",
+        "32512\n",
+    );
+    let wrong = format!("{GENERIC}(print (most 300 (u8 1)))");
+    rejects(&wrong, "E_NUMBER");
+    rejects(&format!("{GENERIC}(print (most 1 (i8 2) 3))"), "E_ARITY");
+    rejects(&format!("{GENERIC}(print (most (u8 1) (i8 2)))"), "E_TYPE");
+}
+
+#[test]
+fn generic_functions_are_checked_for_each_type() {
+    let v = check(
+        &format!("{GENERIC}(let p (most (new P 1 2.0) (new P 1 2.0)))"),
+        &[],
+    );
+    let text = v["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(text.ends_with("(T is P)"), "{v}");
+    rejects("(fn f () T (T 0)) (print 1)", "E_TYPE");
+    rejects("(fn f ((a u64)) T (T 0)) (print 1)", "E_TYPE");
+    // A declared type is an ordinary type, whatever its name.
+    rejects("(struct T (x u8)) (fn f ((a T)) T a) (f 3)", "E_TYPE");
+    let v = check(&format!("{GENERIC}(print (most 1 2) (most 1.5 2))"), &[]);
+    let names: Vec<_> = (v["functions"].as_array().unwrap().iter())
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[6..], ["main", "most:u64", "most:f64"]);
+    assert_eq!(v["functions"][0]["generic"], true);
+}
+
+#[test]
+fn an_edit_reaches_the_instances() {
+    let old =
+        "(fn most ((a T) (b T)) T (if (> a b) a b)) (fn f ((x u64)) u64 (most x 5)) (print (f 3))";
+    let requests = [
+        serde_json::json!({"op":"open","source":old}),
+        serde_json::json!({"op":"apply","run":{"stdin":""},
+            "edits":[{"put":"(fn most ((a T) (b T)) T (if (> a b) b a))"}]}),
+        serde_json::json!({"op":"apply","run":{"stdin":""},
+            "edits":[{"put":"(fn f ((x u64)) u64 (u64 (most (f64 x) 2)))"}]}),
+    ];
+    let o = larp(
+        &["serve"],
+        requests.map(|r| format!("{r}\n")).concat().as_bytes(),
+    );
+    let replies: Vec<Value> = (String::from_utf8(o.stdout).unwrap().lines())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies[1]["result"]["run"]["stdout"], "3\n", "{replies:?}");
+    assert_eq!(replies[2]["result"]["run"]["stdout"], "2\n", "{replies:?}");
+}

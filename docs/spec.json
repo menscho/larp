@@ -26,7 +26,7 @@
       "f64"
     ],
     "result": "scalar, named value or void",
-    "parameter": "scalar, named value, (ro ELEMENT), (rw ELEMENT), (list ELEMENT) or dict. ELEMENT is a scalar or named value.",
+    "parameter": "scalar, named value, (ro ELEMENT), (rw ELEMENT), (list ELEMENT) or dict. ELEMENT is a scalar or named value. One uppercase letter that is no declared type, such as T, stands for any type. Each call decides it from its arguments, bare numbers last.",
     "named": [
       "struct",
       "enum",
@@ -270,6 +270,7 @@
     "max_depth_zero_based": 64,
     "params": 64,
     "call_depth": 128,
+    "generic_instances": 1024,
     "recursive_calls": 100000,
     "recursive_buffer_bytes": 67108864,
     "buffer_bytes": 2147483647,

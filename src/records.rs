@@ -118,6 +118,13 @@ impl Records {
             t.to_string()
         }
     }
+    /// The name in the source.
+    pub fn word(&self, t: Ty) -> &str {
+        match t {
+            Ty::Named(k) => &self.items[k as usize].0,
+            _ => t.word().unwrap_or("void"),
+        }
+    }
     pub fn shape(&self, t: Ty) -> Option<&Shape> {
         if let Ty::Named(k) = t {
             Some(&self.items[k as usize].1)

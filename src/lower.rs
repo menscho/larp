@@ -90,6 +90,8 @@ pub struct Body {
     pub modern: Option<&'static str>,
     pub peak: Layout,
     pub calls: Vec<Call>,
+    /// Instances of generic functions that do not exist yet.
+    pub wants: Vec<(usize, Binds)>,
     pub float_print: bool,
     pub byte_counts: usize,
     pub byte_finds: usize,
@@ -124,10 +126,14 @@ pub struct Call {
     pub worker: bool,
 }
 
+/// Where each instance of a generic function is.
+pub type Instances = HashMap<(usize, Binds), usize>;
+
 struct Lower<'a> {
     records: &'a crate::records::Records,
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
+    instances: Option<&'a Instances>,
     scopes: Vec<HashMap<&'a str, Local>>,
     index: usize,
     active: Layout,
@@ -153,6 +159,7 @@ impl<'a> Lower<'a> {
             records,
             functions,
             symbols,
+            instances: None,
             scopes: vec![HashMap::default()],
             index: 0,
             active: Layout::default(),
@@ -174,12 +181,14 @@ pub fn lower(
     records: &crate::records::Records,
     functions: &[Function],
     symbols: &HashMap<&str, usize>,
+    instances: &Instances,
     emit: bool,
     plan_storage: bool,
 ) -> Result<Body> {
     let f = &functions[index];
     let mut c = Lower::new(records, functions, symbols, emit);
     c.index = index;
+    c.instances = Some(instances);
     c.plan_storage = plan_storage;
     c.once = !f.test && f.name == "main";
     for (i, p) in f.params.iter().enumerate() {
@@ -210,7 +219,7 @@ pub fn lower(
         writeln!(c.body.code, "{} {{", f.prototype(index)).unwrap();
     }
     let expected = if f.script { Ty::Unit } else { f.ret };
-    let result = c.sequence(f.body, Some(expected))?;
+    let result = c.sequence(&f.body, Some(expected))?;
     result.ty.expect(expected, f.body.last().unwrap().span)?;
     if f.script {
         c.line("return 0;");
@@ -1357,28 +1366,36 @@ impl<'a> Lower<'a> {
             ));
         }
         let mut loans = HashMap::default();
-        let mut values = Vec::new();
-        for (p, a) in f.params.iter().zip(args) {
-            if p.mode == Mode::Value {
-                let arg = self.typed(a, p.ty)?;
+        let mut values = vec![Vec::new(); args.len()];
+        let mut binds = Binds::new();
+        // A bare number takes the type that the other arguments decide.
+        let bare = |i: &usize| {
+            matches!(f.params[*i].ty, Ty::Any(_))
+                && matches!(args[*i].form, Form::Atom(s) if is_literal(s))
+        };
+        let order = (0..args.len()).filter(|i| !bare(i));
+        for i in order.chain((0..args.len()).filter(bare)) {
+            let (p, a) = (&f.params[i], &args[i]);
+            let ty = resolve(p.ty, &binds);
+            let open = matches!(ty, Ty::Any(_));
+            let found = if p.mode == Mode::Value {
+                let arg = self.scalar(a, (!open).then_some(ty))?;
                 if self.emit {
-                    values.push(arg.code);
+                    values[i].push(arg.code);
                 }
+                arg.ty
             } else {
-                let b = match p.mode {
-                    Mode::Dict => (self.table(a)?.0, None),
+                let (root, found, b) = match p.mode {
+                    Mode::Dict => (self.table(a)?.0, ty, None),
                     Mode::List => {
                         let (root, ty) = self.listed(a)?;
-                        ty.expect(p.ty, a.span)?;
-                        (root, None)
+                        (root, ty, None)
                     }
                     _ => {
                         let b = self.buffer(a, p.mode == Mode::Write)?;
-                        b.ty.expect(p.ty, a.span)?;
-                        (b.root, Some(b))
+                        (b.root, b.ty, Some(b))
                     }
                 };
-                let (root, b) = b;
                 if let Some(old) = loans.insert(root, p.mode)
                     && (old != Mode::Read || p.mode != Mode::Read)
                 {
@@ -1388,14 +1405,24 @@ impl<'a> Lower<'a> {
                     ));
                 }
                 if let Some(b) = b.filter(|_| self.emit) {
-                    values.push(b.name);
-                    values.push(b.len);
-                    if let Some(bit) = b.bit {
-                        values.push(bit);
-                    }
+                    values[i].extend([b.name, b.len]);
+                    values[i].extend(b.bit);
                 }
+                found
+            };
+            if let Ty::Any(c) = ty {
+                binds.push((c, found));
+            } else {
+                found.expect(ty, a.span)?;
             }
         }
+        let ret = resolve(f.ret, &binds);
+        let j = if binds.is_empty() {
+            j
+        } else {
+            binds.sort_unstable_by_key(|b| b.0);
+            self.instance((j, binds))
+        };
         self.body.calls.push(Call {
             target: j,
             span,
@@ -1404,7 +1431,20 @@ impl<'a> Lower<'a> {
             repeated: self.loops != 0,
             worker: false,
         });
-        Ok(self.eval(f.ret, format_args!("f{j}({})", values.join(","))))
+        Ok(self.eval(ret, format_args!("f{j}({})", values.concat().join(","))))
+    }
+
+    /// The place of an instance, which may be a new one behind all functions.
+    fn instance(&mut self, key: (usize, Binds)) -> usize {
+        if let Some(j) = self.instances.and_then(|known| known.get(&key)) {
+            return *j;
+        }
+        let wants = &mut self.body.wants;
+        let k = wants.iter().position(|w| *w == key).unwrap_or_else(|| {
+            wants.push(key);
+            wants.len() - 1
+        });
+        self.functions.len() + k
     }
 
     fn binary(

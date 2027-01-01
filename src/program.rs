@@ -1,6 +1,6 @@
 use crate::ir;
 use crate::json::{Value, json};
-use crate::lower::{Body, emit_batch, lower};
+use crate::lower::{Body, Instances, emit_batch, lower};
 use crate::memory::{HashMap, HashSet};
 use crate::storage::Layout;
 use crate::syntax::{Node, Result, Span};
@@ -231,9 +231,10 @@ pub fn compile_inner(
                 params: vec![],
                 ret: I32,
                 allow: None,
-                body: &nodes[i..],
+                body: Code::Source(&nodes[i..]),
                 test: false,
                 script: true,
+                binds: vec![],
             });
             break;
         }
@@ -257,8 +258,18 @@ pub fn compile_inner(
     }
     let plan_storage = !brief || storage_limit.is_some();
     let mut reused = 0;
-    let lowered = (0..functions.len()).map(|i| {
-        if let Some((cache, Some(changed))) = session.as_ref()
+    // Signatures are settled, so errors in different bodies are independent.
+    let mut bodies = Vec::with_capacity(functions.len());
+    let mut failed: Option<crate::syntax::Error> = None;
+    let written = functions.len();
+    let generic = functions.iter().any(Function::generic);
+    let mut instances = Instances::default();
+    let mut one = |i: usize, functions: &[Function], instances: &Instances| {
+        if functions[i].generic() {
+            return Ok(Body::default());
+        }
+        if !generic
+            && let Some((cache, Some(changed))) = session.as_ref()
             && *changed != i
             && let Some(old) = cache.bodies.get(i)
             && (checking
@@ -274,14 +285,42 @@ pub fn compile_inner(
             reused += 1;
             return Ok(b);
         }
-        lower(i, &records, &functions, &symbols, !checking, plan_storage)
-    });
-    // Signatures are settled, so errors in different bodies are independent.
-    let mut bodies = Vec::with_capacity(functions.len());
-    let mut failed: Option<crate::syntax::Error> = None;
-    for body in lowered {
-        match (body, &mut failed) {
-            (Ok(b), _) => bodies.push(b),
+        let emit = !checking;
+        lower(
+            i,
+            &records,
+            functions,
+            &symbols,
+            instances,
+            emit,
+            plan_storage,
+        )
+        .map_err(|mut e| {
+            for (c, ty) in &functions[i].binds {
+                let text = format!(" ({} is {})", *c as char, records.name(*ty));
+                e.message.push_str(&text);
+            }
+            e
+        })
+    };
+    // Calls of generic functions append instances while this runs.
+    for i in 0.. {
+        if i == functions.len() {
+            break;
+        }
+        match (one(i, &functions, &instances), &mut failed) {
+            (Ok(mut b), _) => {
+                for (g, binds) in std::mem::take(&mut b.wants) {
+                    if functions.len() - written == 1024 {
+                        let text = "maximum 1024 instances of generic functions";
+                        return Err(functions[g].span.err("E_LIMIT", text));
+                    }
+                    let f = functions[g].instance(&binds, &records);
+                    instances.insert((g, binds), functions.len());
+                    functions.push(f);
+                }
+                bodies.push(b);
+            }
             (Err(e), None) => failed = Some(e),
             (Err(e), Some(first)) => {
                 first.more.push(e);
@@ -316,7 +355,9 @@ pub fn compile_inner(
         let s = state[i];
         let plain = |p: &Param| p.mode == Mode::Value && !matches!(p.ty, Ty::Named(_) | Ty::Unit);
         let root = match goal {
-            Goal::Probe => s.effects == 0 && f.name != "main" && f.params.iter().all(plain),
+            Goal::Probe => {
+                s.effects == 0 && f.name != "main" && !f.generic() && f.params.iter().all(plain)
+            }
             _ => testing || f.name == "main",
         };
         if root && f.test == testing {
@@ -324,7 +365,7 @@ pub fn compile_inner(
         }
         if detailed {
             facts.push(Fact {
-                name: f.name.to_owned(),
+                name: f.label(&records),
                 test: f.test,
                 effects: s.effects,
                 buffers: bodies[i].buffers,
@@ -347,9 +388,12 @@ pub fn compile_inner(
                 json!({"name":p.name,"type":ty})
             })
             .collect::<Vec<_>>();
-        let mut info = json!({"name":f.name,"test":f.test,"result":records.name(f.ret),
+        let mut info = json!({"name":f.label(&records),"test":f.test,"result":records.name(f.ret),
             "effects":effects(s.effects),"depth":s.nest,"own_buffer_bytes":bodies[i].buffers});
         info["params"] = Value::Array(params);
+        if f.generic() {
+            info["generic"] = json!(true);
+        }
         if s.group != 0 {
             info["recursive"] = json!(true);
         }
@@ -370,7 +414,9 @@ pub fn compile_inner(
     let has_main = symbols.contains_key("main");
     // A library with no entry point reports the cost of all definitions.
     if !testing && !has_main && !probing {
-        roots.extend((0..functions.len()).filter(|&i| !functions[i].test));
+        roots.extend(
+            (0..functions.len()).filter(|&i| !functions[i].test && !functions[i].generic()),
+        );
     }
     let mut live = vec![false; functions.len()];
     let mut pending = roots.clone();
@@ -527,7 +573,14 @@ pub fn compile_inner(
             goal,
             compact: storage_limit.is_some() && (crypto || ui || features & (WINDOWS | JSON) != 0),
         };
-        ir::build::build(&functions, &symbols, &records, &live, level, &roots, target)
+        // An instance is found by its caller and the position of the call.
+        let mut picks = HashMap::default();
+        for (i, b) in bodies.iter().enumerate().filter(|_| generic) {
+            let calls = b.calls.iter().filter(|c| c.target >= written);
+            picks.extend(calls.map(|c| ((i, c.span.start), c.target)));
+        }
+        let names = (&symbols, &picks);
+        ir::build::build(&functions, names, &records, &live, level, &roots, target)
     });
     if brief {
         return Ok(Program {

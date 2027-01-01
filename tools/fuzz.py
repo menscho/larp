@@ -40,6 +40,8 @@ class Generator:
         self.loops, self.ret, self.roots, self.dicts = 0, None, {}, []
         self.cycle, self.left = [], None
         self.lists, self.structs, self.enums = [], {}, {}
+        # T is any type in a generic function and N any integer.
+        self.letters = ()
 
     def name(self, prefix):
         self.serial += 1 + (f"{prefix}{self.serial + 1}" in FLOATS)
@@ -55,6 +57,8 @@ class Generator:
 
     def stored(self):
         """A type for elements and fields."""
+        if self.letters and self.r.random() < .4:
+            return self.r.choice(self.letters)
         named = [*self.structs, *self.enums]
         return self.r.choice(named) if named and self.r.random() < .3 else self.type()
 
@@ -88,6 +92,26 @@ class Generator:
             xs = r.choice(lists)
             return f"(if (> (len {xs}) 0) (get {xs} (% {self.expr('u64', d - 1, True)} (len {xs}))) {self.fresh(t, d)})"
         return self.fresh(t, d)
+
+    def generic(self, t, d, known):
+        """A value of a type that only the caller knows."""
+        r, names = self.r, self.variables(t)
+        if d > 0:
+            pick = r.random()
+            views = [b for b in self.bufs if b[1] == t and b[2]]
+            if pick < .15:
+                return f"(if {self.expr('bool', d - 1, True)} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+            if pick < .3 and views:
+                b = r.choice(views)
+                return f"(get {b[0]} {self.index(b[2])})"
+            if pick < .6 and t == "N":
+                op = r.choice(["+", "-", "*", "&", "|", "^", "min", "max"])
+                return f"({op} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+            if pick < .7:
+                return self.invoke(t, d, lambda f: f[2] == t) or r.choice(names)
+        if t == "N" and r.random() < .2:
+            return f"(N {r.choice([r.randrange(128), self.variables('u64')[0] if self.variables('u64') else 7])})"
+        return r.choice(names)
 
     def fresh(self, t, d):
         return f"(new {t} {' '.join(self.expr(u, max(d - 1, 0), True) for _, u in self.structs[t])})"
@@ -189,6 +213,8 @@ class Generator:
 
     def value(self, t, d, known):
         r = self.r
+        if t in ("T", "N"):
+            return self.generic(t, d, known)
         if t in self.structs or t in self.enums:
             return self.named(t, d)
         if d <= 0 or r.random() < .12:
@@ -229,34 +255,9 @@ class Generator:
             rest = [self.expr(t, d - 1, True) for _ in range(r.randrange(2, 4))]
             return f"({r.choice(ops)} {first} {' '.join(rest)})"
         if kind == "call":
-            found = [f for f in self.fns if f[2] == t]
-            again = [f for f in self.cycle if f[2] == t]
-            if again and r.random() < .6:
-                found = again
-            if found:
-                name, params, _ = r.choice(found)
-                args, loans = [], []
-                for u, mode in params:
-                    if mode == "n":
-                        # A cycle ends after few rounds, or at the limit.
-                        less = f"(- {self.left} 1)" if r.random() > self.traps / 4 else self.left
-                        args.append(less if found is again else str(r.randrange(4)))
-                    elif mode:
-                        if mode in ("list", "dict"):
-                            pool = self.dicts if mode == "dict" else [x for x in self.lists if x[1] == u]
-                            b = r.choice(pool) if pool else None
-                        else:
-                            b = self.view(u, mode == "rw")
-                        root = b and self.root(b[0])
-                        if not b or any(x == root and "ro" not in (mode, m) or x == root and mode != m
-                                        for x, m in loans):
-                            break
-                        loans.append((root, mode))
-                        args.append(b[0])
-                    else:
-                        args.append(self.expr(u, d - 1, True))
-                else:
-                    return f"({name}{''.join(' ' + a for a in args)})"
+            text = self.invoke(t, d, lambda f: f[2] == t or f[2] == "T" or f[2] == "N" and t in INTS)
+            if text:
+                return text
         if kind == "get":
             b = self.view(t)
             if b and b[1]:
@@ -334,6 +335,44 @@ class Generator:
         else:
             b = self.expr(t, d - 1, True)
         return f"({op} {a} {b})"
+
+    def invoke(self, t, d, fits):
+        """A call of some function with that result, if the arguments exist."""
+        r = self.r
+        found, again = list(filter(fits, self.fns)), list(filter(fits, self.cycle))
+        if again and r.random() < .6:
+            found = again
+        if not found:
+            return None
+        name, params, ret = r.choice(found)
+        binds = {"T": self.stored(), "N": r.choice([*INTS, *(["N"] * ("N" in self.letters))])}
+        if ret in binds:
+            binds[ret] = t
+        args, loans, sure = [], [], set()
+        for u, mode in params:
+            # Only the first value for a letter has to show its type.
+            letter, u = u, binds.get(u, u)
+            if mode == "n":
+                # A cycle ends after few rounds, or at the limit.
+                less = f"(- {self.left} 1)" if r.random() > self.traps / 4 else self.left
+                args.append(less if found is again else str(r.randrange(4)))
+            elif mode:
+                if mode in ("list", "dict"):
+                    pool = self.dicts if mode == "dict" else [x for x in self.lists if x[1] == u]
+                    b = r.choice(pool) if pool else None
+                else:
+                    b = self.view(u, mode == "rw")
+                root = b and self.root(b[0])
+                if not b or any(x == root and "ro" not in (mode, m) or x == root and mode != m for x, m in loans):
+                    return None
+                loans.append((root, mode))
+                args.append(b[0])
+                sure.add(letter)
+            else:
+                args.append(self.expr(u, d - 1, letter not in binds or letter in sure))
+                if args[-1][0] not in "-'0123456789":
+                    sure.add(letter)
+        return f"({name}{''.join(' ' + a for a in args)})"
 
     def bound(self, t):
         self.pending = (self.name("i"), "let", t)
@@ -607,10 +646,19 @@ class Generator:
         return " ".join(self.define(*s, cycle) for s in both)
 
     def signature(self, params):
-        r, name = self.r, self.name("f")
+        r, name, ret = self.r, self.name("f"), self.type()
         text = [f"({self.name('p')} u64)" for _ in params]
         self.scope, self.bufs = [(t[1:-5], "let", "u64") for t in text], []
         self.lists, self.dicts = [], []
+        # One value of each letter, so that the body can always name one.
+        self.letters = r.choice(["T", "N", "TN"]) if r.random() < .3 else ()
+        for t in self.letters:
+            p = self.name("p")
+            params.append((t, ""))
+            self.scope.append((p, "let", t))
+            text.append(f"({p} {t})")
+        if self.letters and r.random() < .5:
+            ret = r.choice(self.letters)
         for _ in range(r.randrange(4)):
             t, p = self.stored(), self.name("p")
             pick = r.random()
@@ -633,11 +681,12 @@ class Generator:
                 params.append((t, ""))
                 self.scope.append((p, "let", t))
                 text.append(f"({p} {t})")
-        return (name, params, self.type()), text, (self.scope, self.bufs, self.lists, self.dicts)
+        known = self.scope, self.bufs, self.lists, self.dicts, self.letters
+        return (name, params, ret), text, known
 
     def define(self, f, text, known, cycle=()):
         r, (name, params, ret) = self.r, f
-        self.scope, self.bufs, self.lists, self.dicts = known
+        self.scope, self.bufs, self.lists, self.dicts, self.letters = known
         first, self.cyclic = self.scope[0][0] if cycle else None, bool(cycle)
         self.ret = ret
         body = self.block(r.randrange(3), 1)
@@ -652,6 +701,7 @@ class Generator:
         self.ret = None
         source = f"(fn {name} ({' '.join(text)}) {ret} {body} {last})"
         self.fns.append(f)
+        self.letters = ()
         return source
 
     def stream(self):

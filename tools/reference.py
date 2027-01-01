@@ -66,6 +66,13 @@ class Node:
         return self.value[1:]
 
 
+def bound(n, binds):
+    """A copy of a generic form with types in place of the letters."""
+    if n.kind == "atom":
+        return Node("atom", binds.get(n.value, n.value), n.start)
+    return Node("list", [bound(x, binds) for x in n.value], n.start) if n.kind == "list" else n
+
+
 def parse(source):
     raw = source.encode("utf-8")
     pos = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
@@ -350,9 +357,27 @@ class Machine:
                 script.append(n)
         if script:
             self.fns["main"] = [[], "void", script, None]
+        self.active, self.current, self.calls, self.group = {}, None, {}, {}
+
+    def letter(self, t):
+        return len(t) == 1 and t.isupper() and t not in self.types
+
+    def ready(self, name):
+        """Compile a function and all that it can call."""
+        todo = [name]
+        while todo:
+            name = todo.pop()
+            if name in self.calls:
+                continue
+            f, calls = self.fns[name], set()
+            self.calls[name] = calls
+            kinds = {"": "let", "ro": "buf", "rw": "buf", "list": "list", "dict": "dict"}
+            scope = {p[0]: (kinds[p[2]], p[1]) for p in f[0]}
+            self.ret, self.current = f[1], name
+            f[3] = self.body(f[2], f[1], [scope])[1]
+            todo += calls
         # Functions that can call each other count their active calls together.
-        calls = {name: set().union(*map(self.called, f[2])) for name, f in self.fns.items()}
-        reach = {}
+        calls, reach = self.calls, {}
         for name in calls:
             seen, todo = set(), list(calls[name])
             while todo:
@@ -363,13 +388,6 @@ class Machine:
             reach[name] = seen
         self.group = {a: min(b for b in reach if b in reach[a] and a in reach[b])
                       for a in reach if a in reach[a]}
-        self.active, self.current = {}, None
-
-    def called(self, n):
-        if n.kind != "list":
-            return set()
-        here = {n.head} if n.head in self.fns else set()
-        return here.union(*map(self.called, n.value))
 
     def zero(self, t):
         kind, parts = self.types.get(t, ("", t))
@@ -401,10 +419,7 @@ class Machine:
     def call(self, name, args):
         f = self.fns[name]
         if f[3] is None:
-            kinds = {"": "let", "ro": "buf", "rw": "buf", "list": "list", "dict": "dict"}
-            scope = {p[0]: (kinds[p[2]], p[1]) for p in f[0]}
-            self.ret, self.current = f[1], name
-            f[3] = self.body(f[2], f[1], [scope])[1]
+            self.ready(name)
         self.spend()
         group = self.group.get(name)
         self.active[group] = self.active.get(group, 0) + 1
@@ -468,12 +483,12 @@ class Machine:
     def declare(self, n, s):
         name = n.args[0].value
         if n.head == "list":
-            t = n.args[1].value
-            most = (32 << 20 if self.current in self.group else 1 << 30) // self.layout(t)[0]
-            cap = number(n.args[2].value) if len(n.args) > 2 else most
+            t, owner = n.args[1].value, self.current
+            cap = number(n.args[2].value) if len(n.args) > 2 else 0
             s[-1][name] = ("list", t)
             def go(e):
-                e[-1][name] = List(cap, t)
+                most = (32 << 20 if owner in self.group else 1 << 30) // self.layout(t)[0]
+                e[-1][name] = List(cap or most, t)
             return go
         if n.head == "dict":
             cap = number(n.args[1].value) if len(n.args) > 1 else 1 << 26
@@ -657,21 +672,35 @@ class Machine:
         raise AssertionError(name)
 
     def invoke(self, name, a, s, at):
-        params, ret = self.fns[name][:2]
+        params, ret, code = self.fns[name][:3]
         assert len(params) == len(a)
-        fs = []
-        for p, x in zip(params, a):
-            if p[2] in ("list", "dict"):
-                assert self.find(s, x.value) == (p[2], p[1])
-                fs.append(self.load(x.value))
+        fs, binds = [None] * len(a), {}
+        # A bare number takes the type that the other arguments decide.
+        bare = [self.letter(p[1]) and x.kind == "atom" and self.is_number(x.value) for p, x in zip(params, a)]
+        for i in sorted(range(len(a)), key=lambda i: bare[i]):
+            (_, t, mode), x = params[i], a[i]
+            want = binds.get(t, None if self.letter(t) else t)
+            if mode in ("list", "dict"):
+                kind, got = self.find(s, x.value)
+                assert kind == mode
+                fs[i] = self.load(x.value)
             else:
-                fs.append(self.buffer(x, s)[1] if p[2] else self.typed(x, p[1], s))
-        group = self.group.get(name)
-        if group is None or group != self.group.get(self.current):
-            return ret, lambda e: self.call(name, [f(e) for f in fs])
+                got, fs[i] = self.buffer(x, s) if mode else self.expr(x, want, s)
+            assert want in (None, got), f"{x.start}: expected {want}, got {got}"
+            if want is None:
+                binds[t] = got
+        if binds:
+            name = ":".join([name, *(binds[t] for t in sorted(binds))])
+            ret = binds.get(ret, ret)
+            self.fns.setdefault(name, [[(p[0], binds.get(p[1], p[1]), p[2]) for p in params], ret,
+                                       [bound(n, binds) for n in code], None])
+        self.calls[self.current].add(name)
+        caller = self.current
+
         def go(e):
             args = [f(e) for f in fs]
-            if self.active[group] == NEST:
+            group = self.group.get(name)
+            if group is not None and group == self.group.get(caller) and self.active[group] == NEST:
                 raise Trap("R_STACK", at)
             return self.call(name, args)
         return ret, go

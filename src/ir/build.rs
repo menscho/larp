@@ -98,9 +98,13 @@ struct Each {
     range: Option<(Reg, Src, u32)>,
 }
 
+/// The instance of a generic function behind a caller and a position.
+pub type Picks = HashMap<(usize, u32), usize>;
+
 pub struct Builder<'a> {
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
+    picks: &'a Picks,
     records: &'a Records,
     m: Module,
     params: Vec<Option<Vec<Reg>>>,
@@ -152,7 +156,7 @@ pub struct Target {
 
 pub fn build<'a>(
     functions: &'a [Function<'a>],
-    symbols: &'a HashMap<&'a str, usize>,
+    (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
     records: &'a Records,
     live: &[bool],
     level: impl Fn(usize) -> (usize, u32),
@@ -162,6 +166,7 @@ pub fn build<'a>(
     let mut b = Builder {
         functions,
         symbols,
+        picks,
         records,
         m: Module::default(),
         params: vec![None; functions.len()],
@@ -520,7 +525,7 @@ impl<'a> Builder<'a> {
             self.prologue();
         }
         let ret = if f.script { Ty::Unit } else { f.ret };
-        let v = self.sequence(f.body, Some(ret))?;
+        let v = self.sequence(&f.body, Some(ret))?;
         let v = if f.script {
             vec![Src::K(0)]
         } else {
@@ -1132,7 +1137,9 @@ impl<'a> Builder<'a> {
             return self.no("form", n);
         };
         if let Some(&j) = self.symbols.get(op) {
-            return self.call(j, args, n.span.start);
+            let at = n.span.start;
+            let j = self.picks.get(&(self.index, at)).copied().unwrap_or(j);
+            return self.call(j, args, at);
         }
         match want {
             Some(Ty::Unit) if matches!(op, "copy" | "slot" | "push" | "pop") => {

@@ -33,6 +33,20 @@ Functions can call themselves and each other. Every activation has its own varia
 
 At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. The executable reserves addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
 
+One uppercase letter that is no declared type stands for any type in a signature.
+
+```larp
+(fn most ((a T) (b T)) T (if (> a b) a b))
+(fn insert ((xs (list T)) (i u64) (x T)) void
+  (var k (len xs))
+  (push xs x)
+  (while (> k i) (put xs k (get xs (- k 1))) (-= k 1))
+  (put xs i x))
+(print (most 3 4) " " (most 2.5 1.5))
+```
+
+Each call decides the types from its arguments, in order. Bare numbers come last, so `(most 3 x)` uses the type of `x`. If all are bare, the first one counts as `u64`, `i64` or `f64` as usual. Inside the function the letter is a type name like any other, as in `(T 0)`, `(buf b T 9)` or `(list xs T)`. The result can only use a letter that a parameter uses too. The compiler makes and checks one copy for every combination of types in use, reports it as `most:f64` and adds the types to its errors. It does not check a generic function that nothing calls. A program can have 1,024 copies. Worker functions cannot be generic.
+
 The compiler infers the `in`, `out`, `args`, `random`, `ui`, `fs`, `net`, `vault` and `task` effects across calls. An optional effect list after the result type sets an upper bound, such as `(! in out)`. `(!)` forbids all external effects. Buffer mutation is tracked separately through writable parameters. Assertions and runtime traps can still terminate a function with `(!)`. Unreachable branches participate in checking.
 
 A test has no parameters, permits no external effects and returns `bool`. Tests are compiled into a separate executable in source order. False, a trap or an abnormal exit stops the run. The normal executable excludes tests and definitions reachable only through tests.
