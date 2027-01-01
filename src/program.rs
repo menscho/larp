@@ -84,7 +84,7 @@ impl Walk<'_> {
         if low == self.state[i].order {
             let at = self.open.iter().rposition(|k| *k == i).unwrap();
             let mut members = self.open.split_off(at);
-            members.sort_unstable();
+            crate::memory::sort_by(&mut members, usize::cmp);
             self.settle(&members)?;
         }
         Ok(())
@@ -319,7 +319,7 @@ pub fn compile_inner(
             }
             (Err(e), None) => failed = Some(e),
             (Err(e), Some(first)) => {
-                first.more.push(e);
+                first.more.push(*e);
                 if first.more.len() == 9 {
                     break;
                 }

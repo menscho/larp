@@ -361,6 +361,7 @@ impl Gen<'_> {
         Some(end)
     }
 
+    #[inline(never)]
     fn rm(&self, l: Loc) -> Rm {
         match l {
             Loc::R(r) | Loc::X(r) => Rm::Reg(r),
@@ -374,6 +375,7 @@ impl Gen<'_> {
     }
 
     // Integer operands.
+    #[inline(never)]
     fn load(&mut self, d: u8, l: Loc) {
         match l {
             Loc::K(k) => self.a.imm(d, k),
@@ -383,6 +385,7 @@ impl Gen<'_> {
         }
     }
     /// The register that holds a value, or `tmp` after loading it there.
+    #[inline(never)]
     fn int(&mut self, s: Src, tmp: u8) -> u8 {
         match self.src(s) {
             Loc::R(r) => r,
@@ -403,9 +406,11 @@ impl Gen<'_> {
         }
     }
     /// Where to compute an integer result: its register, or rax.
+    #[inline(never)]
     fn out(&self, d: Reg) -> u8 {
         if let Loc::R(r) = self.at(d) { r } else { RAX }
     }
+    #[inline(never)]
     fn done(&mut self, d: Reg, from: u8) {
         match self.at(d) {
             Loc::R(r) => self.a.load(r, Rm::Reg(from)),
@@ -429,6 +434,7 @@ impl Gen<'_> {
         });
         Rm::Sym(CONSTS, at as i32)
     }
+    #[inline(never)]
     fn load_float(&mut self, f: u8, d: u8, l: Loc) {
         match l {
             Loc::K(0) => self.a.bits(0x57, d, d),
@@ -441,6 +447,7 @@ impl Gen<'_> {
             _ => self.a.load_float(f, d, self.rm(l)),
         }
     }
+    #[inline(never)]
     fn float(&mut self, f: u8, s: Src, tmp: u8) -> u8 {
         match self.src(s) {
             Loc::X(x) => x,
@@ -459,6 +466,7 @@ impl Gen<'_> {
     fn float_out(&self, d: Reg) -> u8 {
         if let Loc::X(x) = self.at(d) { x } else { 0 }
     }
+    #[inline(never)]
     fn float_done(&mut self, f: u8, d: Reg, from: u8) {
         match self.at(d) {
             Loc::X(x) => self.a.load_float(f, x, Rm::Reg(from)),
@@ -726,6 +734,7 @@ impl Gen<'_> {
         self.done(d, t);
     }
 
+    #[inline(never)]
     fn divide(&mut self, op: Bin, ty: Ty, d: Reg, a: Src, b: Src) {
         let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
         if let (Src::K(k), Src::R(_)) = (b, a) {
@@ -834,6 +843,7 @@ impl Gen<'_> {
         self.done(d, RDX);
     }
 
+    #[inline(never)]
     fn float_bin(&mut self, op: Bin, f: u8, d: Reg, a: Src, b: Src) {
         if matches!(op, Bin::Min | Bin::Max) {
             let x = self.float(f, a, 2);
@@ -882,6 +892,7 @@ impl Gen<'_> {
         self.float_done(f, d, t);
     }
 
+    #[inline(never)]
     fn un(&mut self, op: Un, ty: Ty, d: Reg, a: Src) {
         let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
         if let Ty::F(n) = ty {
@@ -974,6 +985,7 @@ impl Gen<'_> {
         }
     }
 
+    #[inline(never)]
     fn cast(&mut self, from: Ty, to: Ty, d: Reg, a: Src) {
         let (bits, signed) = (to.bits(), matches!(to, Ty::I(_)));
         let prefix = |t: Ty| if t == Ty::F(64) { 0xf2 } else { 0xf3 };
@@ -1137,6 +1149,7 @@ impl Gen<'_> {
         }
     }
 
+    #[inline(never)]
     fn preserve(&mut self, mut mask: u32, mut base: u32, restore: bool) {
         while mask != 0 {
             let r = mask.trailing_zeros() as u8;
@@ -1148,6 +1161,7 @@ impl Gen<'_> {
         }
     }
 
+    #[inline(never)]
     fn leave(&mut self) {
         for (i, l) in self.regs.keep.clone().into_iter().enumerate() {
             let at = Rm::Mem(RSP, None, (32 + 8 * self.regs.slots) as i32 + 16 * i as i32);

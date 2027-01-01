@@ -39,6 +39,7 @@ impl Map {
         self.place(key).ok().map(|i| &self.0[i].1)
     }
     /// The value of a key, which starts as null.
+    #[inline(never)]
     pub fn slot(&mut self, key: impl Into<Key>) -> &mut Value {
         let key = key.into();
         let i = self.place(&key).unwrap_or_else(|i| {
@@ -47,6 +48,7 @@ impl Map {
         });
         &mut self.0[i].1
     }
+    #[inline(never)]
     pub fn insert(&mut self, key: impl Into<Key>, v: Value) {
         *self.slot(key) = v;
     }
@@ -224,6 +226,7 @@ impl Json for bool {
     }
 }
 impl Json for str {
+    #[inline(never)]
     fn json(&self) -> Value {
         Text(self.to_owned())
     }
@@ -333,6 +336,8 @@ pub fn string(src: &str) -> Result<String, Bad> {
 }
 
 impl Parser<'_> {
+    #[cold]
+    #[inline(never)]
     fn bad(&self, what: &'static str) -> Bad {
         Bad { what, at: self.pos }
     }
@@ -372,7 +377,7 @@ impl Parser<'_> {
                     m.push((Cow::Owned(key), self.value(depth + 1)?));
                 }
                 // The sort is stable. Of equal keys keep the last.
-                m.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::memory::sort_by(&mut m, |a, b| a.0.cmp(&b.0));
                 m.reverse();
                 m.dedup_by(|a, b| a.0 == b.0);
                 m.reverse();

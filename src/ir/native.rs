@@ -441,9 +441,11 @@ impl<A> Generator<'_, A> {
             });
         FIXED + at as u32
     }
+    #[inline(never)]
     pub fn at(&self, r: Reg) -> Loc {
         self.regs.at(r)
     }
+    #[inline(never)]
     pub fn src(&self, s: Src) -> Loc {
         match s {
             Src::R(r) => self.at(r),
@@ -456,6 +458,7 @@ impl Registers {
         self.locs[self.local[r as usize] as usize]
     }
     /// Fixed places for a list of values, by type.
+    #[inline(never)]
     pub fn places(&mut self, types: impl Iterator<Item = bool>, ints: &[u8; 7]) -> Vec<Loc> {
         let (mut i, mut x, mut a) = (0usize, 0, 0);
         let places = types

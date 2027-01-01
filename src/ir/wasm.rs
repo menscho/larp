@@ -85,6 +85,7 @@ impl Gen {
         *i
     }
 
+    #[inline(never)]
     fn get(&mut self, s: Src) {
         match s {
             Src::K(k) => self.b.imm(0x42, k),
@@ -95,11 +96,13 @@ impl Gen {
         }
     }
 
+    #[inline(never)]
     fn set(&mut self, r: Reg) {
         let i = self.local(r);
         self.b.ins(0x21, i);
     }
 
+    #[inline(never)]
     fn extend(&mut self, ty: Ty) {
         match ty {
             Ty::I(8) => self.b.push(0xc2),
@@ -113,6 +116,7 @@ impl Gen {
         }
     }
 
+    #[inline(never)]
     fn value(&mut self, s: Src, ty: Ty) {
         self.get(s);
         match ty {
@@ -122,6 +126,7 @@ impl Gen {
         }
     }
 
+    #[inline(never)]
     fn bits(&mut self, ty: Ty) {
         match ty {
             Ty::F(32) => self.b.extend([0xbc, 0xad]),
@@ -131,6 +136,7 @@ impl Gen {
     }
 
     // Comparisons leave i32 for guards and branches.
+    #[inline(never)]
     fn cmp(&mut self, op: Bin, ty: Ty, a: Src, b: Src) {
         self.value(a, ty);
         self.value(b, ty);

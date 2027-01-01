@@ -449,7 +449,7 @@ pub fn statement(n: &Node) -> Option<Ty> {
 
 /// Whether control never comes back from a form. `own` tells which names are
 /// functions of the program.
-pub fn leaves(n: &Node, own: &impl Fn(&str) -> bool) -> bool {
+pub fn leaves(n: &Node, own: &dyn Fn(&str) -> bool) -> bool {
     fn breaks(n: &Node) -> bool {
         n.list()
             .is_ok_and(|v| v.first().is_some_and(|op| op.is("break")) || v.iter().any(breaks))

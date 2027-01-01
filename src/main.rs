@@ -81,6 +81,8 @@ struct Options {
     max_output: Option<u64>,
 }
 
+#[cold]
+#[inline(never)]
 fn failure(code: &'static str, text: impl Into<String>) -> Error {
     Span::default().err(code, text)
 }

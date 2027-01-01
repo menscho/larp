@@ -1,7 +1,7 @@
 //! Windows, their controls and handlers. Handles stay lexical, and actions
 //! run one after the other in the scope of the window.
 use super::*;
-use crate::memory::HashSet;
+use crate::memory::lookup;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -17,7 +17,7 @@ pub(super) struct Window<'a> {
     /// Whether it came from `app`, and if jobs can report to it.
     advanced: bool,
     receiver: bool,
-    ids: HashMap<&'a str, (u16, Kind)>,
+    ids: Vec<(&'a str, (u16, Kind))>,
 }
 
 /// Events that are no control. Controls count from `FIRST`.
@@ -26,6 +26,7 @@ const TIMER: u16 = 2;
 const DROP: u16 = 3;
 const RESULT: u16 = 4;
 const FIRST: u16 = 100;
+const MAX_CONTROLS: usize = 64;
 
 fn text<'a>(node: &'a Node) -> Result<&'a str> {
     match &node.form {
@@ -97,7 +98,7 @@ impl<'a> Check<'a> {
                 _ => nodes.push(n),
             }
         }
-        let mut ids = HashMap::default();
+        let mut ids = Vec::new();
         let mut controls = 0;
         let mut buttons = Vec::new();
         let mut handlers = Vec::new();
@@ -139,7 +140,7 @@ impl<'a> Check<'a> {
             } else {
                 std::slice::from_ref(node)
             };
-            if !(1..=4).contains(&row.len()) || usize::from(controls) + row.len() > 64 {
+            if !(1..=4).contains(&row.len()) || usize::from(controls) + row.len() > MAX_CONTROLS {
                 return Err(node.span.err(
                     "E_UI",
                     "expected 1 to 4 controls per row and at most 64 per window",
@@ -175,11 +176,12 @@ impl<'a> Check<'a> {
                         direct.push((id, None, actions, control.span));
                     }
                 }
-                if let Some(name) = name
-                    && (name == "start" || ids.insert(name, (id, ty)).is_some())
-                {
-                    let text = "duplicate control or reserved name 'start'";
-                    return Err(bad(text.into()));
+                if let Some(name) = name {
+                    if name == "start" || lookup(&ids, name).is_some() {
+                        let text = "duplicate control or reserved name 'start'";
+                        return Err(bad(text.into()));
+                    }
+                    ids.push((name, (id, ty)));
                 }
                 // A class name has at most 18 units.
                 size += 32;
@@ -218,8 +220,8 @@ impl<'a> Check<'a> {
                     (RESULT, Some(id))
                 }
                 _ if id.is("start") => (START, None),
-                _ => match ids.get(id.name()?) {
-                    Some(&(index, Kind::Button | Kind::Choice)) => (index, None),
+                _ => match lookup(&ids, id.name()?) {
+                    Some((index, Kind::Button | Kind::Choice)) => (index, None),
                     _ => {
                         let text = "expected button, selectable control or start";
                         return Err(id.span.err("E_UI", text));
@@ -234,9 +236,9 @@ impl<'a> Check<'a> {
             receiver,
             ids,
         });
-        let mut bound = HashSet::default();
+        let mut bound = [false; FIRST as usize + MAX_CONTROLS];
         for (target, item, actions, site) in direct {
-            if actions.is_empty() || !bound.insert(target) {
+            if actions.is_empty() || std::mem::replace(&mut bound[usize::from(target)], true) {
                 let text = "each handler must be unique and have a body";
                 return Err(site.err("E_UI", text));
             }
@@ -253,7 +255,7 @@ impl<'a> Check<'a> {
             found.expect(Ty::Unit, site)?;
             self.scopes.pop();
         }
-        if let Some((_, span)) = buttons.iter().find(|b| !bound.contains(&b.0)) {
+        if let Some((_, span)) = buttons.iter().find(|b| !bound[usize::from(b.0)]) {
             return Err(span.err("E_UI", "button needs an on handler"));
         }
         self.window = None;
@@ -322,7 +324,7 @@ impl<'a> Check<'a> {
         };
         let bad = || span.err("E_UI", format!("invalid '{op}' or missing app handler"));
         let control = |id: &Node| {
-            let found = win.ids.get(id.name()?).copied();
+            let found = lookup(&win.ids, id.name()?);
             found.ok_or_else(|| id.span.err("E_UI", "unknown control"))
         };
         match (op, args) {

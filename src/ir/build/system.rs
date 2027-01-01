@@ -67,6 +67,7 @@ services! {
 }
 
 impl<'a> Builder<'a> {
+    #[inline(never)]
     pub(super) fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))

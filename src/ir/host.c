@@ -249,10 +249,7 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
 }
 #endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
-<<<<<<< HEAD
 #if defined(__x86_64__) && !defined(L_MAC_X64)
-=======
-#ifndef L_WASI
 static inline __attribute__((always_inline))
 uint64_t popcounts(const uint64_t *a, const uint64_t *b, uint64_t n) {
     uint64_t total = 0;
@@ -321,7 +318,6 @@ uint64_t host_compare8(const uint8_t *p, uint64_t n, uint64_t key, uint64_t mode
     return mode & 2 ? n-count : count;
 }
 
->>>>>>> origin/w/vector
 /* The low five index bits repeat every vector. At most 2*31*255
    per pair, so the signed saturating add is exact. */
 L_HOST_AVX2 static uint64_t weighted256(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {

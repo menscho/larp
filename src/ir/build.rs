@@ -16,6 +16,8 @@ pub struct Unsupported {
     pub at: u32,
 }
 impl Unsupported {
+    #[cold]
+    #[inline(never)]
     pub fn error(&self, code: &'static str) -> crate::syntax::Error {
         let at = crate::syntax::Span {
             start: self.at,
@@ -36,6 +38,7 @@ struct Val {
     live: bool,
 }
 impl Val {
+    #[inline(never)]
     fn new(ty: Ty, one: Src) -> Self {
         Self {
             ty,
@@ -44,6 +47,7 @@ impl Val {
             live: false,
         }
     }
+    #[inline(never)]
     fn unit() -> Self {
         Self::new(Ty::Unit, Src::K(0))
     }
@@ -156,9 +160,14 @@ fn writes(n: &Node) -> bool {
 
 fn short(n: &Node, left: &mut u32) -> bool {
     *left = left.saturating_sub(1);
-    *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
+    *left > 0
+        && match &n.form {
+            Form::List(v) => v.iter().all(|n| short(n, left)),
+            _ => true,
+        }
 }
 
+#[inline(never)]
 pub fn build<'a>(
     functions: &'a [Function<'a>],
     (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
@@ -216,6 +225,8 @@ pub fn build<'a>(
 }
 
 impl<'a> Builder<'a> {
+    #[cold]
+    #[inline(never)]
     fn no<T>(&self, op: impl Into<String>, n: &Node) -> R<T> {
         Err(Unsupported {
             op: op.into(),
@@ -224,14 +235,17 @@ impl<'a> Builder<'a> {
     }
 
     // Registers, labels and instructions.
+    #[inline(never)]
     fn reg(&mut self, ty: Ty) -> Reg {
         self.m.regs.push(ty);
         self.m.regs.len() as u32 - 1
     }
+    #[inline(never)]
     fn label(&mut self) -> u32 {
         self.labels.push(u32::MAX);
         self.labels.len() as u32 - 1
     }
+    #[inline(never)]
     fn mark(&mut self, l: u32) {
         self.labels[l as usize] = self.ops.len() as u32;
     }
@@ -246,9 +260,11 @@ impl<'a> Builder<'a> {
         }
         self.m.traps.len() as u32 - 1
     }
+    #[inline(never)]
     fn set(&mut self, d: Reg, s: Src) {
         self.ops.push(Op::Set { d, s });
     }
+    #[inline(never)]
     fn jump(&mut self, to: u32) {
         self.ops.push(Op::Jump { to });
     }
@@ -291,14 +307,17 @@ impl<'a> Builder<'a> {
         self.ops.push(Op::Bin { op, ty, d, a, b });
         Src::R(d)
     }
+    #[inline(never)]
     fn load(&mut self, ty: Ty, base: Src, i: Src) -> Src {
         let d = self.reg(ty);
         self.ops.push(Op::Load { ty, d, base, i });
         Src::R(d)
     }
+    #[inline(never)]
     fn store(&mut self, ty: Ty, base: Src, i: Src, v: Src) {
         self.ops.push(Op::Store { ty, base, i, v });
     }
+    #[inline(never)]
     fn host<const N: usize>(&mut self, h: Host, args: &[Src], types: [Ty; N]) -> [Src; N] {
         let d = types.map(|t| self.reg(t));
         self.ops.push(Op::Host {
@@ -313,6 +332,7 @@ impl<'a> Builder<'a> {
         self.m.data.extend_from_slice(bytes);
         at
     }
+    #[inline(never)]
     fn text(&mut self, bytes: &[u8]) -> View {
         let at = self.data(bytes);
         let d = self.reg(U64);
@@ -404,10 +424,12 @@ impl<'a> Builder<'a> {
             self.store(*t, base, Src::K((from + at) / size(*t)), s);
         }
     }
+    #[inline(never)]
     fn element(&mut self, ty: Ty, base: Src, k: Src) -> Src {
         let skip = self.bin(Bin::Mul, U64, k, Src::K(self.records.layout(ty).1));
         self.bin(Bin::Add, U64, base, skip)
     }
+    #[inline(never)]
     fn value(&self, ty: Ty, parts: &[Src]) -> Val {
         Val {
             ty,
@@ -422,6 +444,7 @@ impl<'a> Builder<'a> {
         }
         self.types(t).into_iter().map(|t| self.reg(t)).collect()
     }
+    #[inline(never)]
     fn assign(&mut self, regs: &[Reg], v: &Val) {
         for (d, s) in regs.iter().zip(v.parts()) {
             self.set(*d, s);
@@ -434,6 +457,7 @@ impl<'a> Builder<'a> {
         self.value(v.ty, &parts)
     }
     /// Keep a value across the evaluation of `later`.
+    #[inline(never)]
     fn pin(&mut self, v: Val, later: &[Node]) -> Val {
         if v.live && later.iter().any(writes) {
             self.copy(&v)
@@ -441,15 +465,18 @@ impl<'a> Builder<'a> {
             v
         }
     }
+    #[inline(never)]
     fn user(&self, op: &str) -> bool {
         self.symbols.contains_key(op)
     }
     fn leaves(&self, n: &Node) -> bool {
         leaves(n, &|op: &str| self.user(op))
     }
+    #[inline(never)]
     fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
+    #[inline(never)]
     fn bind(&mut self, id: &'a Node<'a>, local: Local) -> R<()> {
         let Ok(name) = id.name() else {
             return self.no("name", id);
@@ -874,6 +901,7 @@ impl<'a> Builder<'a> {
         self.scopes.pop();
         Ok(last)
     }
+    #[inline(never)]
     fn constant(&self, n: &Node) -> Option<u64> {
         u64::try_from(int_literal(n.atom().ok()?)?).ok()
     }
@@ -1146,6 +1174,7 @@ impl<'a> Builder<'a> {
     }
 
     // Expressions.
+    #[inline(never)]
     fn typed(&mut self, n: &'a Node<'a>, ty: Ty) -> R<Val> {
         let v = self.expr(n, Some(ty))?;
         if v.ty != ty {
@@ -1433,12 +1462,12 @@ impl<'a> Builder<'a> {
                 self.mark(stop);
             }
             ("for", [id, source, body @ ..]) if self.stream(source) || self.is_view(source) => {
-                self.each(id, std::slice::from_ref(source), |b| {
+                self.each(id, std::slice::from_ref(source), &mut |b| {
                     b.sequence(body, Some(Ty::Unit)).map(|_| ())
                 })?;
             }
             ("for", [id, _, _, body @ ..]) => {
-                self.each(id, &args[1..3], |b| {
+                self.each(id, &args[1..3], &mut |b| {
                     b.sequence(body, Some(Ty::Unit)).map(|_| ())
                 })?;
             }
@@ -1447,7 +1476,7 @@ impl<'a> Builder<'a> {
                 self.guard(Bin::Ne, U64, b.len, Src::K(0), "R_BOUNDS", a.span.start);
                 let saved = self.active;
                 let e = self.digits(b.base, b.len, None, n)?;
-                self.scoped(id, e, |b| b.sequence(body, Some(Ty::Unit)).map(|_| ()))?;
+                self.scoped(id, e, &mut |b| b.sequence(body, Some(Ty::Unit)).map(|_| ()))?;
                 self.active = saved;
             }
             ("break" | "continue", []) => {
@@ -1489,7 +1518,7 @@ impl<'a> Builder<'a> {
             ("count", [id, source @ .., body]) if (1..=2).contains(&source.len()) => {
                 let total = self.reg(U64);
                 self.set(total, Src::K(0));
-                self.each(id, source, |b| {
+                self.each(id, source, &mut |b| {
                     let v = b.typed(body, Ty::Bool)?;
                     b.add(total, v.one);
                     Ok(())
@@ -1501,7 +1530,7 @@ impl<'a> Builder<'a> {
                 let total = self.reg(U64);
                 self.set(total, Src::K(0));
                 let mut ty = U64;
-                self.each(id, source, |b| {
+                self.each(id, source, &mut |b| {
                     let mut v = b.expr(body, None)?;
                     ty = match v.ty {
                         Ty::F(_) => Ty::F(64),
@@ -2030,7 +2059,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: &'a Node<'a>,
         e: Each,
-        body: impl FnOnce(&mut Self) -> R<()>,
+        body: &mut dyn FnMut(&mut Self) -> R<()>,
     ) -> R<()> {
         self.scopes.push(HashMap::default());
         self.bind(id, e.local.clone())?;
@@ -2048,7 +2077,7 @@ impl<'a> Builder<'a> {
         &mut self,
         id: &'a Node<'a>,
         source: &'a [Node<'a>],
-        body: impl FnOnce(&mut Self) -> R<()>,
+        body: &mut dyn FnMut(&mut Self) -> R<()>,
     ) -> R<()> {
         let saved = self.active;
         let e = self.open(source)?;
@@ -2136,7 +2165,7 @@ impl<'a> Builder<'a> {
         let v = self.take(b.ty, b.base, i);
         e.local = Local::Val(v.clone(), false);
         let next = e.next;
-        self.scoped(id, e, |c| {
+        self.scoped(id, e, &mut |c| {
             if keep {
                 c.when(body, false, next)?;
                 c.give(b.ty, b.base, Src::R(kept), &v);
