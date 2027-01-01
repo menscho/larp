@@ -1,0 +1,178 @@
+; SQLite databases, with the library that is part of Windows.
+(extern "winsqlite3.dll" fs
+  (_sql_open "sqlite3_open_v2" ((path (text u8)) (db (rw i64)) (flags i32) (vfs i64)) i32)
+  (_sql_shut "sqlite3_close_v2" ((db i64)) i32)
+  (_sql_wait "sqlite3_busy_timeout" ((db i64) (ms i32)) i32)
+  (_sql_exec "sqlite3_exec" ((db i64) (text (text u8)) (row i64) (data i64) (error i64)) i32)
+  (_sql_prepare "sqlite3_prepare_v2" ((db i64) (text (ro u8)) (n i32) (q (rw i64)) (rest i64)) i32)
+  (_sql_each "sqlite3_next_stmt" ((db i64) (q i64)) i64)
+  (_sql_step "sqlite3_step" ((q i64)) i32)
+  (_sql_again "sqlite3_reset" ((q i64)) i32)
+  (_sql_drop "sqlite3_finalize" ((q i64)) i32)
+  (_sql_put_i64 "sqlite3_bind_int64" ((q i64) (i i32) (v i64)) i32)
+  (_sql_put_f64 "sqlite3_bind_double" ((q i64) (i i32) (v f64)) i32)
+  (_sql_put_text "sqlite3_bind_text64" ((q i64) (i i32) (v (ro u8)) (n (len v)) (copy i64) (code u8)) i32)
+  (_sql_put_blob "sqlite3_bind_blob64" ((q i64) (i i32) (v (ro u8)) (n (len v)) (copy i64)) i32)
+  (_sql_kind "sqlite3_column_type" ((q i64) (i i32)) i32)
+  (_sql_i64 "sqlite3_column_int64" ((q i64) (i i32)) i64)
+  (_sql_f64 "sqlite3_column_double" ((q i64) (i i32)) f64)
+  (_sql_text "sqlite3_column_text" ((q i64) (i i32)) i64)
+  (_sql_blob "sqlite3_column_blob" ((q i64) (i i32)) i64)
+  (_sql_size "sqlite3_column_bytes" ((q i64) (i i32)) i32)
+  (_sql_changes "sqlite3_changes" ((db i64)) i32)
+  (_sql_last "sqlite3_last_insert_rowid" ((db i64)) i64)
+  (_sql_error "sqlite3_errmsg" ((db i64)) i64))
+(extern "kernel32.dll" fs
+  (_sql_heap "GetProcessHeap" () i64)
+  (_sql_cell "HeapAlloc" ((heap i64) (flags u32) (n u64)) i64)
+  (_sql_read "RtlMoveMemory" ((to (rw u8)) (from i64) (n (len to))) void)
+  (_sql_load "RtlMoveMemory" ((to (rw i64)) (from i64) (n u64)) void)
+  (_sql_store "RtlMoveMemory" ((to i64) (from (ro i64)) (n u64)) void)
+  (_sql_length "lstrlenA" ((text i64)) i32)
+  (_sql_thread "GetCurrentThreadId" () u32))
+
+; A copy of a handle can outlive its database. Both point to a cell that stays
+; until the program ends and holds the database, or 0 once it is closed, and the
+; only thread that can use it.
+(struct Sql (_cell i64))
+(struct SqlQuery (_cell i64) (_query i64))
+
+; The open database of a handle, or 0.
+(fn _sql_db ((cell i64)) i64
+  (if (== cell 0) (return 0))
+  (buf v i64 2)
+  (_sql_load v cell 16)
+  (if (== (get v 1) (i64 (_sql_thread))) (get v 0) 0))
+
+; The query of a handle, or 0 if it has ended.
+(fn _sql_live ((q SqlQuery)) i64
+  (let db (_sql_db (field q _cell)))
+  (if (== db 0) (return 0))
+  (var i (_sql_each db 0))
+  (while (and (!= i 0) (!= i (field q _query))) (set i (_sql_each db i)))
+  i)
+
+; Opens or creates a file. ":memory:" is a database without one.
+(fn sql_open ((path (ro u8))) Sql
+  (let none (new Sql 0))
+  (buf name u8 4097)
+  (buf v i64 2)
+  (if (or (== (len path) 0) (> (len path) 4096)) (return none))
+  (for b path (if (== b 0) (return none)))
+  (copy path name)
+  (let ok (== (_sql_open name v 6 0) 0))
+  (let cell (if ok (_sql_cell (_sql_heap) 0 16) 0))
+  (if (== cell 0) (do (let _ (_sql_shut (get v 0))) (return none)))
+  ; Wait for other programs that are writing.
+  (let _ (_sql_wait (get v 0) 5000))
+  (put v 1 (i64 (_sql_thread)))
+  (_sql_store cell v 16)
+  (new Sql cell))
+
+(fn sql_is_open ((db Sql)) bool
+  (!= (_sql_db (field db _cell)) 0))
+
+; Ends all queries too.
+(fn sql_close ((db Sql)) bool
+  (let p (_sql_db (field db _cell)))
+  (if (== p 0) (return false))
+  (var q (_sql_each p 0))
+  (while (!= q 0)
+    (let _ (_sql_drop q))
+    (set q (_sql_each p 0)))
+  (buf v i64 2)
+  (_sql_store (field db _cell) v 16)
+  (== (_sql_shut p) 0))
+
+; Run any number of statements that need no values and return no rows.
+(fn sql_run ((db Sql) (text (ro u8))) bool
+  (let p (_sql_db (field db _cell)))
+  (if (== p 0) (return false))
+  (for b text (if (== b 0) (return false)))
+  (list whole u8)
+  (resize whole (+ (len text) 1))
+  (copy text whole)
+  (== (_sql_exec p whole 0 0 0) 0))
+
+; Prepare one statement.
+(fn sql_query ((db Sql) (text (ro u8))) SqlQuery
+  (buf v i64 1)
+  (let p (_sql_db (field db _cell)))
+  (if (and (!= p 0) (<= (len text) 0x3fffffff))
+    (do (let _ (_sql_prepare p text (i32 (len text)) v 0))))
+  (new SqlQuery (field db _cell) (get v 0)))
+
+(fn _sql_at ((i u64)) i32
+  (i32 (min i 0x7fffffff)))
+
+; Values replace the ? in the text, which count from 1.
+(fn sql_put_i64 ((q SqlQuery) (i u64) (v i64)) bool
+  (let p (_sql_live q))
+  (and (!= p 0) (== (_sql_put_i64 p (_sql_at i) v) 0)))
+(fn sql_put_f64 ((q SqlQuery) (i u64) (v f64)) bool
+  (let p (_sql_live q))
+  (and (!= p 0) (== (_sql_put_f64 p (_sql_at i) v) 0)))
+(fn sql_put_text ((q SqlQuery) (i u64) (v (ro u8))) bool
+  (let p (_sql_live q))
+  (and (!= p 0) (== (_sql_put_text p (_sql_at i) v -1 1) 0)))
+(fn sql_put_blob ((q SqlQuery) (i u64) (v (ro u8))) bool
+  (let p (_sql_live q))
+  (and (!= p 0) (== (_sql_put_blob p (_sql_at i) v -1) 0)))
+
+; 1 for the next row, 0 at the end and -1 on failure.
+(fn sql_next ((q SqlQuery)) i64
+  (let p (_sql_live q))
+  (if (== p 0) (return -1))
+  (match (_sql_step p) (100 1) (101 0) (else -1)))
+
+; Start again. The values stay until others replace them.
+(fn sql_again ((q SqlQuery)) bool
+  (let p (_sql_live q))
+  (and (!= p 0) (== (_sql_again p) 0)))
+
+(fn sql_end ((q SqlQuery)) bool
+  (let p (_sql_live q))
+  (if (== p 0) (return false))
+  (let _ (_sql_drop p))
+  true)
+
+; Columns count from 0. A missing value is 0 or an empty text.
+(fn sql_null ((q SqlQuery) (i u64)) bool
+  (let p (_sql_live q))
+  (or (== p 0) (== (_sql_kind p (_sql_at i)) 5)))
+(fn sql_get_i64 ((q SqlQuery) (i u64)) i64
+  (let p (_sql_live q))
+  (if (== p 0) 0 (_sql_i64 p (_sql_at i))))
+(fn sql_get_f64 ((q SqlQuery) (i u64)) f64
+  (let p (_sql_live q))
+  (if (== p 0) 0 (_sql_f64 p (_sql_at i))))
+
+; Append bytes of the library.
+(fn _sql_append ((to (list u8)) (from i64) (n u64)) void
+  (if (or (== from 0) (== n 0)) (return))
+  (let at (len to))
+  (resize to (+ at n))
+  (_sql_read (slice to at (len to)) from))
+
+; Append a text or a blob.
+(fn sql_get_text ((q SqlQuery) (i u64) (to (list u8))) void
+  (let p (_sql_live q))
+  (if (== p 0) (return))
+  (let k (_sql_at i))
+  (let from (if (== (_sql_kind p k) 4) (_sql_blob p k) (_sql_text p k)))
+  (_sql_append to from (u64 (_sql_size p k))))
+
+; How many rows the last statement changed, and the number of the last new row.
+(fn sql_changes ((db Sql)) i64
+  (let p (_sql_db (field db _cell)))
+  (if (== p 0) 0 (i64 (_sql_changes p))))
+(fn sql_last_row ((db Sql)) i64
+  (let p (_sql_db (field db _cell)))
+  (if (== p 0) 0 (_sql_last p)))
+
+; Append what went wrong last.
+(fn sql_error ((db Sql) (to (list u8))) void
+  (let p (_sql_db (field db _cell)))
+  (if (== p 0) (do (append to "the database is not open") (return)))
+  (let text (_sql_error p))
+  (_sql_append to text (u64 (_sql_length text))))

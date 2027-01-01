@@ -458,6 +458,42 @@ One thread serves many connections. The program provides the memory: two entries
 
 Connections stay open for further requests. Both replies return `false` if the client does not take the answer or there is nothing to answer, which a server can ignore. A request without an answer closes its connection. The module refuses invalid requests itself with 400, 411 for a chunked body, 413 and 431 for too many bytes, and 505. A request has 60 seconds to arrive. When every entry is in use, connections that have waited for more than two seconds make room for new ones. Data from a client never belongs into a type or a header line, because it could contain line breaks. There is no TLS, so put a proxy in front of a public server.
 
+### Databases
+
+```larp
+(import "std/sql")
+(let db (sql_open "shop.db"))
+(assert (sql_run db "create table if not exists item (name text, price real)"))
+(let add (sql_query db "insert into item values (?, ?)"))
+(assert (and (sql_put_text add 1 "tea") (sql_put_f64 add 2 2.5) (== (sql_next add) 0)))
+(let all (sql_query db "select name, price from item"))
+(list name u8)
+(while (== (sql_next all) 1)
+  (clear name)
+  (sql_get_text all 0 name)
+  (print name " " (sql_get_f64 all 1)))
+(assert (sql_close db))
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(sql_open path)` | Open or create a SQLite file as an `Sql`. `":memory:"` needs no file |
+| `(sql_is_open db)` | Whether that worked and the database is still open |
+| `(sql_run db text)` | Run statements without values and rows |
+| `(sql_query db text)` | Prepare one statement as an `SqlQuery` |
+| `(sql_put_i64 q i v)`, `_f64`, `_text`, `_blob` | Set the value of the `i`-th `?`, counted from 1 |
+| `(sql_next q)` | 1 for the next row, 0 at the end, -1 on failure, as `i64`. Runs statements without rows too |
+| `(sql_get_i64 q i)`, `(sql_get_f64 q i)` | A column of the row, counted from 0. 0 if it is missing |
+| `(sql_get_text q i xs)` | Append a text or blob to a `u8` list |
+| `(sql_null q i)` | Whether a column has no value |
+| `(sql_again q)` | Start again, with the same values until others replace them |
+| `(sql_end q)` | Free the statement |
+| `(sql_changes db)`, `(sql_last_row db)` | Rows changed by the last statement, and the number of the last new row, as `i64` |
+| `(sql_error db xs)` | Append what went wrong last to a `u8` list |
+| `(sql_close db)` | Close the database and end its queries |
+
+Without a stated result they return `bool` or nothing. All have the effect `fs`. Put text from outside into a `?`, never into the statement. A closed database and an ended query stay safe to use: calls fail. A database waits up to five seconds for another program that is writing. Many statements are much faster between `(sql_run db "begin")` and `(sql_run db "commit")`.
+
 ### Functions of the system
 
 `extern` declares functions of a library that the system loads with the program. Each declaration has the shape of `fn` without a body. This works on Windows only so far.

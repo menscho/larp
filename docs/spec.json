@@ -97,6 +97,22 @@
       "(http_reply_with WEB U64_STATUS HEADER_LINES DATA) -> bool",
       "(http_header HEAD LOWER_CASE_NAME DEST) -> i64 length or -1",
       "(http_field FORM_OR_QUERY NAME DEST) -> i64 length of the decoded value or -1"
+    ],
+    "std/sql": [
+      "(sql_open PATH) -> Sql, a SQLite file or :memory:",
+      "(sql_is_open DB) -> bool",
+      "(sql_run DB SQL) -> bool, statements without values and rows",
+      "(sql_query DB SQL) -> SqlQuery, one statement",
+      "(sql_put_i64 QUERY U64_FROM_1 I64) -> bool, also sql_put_f64, sql_put_text, sql_put_blob for the ? of the statement",
+      "(sql_next QUERY) -> i64, 1 for the next row, 0 at the end, -1 on failure",
+      "(sql_get_i64 QUERY U64_FROM_0) -> i64, also sql_get_f64",
+      "(sql_get_text QUERY U64_FROM_0 U8_LIST) -> void, appends a text or blob",
+      "(sql_null QUERY U64_FROM_0) -> bool",
+      "(sql_again QUERY) -> bool, same values until replaced",
+      "(sql_end QUERY) -> bool",
+      "(sql_changes DB) -> i64, rows changed last. (sql_last_row DB) -> i64",
+      "(sql_error DB U8_LIST) -> void, appends the last message",
+      "(sql_close DB) -> bool, ends its queries"
     ]
   },
   "forms": {
