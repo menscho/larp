@@ -84,6 +84,8 @@ const FIELDS: &[(&str, &[&str])] = &[
 const PLAIN: &[&str] = &["id", "op", "source", "max_bytes", "max_storage"];
 const RUN: &[&str] = &["stdin", "args", "tests", "fuel", "max_output", "encoding"];
 
+#[cold]
+#[inline(never)]
 fn bad(text: impl Into<String>) -> syntax::Error {
     failure("E_REQUEST", text)
 }

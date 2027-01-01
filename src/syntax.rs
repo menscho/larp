@@ -8,31 +8,35 @@ pub struct Span {
 }
 
 #[derive(Debug)]
-pub struct Error {
+pub struct Diagnostic {
     pub code: &'static str,
     pub message: String,
     pub span: Span,
     /// Independent errors in other functions.
-    pub more: Vec<Error>,
+    pub more: Vec<Diagnostic>,
     /// The file and text that the span refers to, unless it is the entry.
     pub place: Option<Box<(String, String)>>,
 }
 
+/// Keep successful results small, including in recursive calls.
+pub type Error = Box<Diagnostic>;
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Span {
+    #[cold]
+    #[inline(never)]
     pub fn err(self, code: &'static str, message: impl Into<String>) -> Error {
-        Error {
+        Box::new(Diagnostic {
             code,
             message: message.into(),
             span: self,
             more: Vec::new(),
             place: None,
-        }
+        })
     }
 }
 
-impl Error {
+impl Diagnostic {
     pub fn json(&self, source: &str) -> Value {
         let start = (self.span.start as usize).min(source.len());
         let (line, col) = position(source, start);

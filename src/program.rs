@@ -319,7 +319,7 @@ pub fn compile_inner(
             }
             (Err(e), None) => failed = Some(e),
             (Err(e), Some(first)) => {
-                first.more.push(e);
+                first.more.push(*e);
                 if first.more.len() == 9 {
                     break;
                 }

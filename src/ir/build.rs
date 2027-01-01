@@ -16,6 +16,8 @@ pub struct Unsupported {
     pub at: u32,
 }
 impl Unsupported {
+    #[cold]
+    #[inline(never)]
     pub fn error(&self, code: &'static str) -> crate::syntax::Error {
         let at = crate::syntax::Span {
             start: self.at,
@@ -216,6 +218,8 @@ pub fn build<'a>(
 }
 
 impl<'a> Builder<'a> {
+    #[cold]
+    #[inline(never)]
     fn no<T>(&self, op: impl Into<String>, n: &Node) -> R<T> {
         Err(Unsupported {
             op: op.into(),

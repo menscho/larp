@@ -333,6 +333,8 @@ pub fn string(src: &str) -> Result<String, Bad> {
 }
 
 impl Parser<'_> {
+    #[cold]
+    #[inline(never)]
     fn bad(&self, what: &'static str) -> Bad {
         Bad { what, at: self.pos }
     }
