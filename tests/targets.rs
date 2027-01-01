@@ -73,3 +73,21 @@ fn wasi_command() {
         assert!(b.windows(name.len()).any(|s| s == name.as_bytes()));
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_host_builds_elf_and_runs_without_a_file() {
+    assert_eq!(build("host"), build("linux-x64"));
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let out = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .env("TMPDIR", &missing)
+        .env("CC", &missing)
+        .env("LARP_ZIG", &missing)
+        .args(["run", "examples/hello.larp"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"larp\n144\n");
+    assert!(out.stderr.is_empty());
+}

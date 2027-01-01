@@ -8,7 +8,7 @@ use crate::types::*;
 mod asm;
 pub mod build;
 pub mod eval;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub mod jit;
 pub mod wasm;
 pub mod x64;

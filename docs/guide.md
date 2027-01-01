@@ -123,9 +123,9 @@ Larp has three ways to produce machine code.
 
 | Backend | Used by | Needs Zig |
 | --- | --- | --- |
-| Built-in x64 generator | `run`, `build --backend fast`, on Windows x64 | No |
-| Optimizer, C11 through Clang | `build`, and `run` for programs that the generator does not cover | Yes |
-| Direct writer | `build` for closed programs with constant output | No |
+| Built-in x64 generator | `run` and `build --backend fast` on Windows and Linux x64, default `build` on Linux x64 | No |
+| Optimizer, C11 through Clang | Optimized builds and programs that the generator does not cover | On Windows |
+| Direct writer | Windows x64 `build` for closed programs with constant output | No |
 
 The generator turns a typed program into x64 code in the compiler's process. It checks the same errors, prints the same bytes and traps at the same positions as the optimizer, and its code is slower. It covers the portable core. Windows services, UI, encryption and workers go to the optimizer. `larp test` uses the evaluator where it can.
 
@@ -138,7 +138,9 @@ The direct x64 writer evaluates a bounded subset of closed unsigned and Boolean 
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. Non-host targets require Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`. Linux and WASI examples have been executed. macOS images have been cross-built and their file headers checked.
+Host, `linux-x64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. The compiler writes static Linux x64 ELF files and WASI modules directly. Both macOS targets require Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+
+On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits. For `--backend cc`, `--native`, `--opt` and the full test suite, set `CC=clang`. GCC can reject the AVX-512 decimal scanner with `--native`.
 
 - `--max-bytes` limits reachable declarations before reuse and narrowing. `--max-storage` limits planned buffer payload including optional stdout staging. Use `static_bytes` for this combined estimate. System-managed allocations, stack, thread resources, alignment, code and metadata are outside both limits.
 - Consecutive safe element-wise maps can share a pass. Literal stores can narrow unsigned storage. A complete constant overwrite can avoid zeroing. A private copy immediately written to stdout can use the original bytes. All transformations have conservative eligibility rules.

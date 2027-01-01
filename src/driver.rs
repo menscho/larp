@@ -111,11 +111,27 @@ fn module<'a>(p: &'a Program, opt: &crate::Options) -> Result<&'a crate::ir::Mod
     Ok(m)
 }
 
+fn linux(target: &str) -> bool {
+    target == "linux-x64"
+        || (target == "host" && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+}
+
+fn platform(p: &Program, windows: bool) -> Result<()> {
+    if !windows && (p.crypto || p.ui || p.features & WINDOWS != 0) {
+        return Err(failure(
+            "E_PLATFORM",
+            "selected platform features require Windows 10 or later",
+        ));
+    }
+    Ok(())
+}
+
 pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate::link::Image> {
+    platform(p, cfg!(windows) && opt.target == "host")?;
     let m = module(p, opt)?;
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
-        linux: opt.target == "linux-x64",
+        linux: linux(&opt.target),
         popcnt,
     };
     crate::ir::x64::compile(m, &config)
@@ -132,12 +148,7 @@ pub fn build(
     let (small, native) = (opt.small, opt.native);
     let cross = opt.target != "host";
     let windows = cfg!(windows) && !cross;
-    if !windows && (p.crypto || p.ui || p.features & WINDOWS != 0) {
-        return Err(failure(
-            "E_PLATFORM",
-            "selected platform features require Windows 10 or later",
-        ));
-    }
+    platform(p, windows)?;
     let zig = cross || cfg!(windows) || env::var_os("LARP_ZIG").is_some();
     let mut cc = if zig {
         let mut cmd = Command::new(zig_path());
@@ -244,16 +255,16 @@ pub fn build(
             "direct requires a closed Windows x64 constant-output program",
         ));
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    if fast && opt.backend == "fast" {
-        return Err(failure("E_BACKEND", "fast requires Windows x64"));
+    let linux = linux(&opt.target);
+    if fast && opt.backend == "fast" && !linux && !cfg!(all(windows, target_arch = "x86_64")) {
+        return Err(failure("E_BACKEND", "fast requires Windows or Linux x64"));
     }
-    let linux = opt.target == "linux-x64" && opt.backend == "auto";
+    let auto = linux && opt.backend == "auto" && (cross || !opt.tuned);
     let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
         module(p, opt)
             .ok()
             .map(|m| crate::ir::wasm::compile(m, opt.max_output))
-    } else if linux || fast && windows && !direct {
+    } else if auto || fast && (linux || windows) && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
             image => image.ok().map(|image| {

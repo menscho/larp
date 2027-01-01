@@ -607,7 +607,7 @@ def main():
     cli.add_argument("--seed", type=int, default=1)
     cli.add_argument("--jobs", type=int, default=os.cpu_count() // 2)
     cli.add_argument("--no-floats", action="store_true")
-    cli.add_argument("--compiler", type=Path, default=ROOT / "larp.exe")
+    cli.add_argument("--compiler", type=Path, default=ROOT / ("larp.exe" if os.name == "nt" else "target/release/larp"))
     opt = cli.parse_args()
     seen, bad, lock = {}, [], threading.Lock()
 
@@ -615,13 +615,17 @@ def main():
         g = Generator(seed, floats=not opt.no_floats)
         source, stdin, args = g.program(), g.stdin(), g.args()
         try:
-            want = run(source, stdin, args)
+            model = run(source, stdin, args)
         except Unsupported:
             with lock:
                 seen["model declined"] = seen.get("model declined", 0) + 1
             return
         for mode in opt.backend:
             got = backends.run(mode, source, stdin, args)
+            # POSIX wait reports only the low byte. Keep all 32 bits for serve
+            # and compare the actual return code unchanged so signals still fail.
+            posix = mode == "linux" or (os.name == "posix" and mode not in ("eval", "wasm"))
+            want = (model[0] & 255, *model[1:]) if posix else model
             kind = "equal" if got == want else got[0] if isinstance(got[0], str) else "DIFFERENT"
             with lock:
                 key = f"{mode} {kind}" + (" (trap)" if kind == "equal" and want[0] == 101 else "")

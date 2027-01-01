@@ -27,7 +27,10 @@ impl Program {
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
         let mut modes = vec![vec!["eval", path], vec!["run", path, "--backend", "cc"]];
-        if cfg!(all(windows, target_arch = "x86_64")) {
+        if cfg!(all(
+            any(windows, target_os = "linux"),
+            target_arch = "x86_64"
+        )) {
             modes.push(vec!["run", path, "--backend", "fast"]);
         }
         let mut first: Option<Output> = None;
@@ -146,6 +149,18 @@ fn exit_flushes_and_ends_with_its_status() {
         (Some(7), &b"0\n1\n2\n"[..])
     );
     rejects("(fn f () void (!) (exit 1))", "E_EFFECT");
+}
+
+#[test]
+fn serve_keeps_the_full_exit_status() {
+    let src = "(print 42)(exit 2147483647)";
+    let replies = serve(&[json!({"op":"run","source":src,"run":{}})]);
+    assert_eq!(replies[0]["result"]["exit"], i32::MAX);
+    let o = Program::new(src).all(b"", &[]);
+    let status = if cfg!(unix) { 255 } else { i32::MAX };
+    assert_eq!(o.status.code(), Some(status));
+    assert_eq!(o.stdout, b"42\n");
+    assert!(o.stderr.is_empty());
 }
 
 #[test]
