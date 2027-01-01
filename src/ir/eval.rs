@@ -2324,7 +2324,115 @@ impl<'a> GuardWalk<'a> {
                 }
             }
         }
-        self.needed
+        let mut needed = std::mem::take(&mut self.needed);
+        self.loop_guards(&mut needed);
+        needed
+    }
+    /// A guard in a loop may hold on entry and be the same check as the
+    /// branch that goes back to the loop start.
+    fn loop_guards(&self, needed: &mut [bool]) {
+        let (pred, _) = links(self.ops);
+        let mut remove = Vec::new();
+        for (g, (&must, op)) in needed.iter().zip(self.ops.iter()).enumerate() {
+            if !must {
+                continue;
+            }
+            let Op::Guard {
+                op: pop,
+                ty: pty,
+                a: pa,
+                b: pb,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let (oa, ob) = (Operand::of(*pa), Operand::of(*pb));
+            let p = Pred {
+                op: *pop,
+                ty: *pty,
+                a: oa,
+                b: ob,
+                truth: true,
+            };
+            let mut back = None;
+            for (b, op) in self.ops.iter().enumerate() {
+                let Op::Branch {
+                    op,
+                    ty,
+                    a,
+                    b: x,
+                    when: true,
+                    to,
+                } = op
+                else {
+                    continue;
+                };
+                if *to as usize >= b
+                    || *to as usize >= g
+                    || g >= b
+                    || *to as usize == b + 1
+                    || (Pred {
+                        op: *op,
+                        ty: *ty,
+                        a: Operand::of(*a),
+                        b: Operand::of(*x),
+                        truth: true,
+                    } != p)
+                {
+                    continue;
+                }
+                if back.is_some() {
+                    back = None;
+                    break;
+                }
+                back = Some((b, *to as usize));
+            }
+            let Some((b, h)) = back else {
+                continue;
+            };
+            if (h..g).any(|i| {
+                matches!(
+                    self.ops[i],
+                    Op::Branch { .. } | Op::Jump { .. } | Op::Call { .. }
+                ) || oa.reg && writes_reg(&self.ops[i], oa.value as Reg)
+                    || ob.reg && writes_reg(&self.ops[i], ob.value as Reg)
+            }) {
+                continue;
+            }
+            let mut pre = Vec::new();
+            let mut bad = false;
+            for &q in &pred[h] {
+                let q = q as usize;
+                if q == b {
+                    continue;
+                }
+                if q + 1 != h || matches!(self.ops[q], Op::Branch { .. } | Op::Jump { .. }) {
+                    bad = true;
+                    break;
+                }
+                pre.push(q);
+            }
+            if bad || pre.is_empty() {
+                continue;
+            }
+            let ok = pre.iter().all(|&q| {
+                let Some(mut k) = self.states[q].clone() else {
+                    return false;
+                };
+                k = transfer(&k, &self.ops[q]);
+                for i in h..g {
+                    k = transfer(&k, &self.ops[i]);
+                }
+                k.implies(&p)
+            });
+            if ok {
+                remove.push(g);
+            }
+        }
+        for g in remove {
+            needed[g] = false;
+        }
     }
 }
 
