@@ -307,7 +307,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         if !p.changed {
             let mut errors = std::mem::take(&mut p.errors).into_iter();
             if let Some(mut first) = errors.next() {
-                first.more = errors.take(9).collect();
+                first.more = errors.take(9).map(|e| *e).collect();
                 return Err(first);
             }
             return Ok(p.b.m);
