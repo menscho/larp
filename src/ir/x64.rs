@@ -1779,10 +1779,14 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
-    let system = object.symbols.iter().any(|s| s.name.starts_with("sys_"));
+    let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
+    let (system, windows) = (needs("sys_"), needs("win_"));
     let mut objects = vec![object, Object::parse(HOST)?];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
+    }
+    if windows {
+        objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
     link::link(&objects, "start")
 }

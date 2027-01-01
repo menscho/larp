@@ -10,3 +10,4 @@
 __pycache__/
 !/src/ir/host.obj
 !/src/ir/system.obj
+!/src/ir/windows.obj

@@ -159,6 +159,14 @@ fn library(name: &str) -> Option<&'static str> {
         | "ExitProcess"
         | "GetConsoleMode"
         | "IsProcessorFeaturePresent"
+        | "CloseHandle"
+        | "MultiByteToWideChar"
+        | "WideCharToMultiByte"
+        | "CreateFileW"
+        | "CreateDirectoryW"
+        | "FindFirstFileW"
+        | "FindNextFileW"
+        | "FindClose"
         | "GetCommandLineW" => "KERNEL32.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,

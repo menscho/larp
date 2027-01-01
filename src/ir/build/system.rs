@@ -15,6 +15,10 @@ macro_rules! services {
 }
 
 services! {
+    FileRead => "win_file_read",
+    FileWrite => "win_file_write",
+    DirCreate => "win_dir_create",
+    DirList => "win_dir_list",
     Random => "sys_random",
     Hash => "sys_hash",
     HashInput => "sys_hash_input",
@@ -22,6 +26,11 @@ services! {
 }
 
 impl<'a> Builder<'a> {
+    fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
+        let [v] = self.host(Host::Sys(f), args, [ty]);
+        Ok(Val::new(ty, v))
+    }
+
     fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
         let Some(n) = n else {
             return Ok((Src::K(0), Src::K(0)));
@@ -33,6 +42,20 @@ impl<'a> Builder<'a> {
     pub(super) fn system(&mut self, op: &str, args: &'a [Node<'a>], n: &'a Node<'a>) -> R<Val> {
         let at = n.span.start;
         match (op, args) {
+            ("dir_create", [path]) => {
+                let p = self.buffer(path)?;
+                return self.service(Sys::DirCreate, &[p.base, p.len], Ty::Bool);
+            }
+            ("file_read" | "file_write" | "dir_list", [a, b]) => {
+                let a = self.buffer(a)?;
+                let b = self.buffer(b)?;
+                let (f, ty) = match op {
+                    "file_read" => (Sys::FileRead, U64),
+                    "file_write" => (Sys::FileWrite, Ty::Bool),
+                    _ => (Sys::DirList, U64),
+                };
+                return self.service(f, &[a.base, a.len, b.base, b.len], ty);
+            }
             ("random_bytes", [dst]) => {
                 let b = self.buffer(dst)?;
                 let [ok] = self.host(Host::Sys(Sys::Random), &[b.base, b.len], [Ty::Bool]);

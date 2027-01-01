@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCES = ("host.c", "system.c")
+SOURCES = ("host.c", "system.c", "windows.c")
 
 
 def compile_host(source):
@@ -17,6 +17,7 @@ def compile_host(source):
     if not zig:
         sys.exit("zig is not on PATH")
     lib = pathlib.Path(zig).resolve().parent / "lib/include"
+    sdk = ["-fgnuc-version=4.2.1", "-internal-isystem", str(lib.parent / "libc/include/any-windows-any")]
     done = subprocess.run(
         [zig, "clang", "-cc1", "-triple", "x86_64-unknown-windows-gnu", "-emit-obj",
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
@@ -24,7 +25,7 @@ def compile_host(source):
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
          "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
-         "-x", "c", source.name, "-o", "-"],
+         *(sdk if source.name == "windows.c" else []), "-x", "c", source.name, "-o", "-"],
         cwd=source.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))

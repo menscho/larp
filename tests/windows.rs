@@ -57,3 +57,15 @@ fn random_and_authenticated_bytes() {
         format!("R_BOUNDS@{}\n", src.find("(slice").unwrap()).as_bytes()
     );
 }
+
+#[test]
+fn files_and_directories() {
+    run(
+        r#"(buf b u8 256)(assert (dir_create "files"))
+        (let path "files/\u03bb.txt")(assert (file_write path "ok\u0000"))
+        (write b (file_read path b))
+        (print (file_read path (slice b 0 2)))
+        (write b (dir_list "files" b))"#,
+        b"ok\x0018446744073709551615\n\xce\xbb.txt\n",
+    );
+}
