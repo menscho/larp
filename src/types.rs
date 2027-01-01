@@ -1,6 +1,7 @@
+use crate::records::Records;
 use crate::syntax::{Form, Node, Result, Span, character};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     U(u8),
     I(u8),
@@ -8,6 +9,8 @@ pub enum Ty {
     Bool,
     Unit,
     Named(u16),
+    /// The letter for a type in the signature of a generic function.
+    Any(u8),
 }
 pub const U64: Ty = Ty::U(64);
 pub const I32: Ty = Ty::I(32);
@@ -30,6 +33,14 @@ impl Ty {
             "void" => Self::Unit,
             _ => return None,
         })
+    }
+
+    /// The name in the source of a scalar type.
+    pub fn word(self) -> Option<&'static str> {
+        let all = [
+            "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool",
+        ];
+        all.into_iter().find(|s| Self::parse(s) == Some(self))
     }
 
     pub fn at(n: &Node) -> Result<Self> {
@@ -95,6 +106,7 @@ impl std::fmt::Display for Ty {
             Self::Bool => out.write_str("bool"),
             Self::Unit => out.write_str("void"),
             Self::Named(k) => write!(out, "type#{k}"),
+            Self::Any(c) => write!(out, "{}", *c as char),
         }
     }
 }
@@ -104,6 +116,8 @@ pub enum Mode {
     Value,
     Read,
     Write,
+    List,
+    Dict,
 }
 
 pub struct Param<'a> {
@@ -124,7 +138,7 @@ impl Param<'_> {
                 format!("uint8_t *restrict p{i}, uint64_t n{i}, uint64_t bit{i}")
             }
             Mode::Read => format!("const {c} *p{i}, uint64_t n{i}"),
-            Mode::Write => format!("{c} *restrict p{i}, uint64_t n{i}"),
+            _ => format!("{c} *restrict p{i}, uint64_t n{i}"),
         }
     }
 }
@@ -182,15 +196,48 @@ pub fn update(op: &str) -> Option<&str> {
     .then_some(base)
 }
 
+/// The body of a function. An instance of a generic one has its own.
+pub enum Code<'a> {
+    Source(&'a [Node<'a>]),
+    Own(Box<[Node<'a>]>),
+}
+impl<'a> std::ops::Deref for Code<'a> {
+    type Target = [Node<'a>];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Source(body) => body,
+            Self::Own(body) => body,
+        }
+    }
+}
+
+/// The type behind each letter of a generic function.
+pub type Binds = Vec<(u8, Ty)>;
+
+/// Copy a form with types in place of the letters.
+fn bound<'a>(n: &Node<'a>, binds: &Binds, records: &'a Records) -> Node<'a> {
+    let form = match &n.form {
+        Form::Atom(s) => {
+            let hit = binds.iter().find(|b| s.as_bytes() == [b.0]);
+            Form::Atom(hit.map_or(s, |b| records.word(b.1)))
+        }
+        Form::Text(s) => Form::Text(s.clone()),
+        Form::List(v) => Form::List(v.iter().map(|n| bound(n, binds, records)).collect()),
+    };
+    Node { form, span: n.span }
+}
+
 pub struct Function<'a> {
     pub name: &'a str,
     pub span: Span,
     pub params: Vec<Param<'a>>,
     pub ret: Ty,
     pub allow: Option<u16>,
-    pub body: &'a [Node<'a>],
+    pub body: Code<'a>,
     pub test: bool,
     pub script: bool,
+    /// What this instance of a generic function stands for.
+    pub binds: Binds,
 }
 
 /// Names that no function or type can take.
@@ -221,7 +268,7 @@ pub const SOFT: &[&str] = &[
 ];
 
 impl<'a> Function<'a> {
-    pub fn parse(node: &'a Node, types: &crate::records::Records) -> Result<Self> {
+    pub fn parse(node: &'a Node, types: &Records) -> Result<Self> {
         let (head, args) = node.call()?;
         if let ("test", [id, body @ ..]) = (head, args) {
             if body.is_empty() {
@@ -235,9 +282,10 @@ impl<'a> Function<'a> {
                 params: vec![],
                 ret: Ty::Bool,
                 allow: Some(0),
-                body,
+                body: Code::Source(body),
                 test: true,
                 script: false,
+                binds: vec![],
             });
         }
         let ("fn", [id, arguments, output, mut_body @ ..]) = (head, args) else {
@@ -251,6 +299,11 @@ impl<'a> Function<'a> {
             let text = format!("'{name}' is built in, choose another function name");
             return Err(id.span.err("E_NAME", text));
         }
+        let letter = |n: &Node| match n.atom().ok()?.as_bytes() {
+            [c @ b'A'..=b'Z'] if types.at(n).is_err() => Some(Ty::Any(*c)),
+            _ => None,
+        };
+        let stored = |n| letter(n).map_or_else(|| types.stored(n), Ok);
         let mut params = Vec::<Param>::new();
         for p in arguments.list()? {
             let [arg, t] = p.list()? else {
@@ -265,12 +318,18 @@ impl<'a> Function<'a> {
             }
             let (ty, mode) = match &t.form {
                 Form::List(v) => match v.as_ref() {
-                    [m, ty] if m.is("ro") => (Ty::scalar(ty)?, Mode::Read),
-                    [m, ty] if m.is("rw") => (Ty::scalar(ty)?, Mode::Write),
-                    _ => return Err(t.span.err("E_PARAM", "expected (ro T) or (rw T)")),
+                    [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
+                    [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),
+                    [m, ty] if m.is("list") => (stored(ty)?, Mode::List),
+                    _ => {
+                        return Err(t
+                            .span
+                            .err("E_PARAM", "expected (ro T), (rw T), (list T) or dict"));
+                    }
                 },
+                _ if t.is("dict") => (Ty::U(8), Mode::Dict),
                 _ => {
-                    let ty = types.at(t)?;
+                    let ty = letter(t).map_or_else(|| types.at(t), Ok)?;
                     if ty == Ty::Unit {
                         return Err(t.span.err("E_TYPE", "void parameter"));
                     }
@@ -279,7 +338,11 @@ impl<'a> Function<'a> {
             };
             params.push(Param { name: a, ty, mode });
         }
-        let ret = types.at(output)?;
+        let ret = letter(output).map_or_else(|| types.at(output), Ok)?;
+        if matches!(ret, Ty::Any(_)) && params.iter().all(|p| p.ty != ret) {
+            let text = format!("a parameter must use {ret} too, or the type is unknown");
+            return Err(output.span.err("E_TYPE", text));
+        }
         if name == "main" && (!params.is_empty() || ret != I32) {
             return Err(node
                 .span
@@ -317,10 +380,34 @@ impl<'a> Function<'a> {
             params,
             ret,
             allow,
-            body,
+            body: Code::Source(body),
             test: false,
             script: false,
+            binds: vec![],
         })
+    }
+
+    pub fn generic(&self) -> bool {
+        self.params.iter().any(|p| matches!(p.ty, Ty::Any(_)))
+    }
+    /// The same function for chosen types.
+    pub fn instance(&self, binds: &Binds, records: &'a Records) -> Self {
+        let params = self.params.iter().map(|p| Param {
+            ty: resolve(p.ty, binds),
+            ..*p
+        });
+        Self {
+            params: params.collect(),
+            ret: resolve(self.ret, binds),
+            body: Code::Own(self.body.iter().map(|n| bound(n, binds, records)).collect()),
+            binds: binds.clone(),
+            ..*self
+        }
+    }
+    /// The name, with the types of an instance behind it.
+    pub fn label(&self, records: &Records) -> String {
+        let types = self.binds.iter().map(|b| format!(":{}", records.name(b.1)));
+        self.name.to_owned() + &types.collect::<String>()
     }
 
     pub fn prototype(&self, index: usize) -> String {
@@ -336,6 +423,12 @@ impl<'a> Function<'a> {
         };
         format!("static {} f{index}({args})", self.ret.c())
     }
+}
+
+/// What a type in a generic signature stands for, or itself.
+pub fn resolve(ty: Ty, binds: &Binds) -> Ty {
+    let hit = binds.iter().find(|b| ty == Ty::Any(b.0));
+    hit.map_or(ty, |b| b.1)
 }
 
 pub fn int_literal(raw: &str) -> Option<i128> {
@@ -416,7 +509,7 @@ pub fn literal(raw: &str, expected: Option<Ty>, span: Span, emit: bool) -> Resul
 /// What a statement before the last one is asked for. The result of an
 /// operation with a purpose of its own can be ignored, others are mistakes.
 pub fn statement(n: &Node) -> Option<Ty> {
-    let heads = ["copy", "slot", "if", "do", "cond"];
+    let heads = ["copy", "slot", "push", "pop", "if", "do", "cond"];
     n.call()
         .is_ok_and(|(op, _)| heads.contains(&op))
         .then_some(Ty::Unit)

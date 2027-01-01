@@ -48,10 +48,10 @@ impl<'a> Plain<'a> {
             T::Any => Ok(self.zero(T::Str)),
             T::None => Ok(self.literal("None")),
             T::Int | T::Nat => {
-                let t = self.lib("_int_text", &[v.clone()], at)?;
+                let t = self.lib("_int_text", std::slice::from_ref(v), at)?;
                 Ok(Value::new(T::Str, &t.p))
             }
-            T::Float => self.lib("_float_text", &[v.clone()], at),
+            T::Float => self.lib("_float_text", std::slice::from_ref(v), at),
             T::Bool => Ok(self.constant_text(&[("False", false), ("True", true)], v.p[0])),
             T::Opt(_) => {
                 let inner = self.inside(v);
@@ -94,7 +94,7 @@ impl<'a> Plain<'a> {
                 let list = self.list_of(v, at)?;
                 self.lib("_repr_set", &[list], at)
             }
-            T::Dict(_, _, 0) => self.lib("_repr_dict", &[v.clone()], at),
+            T::Dict(_, _, 0) => self.lib("_repr_dict", std::slice::from_ref(v), at),
             T::Dict(..) => Err(at.err("E_PLAIN", "print dict(...) of a defaultdict or Counter")),
             T::Opt(_) => {
                 let inner = self.inside(v);
@@ -268,7 +268,7 @@ impl<'a> Plain<'a> {
         }
         self.limit(Bin::Le, U64, digits, Src::K(18), "R_VALUE", at);
         let p = self.alloc(Src::K(352));
-        let [n] = self.b.host(Host::Show, &[p, v.p[0], digits], [U64]);
+        let [n] = self.b.host(Host::ShowFixed, &[p, v.p[0], digits], [U64]);
         Ok(Value::new(T::Str, &[p, n]))
     }
     pub fn format(&mut self, v: &Value, s: &Spec, at: Span) -> Result<Value> {
@@ -287,7 +287,7 @@ impl<'a> Plain<'a> {
                 let ty = if v.t == T::Nat { U64 } else { I64 };
                 let t = match s.kind {
                     0 | b'd' | b'n' => self.text(&v, at)?,
-                    b'c' => self.lib("_chr", &[v.clone()], at)?,
+                    b'c' => self.lib("_chr", std::slice::from_ref(&v), at)?,
                     b'x' | b'X' | b'b' | b'o' => {
                         let (base, mark) = match s.kind {
                             b'b' => (2, "0b"),

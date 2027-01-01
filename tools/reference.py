@@ -66,6 +66,13 @@ class Node:
         return self.value[1:]
 
 
+def bound(n, binds):
+    """A copy of a generic form with types in place of the letters."""
+    if n.kind == "atom":
+        return Node("atom", binds.get(n.value, n.value), n.start)
+    return Node("list", [bound(x, binds) for x in n.value], n.start) if n.kind == "list" else n
+
+
 def parse(source):
     raw = source.encode("utf-8")
     pos = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
@@ -278,6 +285,22 @@ class Dict:
         self.cap, self.room, self.at, self.keys = cap, room, {}, []
 
 
+class List:
+    """Elements stay in `data` after they are removed, so views remain valid."""
+    def __init__(self, cap, t):
+        self.data, self.len, self.cap, self.type = [], 0, cap, t
+
+    def view(self):
+        return View(self.data, 0, self.len, self.type)
+
+    def extend(self, items, at):
+        items = list(items)
+        if self.len + len(items) > self.cap:
+            raise Trap("R_LIST", at)
+        self.data[self.len:self.len + len(items)] = items
+        self.len += len(items)
+
+
 class Input:
     def __init__(self, data):
         self.data, self.at = data, 0
@@ -322,7 +345,8 @@ class Machine:
                 params = []
                 for p in n.args[1].value:
                     t = p.value[1]
-                    params.append((p.value[0].value, t.value, "") if t.kind == "atom" else
+                    params.append((p.value[0].value, "", "dict") if t.is_("dict") else
+                                  (p.value[0].value, t.value, "") if t.kind == "atom" else
                                   (p.value[0].value, t.value[1].value, t.value[0].value))
                 self.fns[n.args[0].value] = [params, n.args[2].value, body, None]
             elif h == "test":
@@ -333,9 +357,27 @@ class Machine:
                 script.append(n)
         if script:
             self.fns["main"] = [[], "void", script, None]
+        self.active, self.current, self.calls, self.group = {}, None, {}, {}
+
+    def letter(self, t):
+        return len(t) == 1 and t.isupper() and t not in self.types
+
+    def ready(self, name):
+        """Compile a function and all that it can call."""
+        todo = [name]
+        while todo:
+            name = todo.pop()
+            if name in self.calls:
+                continue
+            f, calls = self.fns[name], set()
+            self.calls[name] = calls
+            kinds = {"": "let", "ro": "buf", "rw": "buf", "list": "list", "dict": "dict"}
+            scope = {p[0]: (kinds[p[2]], p[1]) for p in f[0]}
+            self.ret, self.current = f[1], name
+            f[3] = self.body(f[2], f[1], [scope])[1]
+            todo += calls
         # Functions that can call each other count their active calls together.
-        calls = {name: set().union(*map(self.called, f[2])) for name, f in self.fns.items()}
-        reach = {}
+        calls, reach = self.calls, {}
         for name in calls:
             seen, todo = set(), list(calls[name])
             while todo:
@@ -346,13 +388,28 @@ class Machine:
             reach[name] = seen
         self.group = {a: min(b for b in reach if b in reach[a] and a in reach[b])
                       for a in reach if a in reach[a]}
-        self.active, self.current = {}, None
 
-    def called(self, n):
-        if n.kind != "list":
-            return set()
-        here = {n.head} if n.head in self.fns else set()
-        return here.union(*map(self.called, n.value))
+    def zero(self, t):
+        kind, parts = self.types.get(t, ("", t))
+        if kind == "struct":
+            return tuple(self.zero(f[1]) for f in parts)
+        if kind == "result":
+            return False, 0
+        return False if t == "bool" else 0.0 if t in FLOATS else 0
+
+    def layout(self, t):
+        """Size and alignment of a stored value."""
+        if t not in self.types:
+            n = INTS[t][1] // 8 if t in INTS else int(t[1:]) // 8 if t in FLOATS else 1
+            return n, n
+        kind, parts = self.types[t]
+        if kind == "enum":
+            return 1, 1
+        end, wide = 0, 1
+        for f in [f[1] for f in parts] if kind == "struct" else ["bool", parts, "u64"]:
+            n, align = self.layout(f)
+            end, wide = -(-end // align) * align + n, max(wide, align)
+        return -(-end // wide) * wide, wide
 
     def spend(self):
         self.fuel -= 1
@@ -362,9 +419,7 @@ class Machine:
     def call(self, name, args):
         f = self.fns[name]
         if f[3] is None:
-            scope = {p[0]: ("buf" if p[2] else "let", p[1]) for p in f[0]}
-            self.ret, self.current = f[1], name
-            f[3] = self.body(f[2], f[1], [scope])[1]
+            self.ready(name)
         self.spend()
         group = self.group.get(name)
         self.active[group] = self.active.get(group, 0) + 1
@@ -405,11 +460,11 @@ class Machine:
         s.append({})
         steps, t, last = [], "void", len(nodes) - 1
         for i, n in enumerate(nodes):
-            if n.head in ("let", "var", "buf") or n.head == "dict" and "dict" not in self.fns:
+            if n.head in ("let", "var", "buf") or n.head in ("dict", "list") and n.head not in self.fns:
                 steps.append(self.declare(n, s))
                 t = "void"
             else:
-                quiet = "void" if n.head in ("copy", "slot", "if", "do", "cond") else None
+                quiet = "void" if n.head in ("copy", "slot", "push", "pop", "if", "do", "cond") else None
                 t, f = self.expr(n, want if i == last else quiet, s)
                 steps.append(f)
         s.pop()
@@ -427,8 +482,16 @@ class Machine:
 
     def declare(self, n, s):
         name = n.args[0].value
+        if n.head == "list":
+            t, owner = n.args[1].value, self.current
+            cap = number(n.args[2].value) if len(n.args) > 2 else 0
+            s[-1][name] = ("list", t)
+            def go(e):
+                most = (32 << 20 if owner in self.group else 1 << 30) // self.layout(t)[0]
+                e[-1][name] = List(cap or most, t)
+            return go
         if n.head == "dict":
-            cap = number(n.args[1].value)
+            cap = number(n.args[1].value) if len(n.args) > 1 else 1 << 26
             room = number(n.args[2].value) if len(n.args) > 2 else 16 * cap
             s[-1][name] = ("dict", "")
             def go(e):
@@ -436,7 +499,7 @@ class Machine:
             return go
         if n.head == "buf":
             t, count = n.args[1].value, number(n.args[2].value)
-            zero = False if t == "bool" else 0.0 if t in FLOATS else 0
+            zero = self.zero(t)
             s[-1][name] = ("buf", t)
             def go(e):
                 e[-1][name] = View([zero] * count, 0, count, t)
@@ -480,6 +543,9 @@ class Machine:
             return "u8", lambda e: View(data, 0, len(data), "u8")
         if n.kind == "atom":
             kind, t = self.find(s, n.value)
+            if kind == "list":
+                get = self.load(n.value)
+                return t, lambda e: get(e).view()
             assert kind == "buf", n.value
             return t, self.load(n.value)
         if n.head == "arg":
@@ -524,7 +590,7 @@ class Machine:
 
     def is_view(self, n, s):
         if n.kind == "atom":
-            return not self.is_number(n.value) and n.value not in ("true", "false") and self.find(s, n.value)[0] == "buf"
+            return not self.is_number(n.value) and n.value not in ("true", "false") and self.find(s, n.value)[0] in ("buf", "list")
         return n.kind == "text" or n.head == "slice" or n.head in ("arg", "key", "word", "part") and n.head not in self.fns
 
     def table(self, n, s):
@@ -562,14 +628,14 @@ class Machine:
             if self.is_number(raw):
                 return self.literal(raw, want)
             kind, t = self.find(s, raw)
-            assert kind not in ("buf", "dict"), raw
+            assert kind not in ("buf", "dict", "list"), raw
             return t, self.load(raw)
         op, a, at = n.head, n.args, n.start
         if op in self.fns:
             return self.invoke(op, a, s, at)
         if want not in (None, "void") and self.leaves(n):
             return want, self.expr(n, "void", s)[1]
-        if want == "void" and op in ("copy", "slot"):
+        if want == "void" and op in ("copy", "slot", "push", "pop"):
             _, f = self.expr(n, None, s)
             return "void", lambda e: f(e) and None
         if op in STREAMS:
@@ -579,6 +645,8 @@ class Machine:
             return method(a, want, s, at)
         if op in UPDATES and a[0].head == "get":
             return self.update(UPDATES[op], a[0], a[1], s)
+        if op in UPDATES and a[0].head == "field":
+            return self.change(a[0], a[1], s, UPDATES[op])
         if op in UPDATES:
             kind, t = self.find(s, a[0].value)
             assert kind == "var"
@@ -604,15 +672,35 @@ class Machine:
         raise AssertionError(name)
 
     def invoke(self, name, a, s, at):
-        params, ret = self.fns[name][:2]
+        params, ret, code = self.fns[name][:3]
         assert len(params) == len(a)
-        fs = [self.buffer(x, s)[1] if p[2] else self.typed(x, p[1], s) for p, x in zip(params, a)]
-        group = self.group.get(name)
-        if group is None or group != self.group.get(self.current):
-            return ret, lambda e: self.call(name, [f(e) for f in fs])
+        fs, binds = [None] * len(a), {}
+        # A bare number takes the type that the other arguments decide.
+        bare = [self.letter(p[1]) and x.kind == "atom" and self.is_number(x.value) for p, x in zip(params, a)]
+        for i in sorted(range(len(a)), key=lambda i: bare[i]):
+            (_, t, mode), x = params[i], a[i]
+            want = binds.get(t, None if self.letter(t) else t)
+            if mode in ("list", "dict"):
+                kind, got = self.find(s, x.value)
+                assert kind == mode
+                fs[i] = self.load(x.value)
+            else:
+                got, fs[i] = self.buffer(x, s) if mode else self.expr(x, want, s)
+            assert want in (None, got), f"{x.start}: expected {want}, got {got}"
+            if want is None:
+                binds[t] = got
+        if binds:
+            name = ":".join([name, *(binds[t] for t in sorted(binds))])
+            ret = binds.get(ret, ret)
+            self.fns.setdefault(name, [[(p[0], binds.get(p[1], p[1]), p[2]) for p in params], ret,
+                                       [bound(n, binds) for n in code], None])
+        self.calls[self.current].add(name)
+        caller = self.current
+
         def go(e):
             args = [f(e) for f in fs]
-            if self.active[group] == NEST:
+            group = self.group.get(name)
+            if group is not None and group == self.group.get(caller) and self.active[group] == NEST:
                 raise Trap("R_STACK", at)
             return self.call(name, args)
         return ret, go
@@ -1005,13 +1093,22 @@ class Machine:
             raise Return(f(e))
         return "void", go
 
-    def do_and(self, a, want, s, at):
+    def until(self, stop, a, s):
         fs = [self.typed(x, "bool", s) for x in a]
-        return "bool", lambda e: all(f(e) for f in fs)
+
+        # Not any(...): CPython limits recursion through its own C code.
+        def go(e):
+            for f in fs:
+                if f(e) == stop:
+                    return stop
+            return not stop
+        return go
+
+    def do_and(self, a, want, s, at):
+        return "bool", self.until(False, a, s)
 
     def do_or(self, a, want, s, at):
-        fs = [self.typed(x, "bool", s) for x in a]
-        return "bool", lambda e: any(f(e) for f in fs)
+        return "bool", self.until(True, a, s)
 
     def do_not(self, a, want, s, at):
         f = self.typed(a[0], "bool", s)
@@ -1020,6 +1117,8 @@ class Machine:
     def do_set(self, a, want, s, at):
         if a[0].head == "get":
             return self.do_put([*a[0].args, a[1]], want, s, at)
+        if a[0].head == "field":
+            return self.change(a[0], a[1], s)
         kind, t = self.find(s, a[0].value)
         assert kind == "var"
         f = self.typed(a[1], t, s)
@@ -1118,6 +1217,98 @@ class Machine:
             view.data[view.at + k] = f(e)
         return "void", go
 
+    def place(self, n, s):
+        """Type of an assignable form and a function that gives its reader and writer."""
+        if n.head == "field":
+            of, open = self.place(n.args[0], s)
+            fields = self.types[of][1]
+            i = [f[0] for f in fields].index(n.args[1].value)
+            def part(e):
+                read, write = open(e)
+                def store(v):
+                    old = read()
+                    write(old[:i] + (v,) + old[i + 1:])
+                return lambda: read()[i], store
+            return fields[i][1], part
+        if n.head == "get":
+            t, b = self.buffer(n.args[0], s)
+            i = self.typed(n.args[1], "u64", s)
+            def element(e):
+                view, k = b(e), i(e)
+                if k >= view.len:
+                    raise Trap("R_BOUNDS", n.args[1].start)
+                return lambda: view.data[view.at + k], lambda v: view.data.__setitem__(view.at + k, v)
+            return t, element
+        kind, t = self.find(s, n.value)
+        assert kind == "var"
+        get = self.load(n.value)
+        return t, lambda e: (lambda: get(e), lambda v: self.store(e, n.value, v))
+
+    def change(self, place, x, s, op=None):
+        (t, open), old = self.place(place, s), []
+        f = self.combine(op, (t, lambda e: old.pop()), x, s)[1] if op else self.typed(x, t, s)
+        def go(e):
+            read, write = open(e)
+            if op:
+                old.append(read())
+            write(f(e))
+        return "void", go
+
+    # Lists.
+    def listed(self, n, s):
+        kind, t = self.find(s, n.value)
+        assert kind == "list", n.value
+        return t, self.load(n.value)
+
+    def do_push(self, a, want, s, at):
+        t, xs = self.listed(a[0], s)
+        x = self.typed(a[1], t, s)
+        def go(e):
+            v, l = x(e), xs(e)
+            l.extend([v], at)
+            return l.len - 1
+        return "u64", go
+
+    def do_pop(self, a, want, s, at):
+        t, xs = self.listed(a[0], s)
+        def go(e):
+            l = xs(e)
+            if not l.len:
+                raise Trap("R_BOUNDS", at)
+            l.len -= 1
+            return l.data[l.len]
+        return t, go
+
+    def do_clear(self, a, want, s, at):
+        _, xs = self.listed(a[0], s)
+        def go(e):
+            xs(e).len = 0
+        return "void", go
+
+    def do_resize(self, a, want, s, at):
+        t, xs = self.listed(a[0], s)
+        n = self.typed(a[1], "u64", s)
+        def go(e):
+            count, l = n(e), xs(e)
+            if count > l.cap:
+                raise Trap("R_LIST", at)
+            if count > l.len:
+                l.extend([self.zero(t)] * (count - l.len), at)
+            l.len = count
+        return "void", go
+
+    def do_append(self, a, want, s, at):
+        t, xs = self.listed(a[0], s)
+        if t == "u8":
+            fs = self.pieces_of(a[1:], s)
+        else:
+            fs = [(self.buffer(x, s)[1], View.items) for x in a[1:]]
+        def go(e):
+            values = [f(e) for f, _ in fs]
+            for v, (_, items) in zip(values, fs):
+                xs(e).extend(items(v), at)
+        return "void", go
+
     # Dicts. An integer key is its 64-bit value as eight bytes.
     def position(self, a, s):
         d = self.table(a[0], s)
@@ -1203,7 +1394,8 @@ class Machine:
             self.out += v.bytes()[:n]
         return "void", go
 
-    def do_print(self, a, want, s, at, error=False):
+    def pieces_of(self, a, s):
+        """A reader and a formatter for everything that print accepts."""
         fs = []
         for x in a:
             if self.is_view(x, s):
@@ -1217,6 +1409,10 @@ class Machine:
             else:
                 t, f = self.expr(x, None, s)
                 fs.append((f, lambda v, t=t: show(v, t).encode()))
+        return fs
+
+    def do_print(self, a, want, s, at, error=False):
+        fs = self.pieces_of(a, s)
         def go(e):
             # Evaluate every item, then read the views and write the line.
             values = [f(e) for f, _ in fs]

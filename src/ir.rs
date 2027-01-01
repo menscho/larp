@@ -5,13 +5,13 @@
 //! unsigned types and bool, sign-extended for signed types. Floats are bits.
 use crate::types::*;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod asm;
 pub mod build;
 pub mod eval;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod jit;
-#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod opt;
+pub mod wasm;
 pub mod x64;
 
 pub type Reg = u32;
@@ -98,8 +98,6 @@ pub enum Host {
     PutS,
     /// fd f64 digits last
     PutFixed,
-    /// address f64 digits -> length. Above 18 digits means the shortest text.
-    Show,
     /// address capacity -> bytes read, zero at the end
     Read,
     /// state buffer capacity -> status value. Status 0 ends the stream, 1
@@ -132,6 +130,15 @@ pub enum Host {
     Slot,
     /// dict index -> address length
     Key,
+    /// dict. Prepare an empty dict that grows.
+    Table,
+    /// Like Slot and Key, for a dict of either kind.
+    SlotAny,
+    KeyAny,
+    /// destination value -> length. Write a number as text.
+    Show(Ty),
+    /// destination f64 digits -> length
+    ShowFixed,
     /// address length separator index -> address length
     Cut,
     /// address length -> scalar count or u64 maximum
@@ -139,6 +146,7 @@ pub enum Host {
     /// address length
     Hex,
     Flush,
+    Sys(build::system::Sys),
 }
 
 #[derive(Clone, Debug)]
@@ -258,9 +266,31 @@ pub const NEST: u64 = 100_000;
 /// The most bytes of buffers in one such function.
 pub const ACTIVATION: u64 = 64 << 20;
 /// The most address space that growing memory can reserve.
-pub const ARENA: u64 = 1 << 45;
+pub const ARENA: u64 = 1 << 46;
+/// What a list without a limit can hold, and one in a recursive function.
+pub const GROWTH: u64 = 1 << 30;
+pub const LOCAL: u64 = 32 << 20;
+/// The most bytes that a list with a limit can hold.
+pub const LARGEST: u64 = 1 << 40;
+/// The widest text of a number.
+pub const SHOWN: u64 = 336;
 
-#[derive(Default)]
+/// Address space for so many bytes that grow.
+pub fn region(bytes: u64) -> u64 {
+    bytes.max(4096).next_power_of_two()
+}
+
+/// A dict that grows keeps its index, the ends of its keys and their bytes in
+/// three regions, one after the other. Its second word is marked.
+pub const TABLE: [u64; 3] = [ENDS, 4 * KEYS, ROOM];
+pub const MARK: u64 = 1 << 63;
+pub const KEYS: u64 = 1 << 26;
+pub const ENDS: u64 = 1 << 30;
+pub const ROOM: u64 = 1 << 30;
+/// The mask of its first index.
+pub const FIRST: u64 = 15;
+
+#[derive(Clone, Default)]
 pub struct Func {
     pub ops: Vec<Op>,
     pub params: Vec<Reg>,
@@ -286,7 +316,7 @@ impl Area {
 
 /// Registers are numbered across the whole module and hold one value each. A
 /// call inside a group of mutual callers keeps the registers of its caller.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Module {
     pub funcs: Vec<Func>,
     pub entry: u32,
@@ -302,6 +332,10 @@ impl Module {
     /// Bytes of address space to reserve.
     pub fn arena(&self) -> u64 {
         self.areas.last().map_or(0, Area::end)
+    }
+    /// Whether the program recurses or uses memory that grows.
+    pub fn grows(&self) -> bool {
+        !self.areas.is_empty() || self.funcs.iter().any(|f| f.group != 0)
     }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {

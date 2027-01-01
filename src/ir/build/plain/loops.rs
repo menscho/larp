@@ -116,9 +116,9 @@ impl<'a> Plain<'a> {
         {
             let it = Box::new(self.open(source)?);
             let names = self.names(target);
-            let clauses = match n.list() {
-                Ok(all) => &all[2..],
-                Err(e) => return Err(e),
+            let clauses = {
+                let all = n.list()?;
+                &all[2..]
             };
             return Ok(Iter::Gen {
                 it,
@@ -161,7 +161,7 @@ impl<'a> Plain<'a> {
                         let v = self.load_at(&x.call()?.1[0])?;
                         let v = self.list_of(&v, x.span)?;
                         let v = self.keep(&v);
-                        let n = self.lib("_least", &[v.clone()], x.span)?.p[0];
+                        let n = self.lib("_least", std::slice::from_ref(&v), x.span)?.p[0];
                         let i = self.start(Src::K(0));
                         return Ok(Iter::Turn { v, i, n });
                     }

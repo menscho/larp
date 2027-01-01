@@ -1,0 +1,49 @@
+v = [1, (None or 3)]
+s = set(v)
+print(3 in s, s, 3 in {3, 255, 0})
+print({3, 255, 0} & s)
+s = {1, (None or 3)}
+t = {3, 255, 0}
+print(3 in s, 3 in t)
+t.discard(None)
+print({3, 255, 0} & s)
+a = {1, 2, 3}
+b = {1.0, 2.5}
+print(1.0 in a, 2 in b, 3 in {None, 3}, None in {None: 1})
+print({(1, 2)} & {(1, None or 2)})
+d = {1: 'a', None: 'b'}
+print(d[1], d[None], d.get(2))
+print(9223372036854775808 in a, 5 in {9223372036854775807 * 2 + 1})
+a = {1, 2, 3}
+b = {1.0, 2.5}
+print(2.5 in a, 2.0 in a, 1 in b, 2 in b, True in a)
+d = {1: 'a', 2: 'b'}
+print(d.get(2.5), d.get(2.0), 2.5 in d)
+print(2.5 in [1, 2], [1, 2].count(2.0))
+print({1, 2} & {1.5, 2.5}, {1, 2} <= {1.0, 2.0}, {1: 2} == {1.0: 2}, {1, 2} - {2.0})
+print({True: 1}.get(1), {True: 1}.get(5), {1: 1}.get(True), {1: 2}.get('a', 9))
+print({(1, 2): 5}.get((1.0, 2)), {(1, 2): 5}.get((1.5, 2)))
+k = None if len([1]) else 5
+print({1: 2}.get(k), {0: 2}.get(k, 7), k in {0, 1})
+s = {1, 2, 3}
+s.discard(2.5)
+s.discard(3.0)
+print(s, {1: 2, 3: 4}.pop(2.5, 0))
+a = 5
+if a:
+    (2147483648 * 4) in ({5})
+    (2147483648 * 4) in {5}
+print((a + 2147483648 * 4) in {5})
+a = {(1, None or 2)}
+print(a)
+b = {(1, 2)}
+print(b & a)
+e = {}
+for i in range(300):
+    e[str(i % 200)] = e.get(str(i % 200), 0) + i
+print(len(e), e['7'], list(e)[-1], sum(e.values()))
+for i in range(150):
+    del e[str(i)]
+print(len(e), '149' in e, '150' in e, list(e)[0])
+print('abc'.find('', 3), 'abc'.find('', 4), 'abc'.find('a', 9), 'abc'.count('', 5))
+print(4611686018427388159 / len([1, 2, 3]), 9007199254740993 / 3, -7 / 2)

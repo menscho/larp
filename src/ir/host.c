@@ -1,9 +1,9 @@
 /* Services for the built-in code generator. tools/host.py compiles this file
-   to host.obj, which is part of the compiler, so running a program needs no C
-   toolchain. Up to four integer arguments, Windows x64 calling convention.
+   into the embedded runtimes. Up to four integer or pointer arguments.
    Further results are left in host_more. */
 #define L_BUFFER
 #define L_FLOAT_PRINT
+#define L_JSON
 #define L_MAX_OUTPUT UINT64_MAX
 #include "../runtime.c"
 #include "../count.c"
@@ -18,46 +18,29 @@
 #include "../dict.c"
 #include "../cut.c"
 
-/* Memory that grows. Its address space is reserved at the start, and the first
-   access to a page commits it. Growth in order commits a megabyte at a time. */
-typedef struct {
-    unsigned code, flags;
-    void *next, *at;
-    unsigned count;
-    uint64_t info[2];
-} l_record;
-typedef struct { uint8_t *base, *allocation; uint64_t protect, size; unsigned state, now, kind; } l_pages;
-OS void *__stdcall VirtualAlloc(void *, uint64_t, unsigned, unsigned);
-OS uint64_t __stdcall VirtualQuery(const void *, l_pages *, uint64_t);
-OS void *__stdcall AddVectoredExceptionHandler(unsigned, long (__stdcall *)(l_record **));
-static uint8_t *l_arena;
-static uint64_t l_reserved;
-
-static __declspec(noreturn) void l_exhausted(void) { l_write(2, "R_MEMORY\n", 9); l_exit(101); }
-static long __stdcall l_commit(l_record **what) {
-    const uint64_t at = (*what)->info[1] - (uint64_t)l_arena;
-    if ((*what)->code != 0xc0000005 || at >= l_reserved) return 0;
-    const uint64_t page = at & ~4095ULL;
-    l_pages before;
-    const _Bool more = page && VirtualQuery(l_arena + page - 1, &before, sizeof before) && before.state == 0x1000;
-    uint64_t n = more ? 1 << 20 : 1 << 14;
-    if (n > l_reserved - page) n = l_reserved - page;
-    if (!VirtualAlloc(l_arena + page, n, 0x1000, 4)) l_exhausted();
-    return -1;
-}
-void host_arena(uint8_t **to, uint64_t bytes) {
-    l_reserved = bytes;
-    *to = l_arena = VirtualAlloc(0, bytes, 0x2000, 4);
-    if (!l_arena || !AddVectoredExceptionHandler(1, l_commit)) l_exhausted();
-}
-
 uint64_t host_more[2];
 /* A program inside the compiler's process gets its own command line. */
 const uint16_t *host_command;
 
 void host_start(uint64_t limit, uint64_t args) {
     l_remaining = limit;
+#ifdef L_LINUX
+    l_argc = (int)*linux_stack;
+    l_argv = (char **)(linux_stack + 1);
+#elif defined(L_WASI)
+    if (args) {
+        size_t count, bytes;
+        if (l_sizes(&count, &bytes)) l_exit(101);
+        uint64_t size = (uint64_t)count * sizeof(char *) + bytes;
+        size_t page = __builtin_wasm_memory_grow(0, (size + 65535) >> 16);
+        if (page == (size_t)-1) l_exit(101);
+        l_argc = (int)count;
+        l_argv = (char **)(page << 16);
+        if (l_args(l_argv, (char *)(l_argv + count))) l_exit(101);
+    }
+#else
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
+#endif
 }
 
 void host_write(uint64_t fd, const uint8_t *p, uint64_t n) { l_write((int)fd, p, n); }
@@ -69,9 +52,6 @@ void host_put_f64(uint64_t fd, uint64_t v, uint64_t last) { l_print_bits((int)fd
 void host_put_f32(uint64_t fd, uint64_t v, uint64_t last) { l_print_bits((int)fd, (uint32_t)v, 1, last != 0); }
 void host_put_fixed(uint64_t fd, uint64_t v, uint64_t digits, uint64_t last) {
     l_print_fixed((int)fd, l_from_bits64(v), (unsigned)digits, last != 0);
-}
-uint64_t host_show(uint8_t *p, uint64_t v, uint64_t digits) {
-    return digits > 18 ? l_show(p, v, 0) : l_fixed(p, l_from_bits64(v), (unsigned)digits);
 }
 void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }
 void host_flush(void) { l_flush(); }
@@ -125,5 +105,33 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p, n); }
 
-__declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
-__declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+#ifndef L_WASI
+#include "grow.c"
+#endif
+
+_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
+_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+
+uint64_t host_json_valid(const uint8_t *p, uint64_t n) {
+    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
+}
+uint64_t host_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
+                      uint8_t *out, uint64_t cap) {
+    return l_parse_json(p,n,key,size,out,cap);
+}
+uint64_t host_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_quote(p,n,out,cap);
+}
+uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_unquote(p,n,out,cap);
+}
+
+/* Pure workers can parse and split literals concurrently. Keep their second
+   result on the caller's stack instead of sharing host_more. */
+uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned kind, uint64_t *more) {
+    if (kind == 2) return l_parse_float(p,n,bits == 32,more);
+    return l_parse_int(p,n,bits,kind == 1,more);
+}
+uint64_t host_worker_cut(const uint8_t *p, uint64_t n, unsigned sep, uint64_t i, uint64_t *more) {
+    return (uint64_t)l_cut(p,n,sep,i,more);
+}

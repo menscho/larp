@@ -454,13 +454,13 @@ def _equal_lists(a, b):
 
 def _within(a, b):
     for k in a:
-        if _find_key(b, k) < 0: return False
+        if _seek(b, k) < 0: return False
     return True
 
 def _equal_dicts(a, b):
     if len(a) != len(b): return False
     for k, v in a.items():
-        e = _find_key(b, k)
+        e = _seek(b, k)
         if e < 0: return False
         if not _vals(b)[e] == v: return False
     return True
@@ -470,7 +470,7 @@ def _merge_set(a, b):
 
 def _keep_set(r, a, b, inside):
     for k in a:
-        if (_find_key(b, k) >= 0) == inside: _slot(r, k)
+        if (_seek(b, k) >= 0) == inside: _slot(r, k)
 
 # Texts.
 def _compare(a, b):
@@ -862,7 +862,7 @@ def _parse_float(s):
     return _number(r)
 
 def _float_text(x):
-    s = _show(x, 99)
+    s = _show(x)
     i = 0
     n = len(s)
     while i < n:
@@ -1068,6 +1068,28 @@ def _isqrt(n):
         x = y
         y = (x + n // x) >> 1
     return x
+
+# A quotient with one rounding. The last bit of q says that more follows.
+def _divide(a, b):
+    low = -9223372036854775807 - 1
+    if a == low or b == low: return float(a) * (1.0 / float(b))
+    x = a if a > 0 else -a
+    y = b if b > 0 else -b
+    q = x // y
+    r = x % y
+    scale = 1.0
+    if a == 0: return 0.0 / float(b)
+    while q < 1152921504606846976:
+        q = q + q
+        scale = scale * 0.5
+        if r >= y - r:
+            r = r - (y - r)
+            q = q + 1
+        else: r = r + r
+    if r > 0: q = q | 1
+    v = float(q) * scale
+    if (a < 0) != (b < 0): return -v
+    return v
 
 def _power(x, n, m):
     r = 1 % m

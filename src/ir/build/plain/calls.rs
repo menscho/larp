@@ -548,7 +548,7 @@ impl<'a> Plain<'a> {
                 Ok(Value::new(T::Nat, &[bits]))
             }
             "float" if text => {
-                let r = self.lib("_parse_float", &[v.clone()], at)?;
+                let r = self.lib("_parse_float", std::slice::from_ref(v), at)?;
                 let [code, v] = r.p[..] else {
                     return Ok(self.zero(T::Float));
                 };
@@ -613,13 +613,13 @@ impl<'a> Plain<'a> {
                 self.lib("_mark", &[s, mark], at)
             }
             "round" if v.t == T::Float => {
-                let v = self.lib("_round", &[v.clone()], at)?;
+                let v = self.lib("_round", std::slice::from_ref(v), at)?;
                 self.convert("int", &v, n)
             }
             "round" | "math.floor" | "math.ceil" | "math.trunc" if number => Ok(v.clone()),
             "math.trunc" => self.convert("int", v, n),
             "math.floor" if v.t == T::Float => {
-                let v = self.lib("_floor", &[v.clone()], at)?;
+                let v = self.lib("_floor", std::slice::from_ref(v), at)?;
                 self.convert("int", &v, n)
             }
             "math.ceil" if v.t == T::Float => {
@@ -842,7 +842,7 @@ impl<'a> Plain<'a> {
             let end = self.b.label();
             self.b
                 .branch(Bin::Eq, Ty::Bool, down.p[0], Src::K(0), true, end);
-            self.lib("_reverse", &[list.clone()], at)?;
+            self.lib("_reverse", std::slice::from_ref(list), at)?;
             self.b.mark(end);
             return Ok(());
         }
@@ -908,7 +908,7 @@ impl<'a> Plain<'a> {
                 return self.format_call(s, args, n);
             }
             if m.is("dict") && name == "fromkeys" {
-                return self.from_keys(args, n);
+                return self.keys_dict(args, n);
             }
             if m.is("str") || m.is("list") {
                 let v = self.load_at(&args[0])?;
@@ -919,7 +919,7 @@ impl<'a> Plain<'a> {
         }
         self.plain(f, "functions are not values here, call them by name")
     }
-    fn from_keys(&mut self, args: &'a [Node<'a>], n: &'a Node<'a>) -> Result<Value> {
+    fn keys_dict(&mut self, args: &'a [Node<'a>], n: &'a Node<'a>) -> Result<Value> {
         let (k, v) = (self.cell_at(n, "key"), self.cell_at(n, "value"));
         let d = self.empty(T::Dict(k, v, 0), 0);
         let value = match args {
@@ -1574,7 +1574,7 @@ impl<'a> Plain<'a> {
         other: Option<&'a Node<'a>>,
         n: &'a Node<'a>,
     ) -> Result<Value> {
-        let T::Dict(k, values, _) = d.t else {
+        let T::Dict(_, values, _) = d.t else {
             return Ok(Value::new(T::Any, &[Src::K(0)]));
         };
         let c = self.cell_at(n, "got");
@@ -1589,8 +1589,7 @@ impl<'a> Plain<'a> {
         let other = self.coerce(&other, t, n.span);
         self.hold(&out, &other);
         let end = self.b.label();
-        let key = self.coerce(key, self.of(k), n.span);
-        let e = self.lib("_find_key", &[d.clone(), key], n.span)?.p[0];
+        let e = self.seek(d, key, n.span)?;
         self.b.branch(Bin::Lt, I64, e, Src::K(0), true, end);
         let list = self.column(d, 1);
         let v = self.element(&list, e);
@@ -1675,7 +1674,7 @@ impl<'a> Plain<'a> {
                 _ => None,
             },
             T::Float if name == "is_integer" => {
-                let f = self.lib("_floor", &[v.clone()], n.span)?;
+                let f = self.lib("_floor", std::slice::from_ref(&v), n.span)?;
                 Some(self.bool((Bin::Eq, F64, f.p[0], v.p[0])))
             }
             _ => None,
@@ -1941,7 +1940,7 @@ impl<'a> Plain<'a> {
                     "_insert"
                 };
                 let args = [list, i, v];
-                self.lib(f, if f == "_insert" { &args } else { &args }, at)?;
+                self.lib(f, &args, at)?;
             }
             ("extendleft", [x]) => {
                 self.each(x, &mut |p, v| {
@@ -2072,7 +2071,6 @@ impl<'a> Plain<'a> {
             }
             ("pop", [x, rest @ ..]) => {
                 let key = self.expr(x)?;
-                let key = self.coerce(&key, self.of(k), at);
                 let got = self.cell_at(n, "got");
                 self.merge(got, self.of(c), "a value", at)?;
                 let other = match rest {
@@ -2085,7 +2083,7 @@ impl<'a> Plain<'a> {
                 let t = self.of(got);
                 let out = self.fresh(t);
                 let end = self.b.label();
-                let e = self.lib("_find_key", &[d.clone(), key], at)?.p[0];
+                let e = self.seek(&d, &key, at)?;
                 if let Some(o) = other {
                     let o = self.coerce(&o, t, at);
                     self.hold(&out, &o);
@@ -2107,7 +2105,7 @@ impl<'a> Plain<'a> {
             ("popitem", []) => {
                 let len = self.length(v);
                 self.check(Bin::Ne, U64, len, Src::K(0), "R_KEY", at);
-                let e = self.lib("_last_entry", &[d.clone()], at)?;
+                let e = self.lib("_last_entry", std::slice::from_ref(&d), at)?;
                 let (keys, values) = (self.column(v, 0), self.column(v, 1));
                 let key = self.element(&keys, e.p[0]);
                 let x = self.element(&values, e.p[0]);
@@ -2192,8 +2190,7 @@ impl<'a> Plain<'a> {
             }
             ("discard" | "remove", [x]) => {
                 let x = self.expr(x)?;
-                let x = self.coerce(&x, self.of(c), at);
-                let e = self.lib("_find_key", &[set.clone(), x], at)?.p[0];
+                let e = self.seek(&set, &x, at)?;
                 let end = self.b.label();
                 if name == "remove" {
                     self.check(Bin::Ge, I64, e, Src::K(0), "R_KEY", at);
@@ -2206,7 +2203,7 @@ impl<'a> Plain<'a> {
             ("pop", []) => {
                 let len = self.length(v);
                 self.check(Bin::Ne, U64, len, Src::K(0), "R_KEY", at);
-                let e = self.lib("_last_entry", &[set.clone()], at)?;
+                let e = self.lib("_last_entry", std::slice::from_ref(&set), at)?;
                 let keys = self.column(v, 0);
                 let x = self.element(&keys, e.p[0]);
                 self.lib("_forget", &[set, e], at)?;
@@ -2241,7 +2238,7 @@ impl<'a> Plain<'a> {
                 let x = self.as_set(x, c, n)?;
                 let r = self.arith(op, v, &x, at, n)?;
                 if name.ends_with("update") {
-                    self.lib("_clear", &[set.clone()], at)?;
+                    self.lib("_clear", std::slice::from_ref(&set), at)?;
                     self.lib("_merge_set", &[set, r], at)?;
                 } else {
                     return Ok(Some(r));
@@ -2397,6 +2394,7 @@ impl<'a> Plain<'a> {
                 }
                 Ok(Value::none())
             }
+            "_seek" => int(self.seek(&v[0], &v[1], at)?),
             "_hash" => int(self.hash(&v[0], at)?),
             "_cmp" => int(self.order(&v[0], &v[1], at)?),
             "_trunc" => int(self.b.convert(F64, I64, a(0))),
@@ -2409,7 +2407,7 @@ impl<'a> Plain<'a> {
             }
             "_show" => {
                 let p = self.alloc(Src::K(352));
-                let [len] = self.b.host(Host::Show, &[p, a(0), a(1)], [U64]);
+                let [len] = self.b.host(Host::Show(F64), &[p, a(0)], [U64]);
                 text(p, len)
             }
             "_buffer" => {
@@ -2461,15 +2459,16 @@ impl<'a> Plain<'a> {
                 let bits = self.load_word(U64, p, Src::K(0));
                 self.lib("_hash_int", &[Value::new(T::Int, &[bits])], at)?.p[0]
             }
-            T::Str | T::Bytes => self.lib("_hash_text", &[v.clone()], at)?.p[0],
+            T::Str | T::Bytes => self.lib("_hash_text", std::slice::from_ref(v), at)?.p[0],
             T::Row(_) => {
                 let list = self.list_of(v, at)?;
                 self.lib("_hash_row", &[list], at)?.p[0]
             }
             T::Opt(_) => {
                 let inner = self.inside(v);
+                // A present value hashes like a plain one.
                 let h = self.hash(&inner, at)?;
-                self.b.bin(Bin::Add, I64, h, v.p[0])
+                self.b.bin(Bin::Mul, I64, h, v.p[0])
             }
             T::Tuple(_) => {
                 let (mut h, mut i) = (Src::K(0), 0);

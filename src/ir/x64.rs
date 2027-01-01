@@ -4,6 +4,7 @@
 //! changes. Only calls inside a cycle assume the worst. Values get one location for their whole
 //! life: hot, short lives choose first, and the rest stays in the frame.
 use super::asm::*;
+use super::build::system::Sys;
 use super::*;
 use crate::link::{self, Object, Section, Symbol};
 use crate::memory::HashMap;
@@ -66,6 +67,7 @@ struct Gen<'a> {
     consts: Vec<u8>,
     seen: HashMap<u64, u32>,
     area: u32,
+    threaded: bool,
     symbols: Vec<&'static str>,
     popcnt: bool,
     // The current function.
@@ -82,7 +84,22 @@ const STORAGE: u32 = 1;
 const CONSTS: u32 = 2;
 const TEXTS: u32 = 3;
 const AREA: u32 = 4;
-const FIXED: u32 = 5;
+const CODE: u32 = 5;
+const FIXED: u32 = 6;
+
+fn callback(op: &Op) -> Option<usize> {
+    if let Op::Host {
+        h: Host::Sys(Sys::Parallel | Sys::Launch),
+        args,
+        ..
+    } = op
+        && let Src::K(f) = args[0]
+    {
+        Some(f as usize)
+    } else {
+        None
+    }
+}
 
 fn reads(op: &Op, mut f: impl FnMut(Reg)) {
     let mut one = |s: &Src| {
@@ -193,6 +210,7 @@ impl Gen<'_> {
         match l {
             Loc::R(r) | Loc::X(r) => Rm::Reg(r),
             Loc::S(s) => Rm::Mem(RSP, None, (32 + 8 * s) as i32),
+            Loc::A(a) if self.threaded => Rm::Mem(RSP, None, (self.frame + 40 + 8 * a) as i32),
             Loc::A(a) => Rm::Sym(AREA, 8 * a as i32),
             Loc::K(_) | Loc::Gone => unreachable!(),
         }
@@ -949,15 +967,19 @@ impl Gen<'_> {
             Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
         }
     }
+}
 
-    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+impl Host {
+    /// The runtime function and the constants that follow its arguments. A
+    /// worker passes a place for the second result as the last argument.
+    pub(super) fn abi(self, worker: bool) -> (&'static str, Vec<u64>) {
         let kind = |ty: Ty| match ty {
             Ty::I(_) => 1,
             Ty::F(_) => 2,
             _ => 0,
         };
         let mut extra = Vec::new();
-        let name = match h {
+        let name = match self {
             Host::Write => "host_write",
             Host::PutU => "host_put_u",
             Host::PutI => "host_put_i",
@@ -966,7 +988,6 @@ impl Gen<'_> {
             Host::PutF(_) => "host_put_f64",
             Host::PutS => "host_put_s",
             Host::PutFixed => "host_put_fixed",
-            Host::Show => "host_show",
             Host::Read => "host_read",
             Host::Digits(None) => "host_digits",
             Host::Digits(Some(ty)) => {
@@ -979,6 +1000,11 @@ impl Gen<'_> {
             }
             Host::Line => "host_line",
             Host::Word => "host_word",
+            Host::Parse(ty) if worker => {
+                extra.extend([ty.bits().into(), kind(ty)]);
+                "host_worker_parse"
+            }
+            Host::Cut if worker => "host_worker_cut",
             Host::Parse(ty) => {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
@@ -998,23 +1024,66 @@ impl Gen<'_> {
             Host::Dict => "host_dict",
             Host::Slot => "host_slot",
             Host::Key => "host_key",
+            Host::Table => "host_table",
+            Host::SlotAny => "host_slot_any",
+            Host::KeyAny => "host_key_any",
+            Host::Show(Ty::F(32)) => "host_show_f32",
+            Host::Show(Ty::Bool) => "host_show_b",
+            Host::Show(ty) => ["host_show_u", "host_show_i", "host_show_f64"][kind(ty) as usize],
+            Host::ShowFixed => "host_show_fixed",
             Host::Cut => "host_cut",
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
+            Host::Sys(s) => s.symbol(),
         };
+        (name, extra)
+    }
+}
+
+impl Gen<'_> {
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        let private = self.threaded && matches!(h, Host::Parse(_) | Host::Cut);
+        let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
             .iter()
             .map(|s| self.src(*s))
             .chain(extra.into_iter().map(Loc::K))
             .enumerate()
-            .map(|(i, l)| (Loc::R(INT_ARGS[i]), l))
+            .map(|(i, l)| {
+                (
+                    if i < 4 {
+                        Loc::R(INT_ARGS[i])
+                    } else {
+                        Loc::S(i as u32 - 4)
+                    },
+                    l,
+                )
+            })
             .collect();
-        self.copy(&moves);
+        if let Host::Sys(Sys::Parallel | Sys::Launch) = h
+            && let Src::K(f) = args[0]
+        {
+            // A u64 -> u64 function already uses Windows RCX/RAX and preserves
+            // all nonvolatile registers. Pass its entry point directly.
+            self.copy(&moves[1..]);
+            self.a
+                .lea(true, RCX, Rm::Sym(CODE, self.starts[f as usize] as i32));
+        } else {
+            self.copy(&moves);
+        }
+        if private {
+            self.a.lea(true, RAX, self.rm(Loc::S(1)));
+            self.a.store(self.rm(Loc::S(0)), RAX);
+        }
         let f = self.symbol(name);
         self.a.call_symbol(f);
         let more = self.symbol("host_more");
         for (i, d) in d.iter().enumerate() {
+            if private && i == 1 {
+                self.copy(&[(self.at(*d), Loc::S(1))]);
+                continue;
+            }
             match (i, self.at(*d)) {
                 (_, Loc::Gone) => {}
                 (0, Loc::X(x)) => self.a.bits_float(x, RAX),
@@ -1048,7 +1117,9 @@ impl Gen<'_> {
                 }
             })
             .collect();
-        self.area = self.area.max(a);
+        if !self.threaded {
+            self.area = self.area.max(a);
+        }
         places
     }
 
@@ -1313,7 +1384,27 @@ impl Gen<'_> {
         arrange(&mut order);
         let mut taken: Vec<Vec<Span>> = vec![Vec::new(); 32];
         let mut locs = vec![Loc::Gone; names.len()];
-        let mut slots: Vec<Vec<Span>> = Vec::new();
+        // Windows passes the fifth argument directly above the shadow space.
+        let outgoing = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Host {
+                    h: Host::Sys(_),
+                    args,
+                    ..
+                } => Some(args.len().saturating_sub(4)),
+                Op::Host {
+                    h: Host::Parse(_) | Host::Cut,
+                    ..
+                } if self.threaded => Some(2),
+                Op::Call { args, d, .. } if self.threaded => {
+                    Some(args.len().max(d.len()).saturating_sub(6))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut slots: Vec<Vec<Span>> = vec![vec![(0, u32::MAX)]; outgoing];
         let mut used = 0u32;
         let clash = |taken: &[Span], s: Span| {
             let i = taken.partition_point(|t| t.1 < s.0);
@@ -1566,9 +1657,16 @@ impl Gen<'_> {
                         .iter()
                         .map(|r| self.m.regs[*r as usize].float())
                         .collect();
+                    // Wide calls in workers use the caller's frame, not the shared area.
+                    let threaded = self.threaded;
+                    let outgoing = |l| match l {
+                        Loc::A(i) if threaded => Loc::S(i),
+                        _ => l,
+                    };
                     let places = self.places(types.into_iter(), &INT_ARGS);
                     let moves: Vec<_> = places
                         .into_iter()
+                        .map(outgoing)
                         .zip(args.iter().map(|s| self.src(*s)))
                         .collect();
                     self.copy(&moves);
@@ -1576,7 +1674,11 @@ impl Gen<'_> {
                     self.calls.push((at, *f));
                     let types: Vec<bool> = callee.returns.iter().map(|t| t.float()).collect();
                     let places = self.places(types.into_iter(), &INT_RETS);
-                    let moves: Vec<_> = d.iter().map(|r| self.at(*r)).zip(places).collect();
+                    let moves: Vec<_> = d
+                        .iter()
+                        .map(|r| self.at(*r))
+                        .zip(places.into_iter().map(outgoing))
+                        .collect();
                     self.copy(&moves);
                 }
                 Op::Host { h, args, d } => self.host(*h, args, d),
@@ -1614,6 +1716,7 @@ pub struct Config {
     pub max_output: Option<u64>,
     /// Use the population count instruction.
     pub popcnt: bool,
+    pub linux: bool,
 }
 
 /// None when one frame is too large, or when the linker declines.
@@ -1630,6 +1733,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         consts: Vec::new(),
         seen: HashMap::default(),
         area: 0,
+        threaded: m
+            .funcs
+            .iter()
+            .flat_map(|f| &f.ops)
+            .any(|op| callback(op).is_some()),
         symbols: Vec::new(),
         popcnt: config.popcnt,
         local: vec![u32::MAX; m.regs.len()],
@@ -1649,11 +1757,34 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
+    if m.funcs.iter().flat_map(|f| &f.ops).any(|op| {
+        matches!(
+            op,
+            Op::Host {
+                h: Host::Sys(Sys::Window | Sys::App),
+                ..
+            }
+        )
+    }) {
+        let f = g.symbol("sys_dpi");
+        g.a.call_symbol(f);
+    }
     if args || config.max_output.is_some() {
         g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
         g.a.imm(RDX, args.into());
         let f = g.symbol("host_start");
         g.a.call_symbol(f);
+    }
+    // Linux gives eight megabytes, so a recursive program brings its stack.
+    let deep = config.linux && m.funcs.iter().any(|f| f.group != 0);
+    let pages = deep.then(|| {
+        g.a.imm(RCX, 1);
+        g.a.code.len() - 4
+    });
+    if deep {
+        let f = g.symbol("host_stack");
+        g.a.call_symbol(f);
+        g.a.load(RSP, Rm::Reg(RAX));
     }
     if m.arena() != 0 {
         g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
@@ -1675,6 +1806,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         if state[i] == 0 {
             state[i] = 1;
             for op in &m.funcs[i].ops {
+                if let Some(f) = callback(op)
+                    && state[f] == 0
+                {
+                    pending.push(f);
+                }
                 if let Op::Call { f, .. } = op
                     && state[*f as usize] == 0
                 {
@@ -1692,8 +1828,12 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order {
         g.function(i)?;
     }
-    // Services need a part of the stack too.
-    let stack = (g.stack[m.entry as usize] + (256 << 10)).next_multiple_of(1 << 16);
+    // Services need a part of the stack too, and a worker can need the most.
+    let most = (0..m.funcs.len()).map(|f| g.depth(f)).max()?;
+    let stack = (most + (256 << 10)).next_multiple_of(1 << 16);
+    if let Some(at) = pages {
+        g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
+    }
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
     }
@@ -1744,7 +1884,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     ];
     object.sections.extend(sections);
     // The fixed symbols name the sections after the code.
-    for k in 0..FIXED {
+    for k in 0..CODE {
         object.symbols.push(Symbol {
             name: "",
             section: Some(k + 1),
@@ -1752,6 +1892,12 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             public: false,
         });
     }
+    object.symbols.push(Symbol {
+        name: "",
+        section: Some(0),
+        value: 0,
+        public: false,
+    });
     for name in g.symbols {
         object.symbols.push(Symbol {
             name,
@@ -1766,7 +1912,21 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
-    let mut image = link::link(&[object, Object::parse(HOST)?], "start")?;
+    let (host, entry) = if config.linux {
+        (&include_bytes!("linux.obj")[..], "linux_start")
+    } else {
+        (HOST, "start")
+    };
+    let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
+    let (system, windows) = (needs("sys_"), needs("win_"));
+    let mut objects = vec![object, Object::parse(host)?];
+    if system {
+        objects.push(Object::parse(include_bytes!("system.obj"))?);
+    }
+    if windows {
+        objects.push(Object::parse(include_bytes!("windows.obj"))?);
+    }
+    let mut image = link::link(&objects, entry)?;
     image.stack = stack.max(image.stack);
     Some(image)
 }

@@ -359,6 +359,10 @@ impl<'a> Machine<'a> {
                 }
                 Op::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
                 Op::Exit { v } => break End::Exit(self.get(*v) as i32),
+                // Stop speculative evaluation before entering a native service.
+                Op::Host {
+                    h: Host::Sys(_), ..
+                } => break End::Fuel,
                 Op::Host { h, args, d } => {
                     let mut a = [0; 4];
                     for (x, s) in a.iter_mut().zip(args.iter()) {
@@ -420,14 +424,6 @@ impl<'a> Machine<'a> {
             Host::PutF(ty) => self.item(a[0], show_float(ty, a[1]), a[2]),
             Host::PutFixed => {
                 self.item(a[0], show_fixed(f64::from_bits(a[1]), a[2] as usize), a[3]);
-            }
-            Host::Show => {
-                let text = match a[2] {
-                    0..=18 => show_fixed(f64::from_bits(a[1]), a[2] as usize),
-                    _ => show_float(Ty::F(64), a[1]),
-                };
-                self.memory.put(a[0], text.as_bytes());
-                r[0] = text.len() as u64;
             }
             Host::Read => {
                 self.o.read = true;
@@ -518,11 +514,27 @@ impl<'a> Machine<'a> {
                 }
                 work = a[3] / 2;
             }
-            Host::Slot => {
+            Host::Table => {
+                let first = [0, MARK, 0, FIRST].map(u64::to_le_bytes);
+                self.memory.put(a[0], first.as_flattened());
+                self.memory.space(a[0] + 32, 64).fill(0);
+            }
+            Host::Show(_) | Host::ShowFixed => {
+                let text = match h {
+                    Host::Show(Ty::I(_)) => (a[1] as i64).to_string(),
+                    Host::Show(Ty::Bool) => (a[1] != 0).to_string(),
+                    Host::Show(ty) if ty.float() => show_float(ty, a[1]),
+                    Host::Show(_) => a[1].to_string(),
+                    _ => show_fixed(f64::from_bits(a[1]), a[2] as usize),
+                };
+                self.memory.put(a[0], text.as_bytes());
+                (work, r[0]) = (2, text.len() as u64);
+            }
+            Host::Slot | Host::SlotAny => {
                 work = 4 + a[2] / 8;
                 r[0] = self.slot(a[0], (a[1], a[2]), a[3] != 0);
             }
-            Host::Key => {
+            Host::Key | Host::KeyAny => {
                 (r[0], r[1]) = self.key(a[0], a[1]);
             }
             Host::Cut => {
@@ -546,6 +558,7 @@ impl<'a> Machine<'a> {
                 work = a[1];
                 self.put(1, text.as_bytes());
             }
+            Host::Sys(_) => unreachable!(),
             Host::Flush => {}
         }
         (work, r)
@@ -553,19 +566,46 @@ impl<'a> Machine<'a> {
 
     /// Address and length of one key in the layout of `dict.c`.
     fn key(&self, at: u64, i: u64) -> (u64, u64) {
-        let word = |k: u64| self.read(U64, at + 8 * k);
-        let ends = at + 32 + 4 * (word(3) + 1);
+        let (ends, bytes) = self.parts(at);
         let end = |i| self.read(Ty::U(32), ends + 4 * i);
         let from = if i > 0 { end(i - 1) } else { 0 };
-        (ends + 4 * word(1) + from, end(i) - from)
+        (bytes + from, end(i) - from)
+    }
+    /// Where a dict keeps the end of each key, and the keys.
+    fn parts(&self, at: u64) -> (u64, u64) {
+        let word = |k: u64| self.read(U64, at + 8 * k);
+        if word(1) == MARK {
+            return (at + ENDS, at + ENDS + 4 * KEYS);
+        }
+        let ends = at + 32 + 4 * (word(3) + 1);
+        (ends, ends + 4 * word(1))
+    }
+    fn hash(&self, key: (u64, u64)) -> u64 {
+        let mut h = crate::memory::Quick::default();
+        std::hash::Hasher::write(&mut h, self.memory.bytes(key.0, key.1 as usize));
+        std::hash::Hasher::finish(&h)
+    }
+    /// Double the index of a dict that grows.
+    fn widen(&mut self, at: u64, mask: u64) {
+        self.memory.put(at + 24, &mask.to_le_bytes());
+        let mut index = vec![0u32; mask as usize + 1];
+        for i in 0..self.read(U64, at) {
+            let mut k = self.hash(self.key(at, i)) & mask;
+            while index[k as usize] != 0 {
+                k = (k + 1) & mask;
+            }
+            index[k as usize] = i as u32 + 1;
+        }
+        let bytes: Vec<_> = index.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.memory.put(at + 32, &bytes);
     }
     fn slot(&mut self, at: u64, key: (u64, u64), add: bool) -> u64 {
         let word = |k: u64| self.read(U64, at + 8 * k);
         let text = |(at, n): (u64, u64)| self.memory.bytes(at, n as usize);
         let (len, keys, room, mask) = (word(0), word(1), word(2), word(3));
-        let mut h = crate::memory::Quick::default();
-        std::hash::Hasher::write(&mut h, text(key));
-        let mut i = std::hash::Hasher::finish(&h) & mask;
+        let grows = keys == MARK;
+        let (keys, room) = if grows { (KEYS, ROOM) } else { (keys, room) };
+        let mut i = self.hash(key) & mask;
         loop {
             match self.read(Ty::U(32), at + 32 + 4 * i) {
                 0 if !add => return len,
@@ -584,14 +624,16 @@ impl<'a> Machine<'a> {
         if len == keys || key.1 > room - used {
             return u64::MAX;
         }
-        let ends = at + 32 + 4 * (mask + 1);
-        self.memory
-            .copy(key.0, key.1 as usize, ends + 4 * keys + used);
+        let (ends, bytes) = self.parts(at);
+        self.memory.copy(key.0, key.1 as usize, bytes + used);
         let end = (used + key.1) as u32;
         self.memory.put(ends + 4 * len, &end.to_le_bytes());
         let entry = (len as u32 + 1).to_le_bytes();
         self.memory.put(at + 32 + 4 * i, &entry);
         self.memory.put(at, &(len + 1).to_le_bytes());
+        if grows && 2 * len >= mask && !self.memory.full {
+            self.widen(at, 2 * mask + 1);
+        }
         len
     }
 

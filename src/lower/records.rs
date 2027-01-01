@@ -1,6 +1,20 @@
 use super::*;
 use crate::records::Shape;
 impl<'a> Lower<'a> {
+    /// The position and type of a field.
+    pub(super) fn field(&self, of: Ty, key: &Node) -> Result<(usize, Ty)> {
+        let Some(Shape::Struct(fields)) = self.records.shape(of) else {
+            return Err(key.span.err("E_TYPE", "only a struct has fields"));
+        };
+        let id = key.name()?;
+        let found = fields.iter().position(|f| f.0 == id).ok_or_else(|| {
+            let known: Vec<_> = fields.iter().map(|f| f.0.as_str()).collect();
+            let known = known.join(", ");
+            key.span
+                .err("E_NAME", format!("unknown field '{id}', expected {known}"))
+        })?;
+        Ok((found, fields[found].1))
+    }
     pub(super) fn record(&mut self, op: &str, args: &'a [Node<'a>], span: Span) -> Result<Value> {
         let bad = || span.err("E_TYPE", format!("wrong type or arguments for '{op}'"));
         let types = self.records;
@@ -24,21 +38,8 @@ impl<'a> Lower<'a> {
             }
             ("field", [object, key]) => {
                 let v = self.scalar(object, None)?;
-                let Some(Shape::Struct(fields)) = types.shape(v.ty) else {
-                    return Err(bad());
-                };
-                let id = key.name()?;
-                let (i, (_, t)) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.0 == id)
-                    .ok_or_else(|| {
-                        let known: Vec<_> = fields.iter().map(|f| f.0.as_str()).collect();
-                        let known = known.join(", ");
-                        key.span
-                            .err("E_NAME", format!("unknown field '{id}', expected {known}"))
-                    })?;
-                Ok(self.eval(*t, format_args!("{}.m{i}", v.code)))
+                let (i, t) = self.field(v.ty, key)?;
+                Ok(self.eval(t, format_args!("{}.m{i}", v.code)))
             }
             ("variant", [name, key]) => {
                 let t = types.at(name)?;
@@ -65,7 +66,7 @@ impl<'a> Lower<'a> {
                     Ok(self.eval(t, format_args!("({}){{1,{},0}}", t.c(), v.code)))
                 } else {
                     let e = self.typed(x, U64)?;
-                    Ok(self.eval(t, format_args!("({}){{0,0,{}}}", t.c(), e.code)))
+                    Ok(self.eval(t, format_args!("({}){{.error={}}}", t.c(), e.code)))
                 }
             }
             ("is_ok" | "unwrap" | "error", [r]) => {

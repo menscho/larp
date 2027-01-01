@@ -10,7 +10,7 @@ Larp is a small, experimental native language for agents that write programs, ch
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-This counts every word on standard input. All memory has a fixed size that the compiler reports before the program runs. There is no heap, garbage collector or undefined behavior. A failed check stops the program with a code and a source position.
+This counts every word on standard input. The compiler reports the memory of a program before it runs, and the most it can grow to. There is no heap, garbage collector or undefined behavior. A failed check stops the program with a code and a source position.
 
 ## Try it
 
@@ -98,9 +98,9 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 ## Limits
 
 - Larp is experimental. Version 0.6 changes some results of 0.5, see the [changes](CHANGELOG.md).
-- All capacities are literals in the source. There are no strings that grow, no closures, no generic types and no packages.
-- A dict cannot shrink, cannot be passed to a function and has no secret hash seed.
-- The fast backend exists for Windows x64 only, and recursive programs need it. Its code is slower than optimized code.
+- There are no closures, no generic types and no packages. Memory of a list returns to the system only when the program ends.
+- A dict cannot shrink and has no secret hash seed.
+- The fast backend exists for Windows x64 only, and programs with recursion, lists or buffers of structs need it. Its code is slower than optimized code.
 - Linux and WASI programs have been run. macOS programs have only been built.
 - Encryption uses Windows CNG. Larp's bindings have had no independent security review.
 - Byte budgets cover buffers. Code, stacks, graphics objects and system libraries come on top.

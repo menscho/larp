@@ -5,6 +5,10 @@
 **Language**
 
 - Functions can call themselves and each other, with their own buffers in every activation. 100,000 active calls are allowed, then `R_STACK`.
+- `(fn most ((a T) (b T)) T ...)` works for every type. A single uppercase letter in a signature is enough.
+- `(list xs T)` grows without moving, with `push`, `pop`, `append`, `resize` and `clear`. A `u8` list collects text. `(dict d)` without a size grows too.
+- Lists and dicts can be parameters, as `(xs (list T))` and `(d dict)`.
+- Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
 
 ## 0.6
 

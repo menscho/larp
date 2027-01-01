@@ -572,7 +572,6 @@ impl<'a> Plain<'a> {
             (Some(v), None) if out(v) => (b, v, true),
             _ => return Ok(None),
         };
-        self.whole(x)?;
         let less = (v > 0) != swapped;
         let r = match op {
             "<" | "<=" => less,
@@ -581,6 +580,7 @@ impl<'a> Plain<'a> {
             "==" => false,
             _ => return Ok(None),
         };
+        self.whole(x)?;
         Ok(Some((Bin::Ne, I64, Src::K(r.into()), Src::K(0))))
     }
     fn is_none(&mut self, v: &Value) -> Test {
@@ -821,12 +821,128 @@ impl<'a> Plain<'a> {
         self.b.mark(end);
         (Bin::Ne, Ty::Bool, Src::R(d), Src::K(0))
     }
+    /// A key as the type of the container, and whether it kept its value. A key
+    /// of an unrelated type has no such form.
+    fn fit(&mut self, v: &Value, to: T, at: Span) -> Option<(Value, Src)> {
+        use T::*;
+        let yes = Src::K(1);
+        let and = |p: &mut Self, a: Src, b: Src| match (a, b) {
+            (Src::K(1), x) | (x, Src::K(1)) => x,
+            _ => p.b.bin(Bin::And, Ty::Bool, a, b),
+        };
+        Some(match (v.t, to) {
+            (a, b) if a == b => (v.clone(), yes),
+            // Nothing ever has this type.
+            (Any, _) | (_, Any) => (self.zero(to), Src::K(0)),
+            (None, Opt(_)) | (Bool, Int | Nat | Float) | (Int | Nat, Float) => {
+                (self.coerce(v, to, at), yes)
+            }
+            (Int, Nat) | (Nat, Int) => {
+                let ok = self.b.bin(Bin::Ge, I64, v.p[0], Src::K(0));
+                (Value::new(to, &v.p), ok)
+            }
+            (Int | Nat, Bool) => {
+                let ok = self.b.bin(Bin::Le, U64, v.p[0], Src::K(1));
+                let bit = self.b.bin(Bin::And, U64, v.p[0], Src::K(1));
+                (Value::new(Bool, &[bit]), ok)
+            }
+            (Float, Int | Bool) => {
+                let (d, ok) = (self.b.reg(I64), self.b.reg(Ty::Bool));
+                let end = self.b.label();
+                let edge = |x: f64| Src::K(x.to_bits());
+                self.b.set(d, Src::K(0));
+                self.b.set(ok, Src::K(0));
+                let (low, high) = (edge(-(2f64.powi(63))), edge(2f64.powi(63)));
+                self.b.branch(Bin::Ge, F64, v.p[0], low, false, end);
+                self.b.branch(Bin::Lt, F64, v.p[0], high, false, end);
+                let whole = self.b.convert(F64, I64, v.p[0]);
+                self.b.set(d, whole);
+                let back = self.b.convert(I64, F64, whole);
+                let same = self.b.bin(Bin::Eq, F64, back, v.p[0]);
+                self.b.set(ok, same);
+                self.b.mark(end);
+                let (v, exact) = self.fit(&Value::new(Int, &[Src::R(d)]), to, at)?;
+                (v, and(self, Src::R(ok), exact))
+            }
+            (Opt(_), Opt(b)) => {
+                let inner = self.inside(v);
+                let (x, ok) = self.fit(&inner, self.of(b), at)?;
+                let absent = self.b.bin(Bin::Eq, Ty::Bool, v.p[0], Src::K(0));
+                let mut p = vec![v.p[0]];
+                p.extend(x.p);
+                (
+                    Value { t: to, p },
+                    self.b.bin(Bin::Or, Ty::Bool, absent, ok),
+                )
+            }
+            (_, Opt(b)) => {
+                let (x, ok) = self.fit(v, self.of(b), at)?;
+                let mut p = vec![yes];
+                p.extend(x.p);
+                (Value { t: to, p }, ok)
+            }
+            (Opt(_), _) => {
+                let inner = self.inside(v);
+                let (x, ok) = self.fit(&inner, to, at)?;
+                (x, and(self, v.p[0], ok))
+            }
+            (Tuple(_), Tuple(_)) => {
+                let (from, types) = (self.elements(v.t), self.elements(to));
+                if from.len() != types.len() {
+                    return Option::None;
+                }
+                let (mut p, mut all, mut i) = (Vec::new(), yes, 0);
+                for (t, to) in from.into_iter().zip(types) {
+                    let n = self.parts(t).len();
+                    let (x, ok) = self.fit(&Value::new(t, &cut(v, i, n)), to, at)?;
+                    i += n;
+                    p.extend(x.p);
+                    all = and(self, all, ok);
+                }
+                (Value { t: to, p }, all)
+            }
+            (Tuple(_), Row(c)) => {
+                let t = self.of(c);
+                let same = self.elements(v.t).iter().all(|x| *x == t);
+                same.then(|| (self.as_row(v, c, at), yes))?
+            }
+            _ => return Option::None,
+        })
+    }
+    /// The entry of a key in a dict or a set, or minus one.
+    pub fn seek(&mut self, c: &Value, v: &Value, at: Span) -> Result<Src> {
+        let (T::Set(k) | T::Dict(k, ..)) = c.t else {
+            return Ok(Src::K(u64::MAX));
+        };
+        let k = self.of(k);
+        if v.t == T::Any || k == T::Any {
+            return Ok(Src::K(u64::MAX));
+        }
+        let Some((key, exact)) = self.fit(v, k, at) else {
+            if !self.kin(v.t, k) {
+                return Ok(Src::K(u64::MAX));
+            }
+            return self.wrong(at, &format!("a key of type {}", self.show(k)), v.t);
+        };
+        let d = self.b.reg(I64);
+        let end = self.b.label();
+        self.b.set(d, Src::K(u64::MAX));
+        if exact != Src::K(1) {
+            self.b
+                .branch(Bin::Ne, Ty::Bool, exact, Src::K(0), false, end);
+        }
+        let e = self.lib("_find_key", &[c.clone(), key], at)?;
+        self.b.set(d, e.p[0]);
+        self.b.mark(end);
+        Ok(Src::R(d))
+    }
     /// Whether a value can be in a container of `t`.
     fn kin(&self, a: T, b: T) -> bool {
         use T::*;
         let plain = |t| matches!(t, Int | Nat | Float | Bool);
         match (a, b) {
             (Any, _) | (_, Any) => true,
+            (None, Opt(_)) => true,
             (Opt(a), b) => self.kin(self.of(a), b),
             (a, Opt(b)) => self.kin(a, self.of(b)),
             (Tuple(x), Tuple(y)) => self.tuples[x as usize].len() == self.tuples[y as usize].len(),
@@ -897,14 +1013,11 @@ impl<'a> Plain<'a> {
             let text = format!("{} is never in {}", self.show(v.t), self.show(c.t));
             return Err(at.err("E_TYPE", text));
         }
-        let r = match c.t {
-            T::List(_) => self.lib("_index_of", &[c, v.clone(), Self::int(0)], at)?,
-            _ => {
-                let v = self.coerce(v, k, at);
-                self.lib("_find_key", &[c, v], at)?
-            }
+        let e = match c.t {
+            T::List(_) => self.lib("_index_of", &[c, v.clone(), Self::int(0)], at)?.p[0],
+            _ => self.seek(&c, v, at)?,
         };
-        Ok((Bin::Ge, I64, r.p[0], Src::K(0)))
+        Ok((Bin::Ge, I64, e, Src::K(0)))
     }
 
     // Arithmetic.
@@ -1094,6 +1207,27 @@ impl<'a> Plain<'a> {
                     let q = self.b.bin(Bin::Div, F64, x, y);
                     if op != "/" {
                         return self.plain(n, "// and % work on integers, use math.floor(a / b)");
+                    }
+                    if a.t == Int && b.t == Int {
+                        // Large numbers would be rounded twice.
+                        let d = self.b.reg(F64);
+                        let end = self.b.label();
+                        let slow = self.b.label();
+                        self.b.set(d, q);
+                        for x in [a.p[0], b.p[0]] {
+                            if matches!(x, Src::K(k) if k >> 53 == 0) {
+                                continue;
+                            }
+                            let up = self.b.bin(Bin::Add, U64, x, Src::K(1 << 53));
+                            self.b
+                                .branch(Bin::Le, U64, up, Src::K(1 << 54), false, slow);
+                        }
+                        self.b.jump(end);
+                        self.b.mark(slow);
+                        let v = self.lib("_divide", &[a.clone(), b.clone()], at)?;
+                        self.b.set(d, v.p[0]);
+                        self.b.mark(end);
+                        return Ok(Value::new(Float, &[Src::R(d)]));
                     }
                     q
                 }
@@ -1565,9 +1699,12 @@ impl<'a> Plain<'a> {
                 if !self.kin(i.t, t) {
                     return self.wrong(at, &format!("a key of type {}", self.show(t)), i.t);
                 }
-                let key = self.coerce(i, t, at);
-                let name = if kind == 1 { "_slot" } else { "_find_key" };
-                let e = self.lib(name, &[c.clone(), key], at)?.p[0];
+                let e = if kind == 1 {
+                    let key = self.coerce(i, t, at);
+                    self.lib("_slot", &[c.clone(), key], at)?.p[0]
+                } else {
+                    self.seek(c, i, at)?
+                };
                 let list = self.column(c, 1);
                 if kind == 2 {
                     // A counter answers zero and stays as it is.

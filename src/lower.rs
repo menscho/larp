@@ -12,6 +12,7 @@ mod crypto;
 mod data;
 mod desktop;
 mod dict;
+mod list;
 mod opt;
 mod records;
 mod services;
@@ -64,6 +65,7 @@ struct Buffer {
 enum Local {
     Scalar(Value, bool),
     Buf(Rc<Buffer>),
+    List(Origin, Ty),
     Dict(Origin, String),
 }
 
@@ -81,8 +83,15 @@ pub struct Body {
     pub buffers: u64,
     /// Bytes for one activation if the function can call itself.
     pub activation: u64,
+    /// The most bytes in each list, if it has a limit, and growing dicts.
+    pub lists: Vec<Option<u64>>,
+    pub tables: u64,
+    /// What keeps this function from the C route, if anything.
+    pub modern: Option<&'static str>,
     pub peak: Layout,
     pub calls: Vec<Call>,
+    /// Instances of generic functions that do not exist yet.
+    pub wants: Vec<(usize, Binds)>,
     pub float_print: bool,
     pub byte_counts: usize,
     pub byte_finds: usize,
@@ -117,10 +126,14 @@ pub struct Call {
     pub worker: bool,
 }
 
+/// Where each instance of a generic function is.
+pub type Instances = HashMap<(usize, Binds), usize>;
+
 struct Lower<'a> {
     records: &'a crate::records::Records,
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
+    instances: Option<&'a Instances>,
     scopes: Vec<HashMap<&'a str, Local>>,
     index: usize,
     active: Layout,
@@ -146,6 +159,7 @@ impl<'a> Lower<'a> {
             records,
             functions,
             symbols,
+            instances: None,
             scopes: vec![HashMap::default()],
             index: 0,
             active: Layout::default(),
@@ -167,18 +181,28 @@ pub fn lower(
     records: &crate::records::Records,
     functions: &[Function],
     symbols: &HashMap<&str, usize>,
+    instances: &Instances,
     emit: bool,
     plan_storage: bool,
 ) -> Result<Body> {
     let f = &functions[index];
     let mut c = Lower::new(records, functions, symbols, emit);
     c.index = index;
+    c.instances = Some(instances);
     c.plan_storage = plan_storage;
     c.once = !f.test && f.name == "main";
     for (i, p) in f.params.iter().enumerate() {
         let name = c.code(format_args!("p{i}"));
         let local = match p.mode {
             Mode::Value => Local::Scalar(Value::new(p.ty, name), false),
+            Mode::List | Mode::Dict => {
+                c.modern("lists and dicts as parameters");
+                if p.mode == Mode::List {
+                    Local::List(Origin::Parameter(i), p.ty)
+                } else {
+                    Local::Dict(Origin::Parameter(i), name)
+                }
+            }
             m => Local::Buf(Rc::new(Buffer {
                 root: Origin::Parameter(i),
                 name,
@@ -195,7 +219,7 @@ pub fn lower(
         writeln!(c.body.code, "{} {{", f.prototype(index)).unwrap();
     }
     let expected = if f.script { Ty::Unit } else { f.ret };
-    let result = c.sequence(f.body, Some(expected))?;
+    let result = c.sequence(&f.body, Some(expected))?;
     result.ty.expect(expected, f.body.last().unwrap().span)?;
     if f.script {
         c.line("return 0;");
@@ -352,6 +376,18 @@ impl<'a> Lower<'a> {
                 .span
                 .err("E_READONLY", format!("cannot write to '{id}'"))),
             Some(Local::Buf(b)) => Ok(b.as_ref().clone()),
+            Some(Local::List(..)) => {
+                let (root, ty) = self.listed(node)?;
+                Ok(Buffer {
+                    root,
+                    name: String::new(),
+                    len: String::new(),
+                    known: None,
+                    ty,
+                    writable: true,
+                    bit: None,
+                })
+            }
             _ => Err(node
                 .span
                 .err("E_BUFFER", format!("expected a buffer, found '{id}'"))),
@@ -375,13 +411,20 @@ impl<'a> Lower<'a> {
         let (element, count) = if ty == Ty::Bool {
             self.body.packed_bits += n;
             (Ty::U(8), n.div_ceil(8))
+        } else if matches!(ty, Ty::Named(_)) {
+            self.modern("buffers of named types");
+            let bytes = n * self.records.layout(ty).1;
+            self.body.activation += bytes.next_multiple_of(16);
+            (U64, bytes.div_ceil(8))
         } else {
             (ty, n)
         };
         let bytes = count * u64::from(element.bits() / 8);
         self.body.buffers += bytes;
         // Flags are not packed there.
-        self.body.activation += (n * u64::from(ty.bits() / 8)).next_multiple_of(16);
+        if !matches!(ty, Ty::Named(_)) {
+            self.body.activation += (n * u64::from(ty.bits() / 8)).next_multiple_of(16);
+        }
         if self.body.buffers > 0x7fff_ffff {
             return Err(span.err("E_LENGTH", "declared buffers exceed 2 GiB"));
         }
@@ -435,6 +478,12 @@ impl<'a> Lower<'a> {
                 self.dict(args, node.span, plan)?;
                 return Ok(true);
             }
+            if !self.own("list")
+                && let Ok(("list", args)) = node.call()
+            {
+                self.list(args, node.span)?;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let (op, args) = node.call()?;
@@ -442,7 +491,8 @@ impl<'a> Lower<'a> {
             let [id, t, count] = args else {
                 return Err(node.span.err("E_ARITY", "use (buf name type length)"));
             };
-            let ty = Ty::scalar(t)?;
+            let ty = self.records.stored(t)?;
+            let named = matches!(ty, Ty::Named(_));
             let n = int_literal(count.atom()?)
                 .filter(|n| (1..=0x7fff_ffff).contains(n))
                 .ok_or_else(|| {
@@ -451,7 +501,7 @@ impl<'a> Lower<'a> {
                         .err("E_LENGTH", "buffer needs a positive constant element count")
                 })? as u64;
             let raw = id.name()?;
-            let physical = if self.plan_storage && !self.symbols.contains_key("sum") {
+            let physical = if !named && self.plan_storage && !self.symbols.contains_key("sum") {
                 opt::physical(rest, raw, ty, fuel)
             } else {
                 ty
@@ -459,7 +509,7 @@ impl<'a> Lower<'a> {
             let saved = n * u64::from((ty.bits() - physical.bits()) / 8);
             self.body.narrowed += saved;
             self.body.buffers += saved;
-            let skip = ty != Ty::Bool && opt::overwritten(rest.first(), raw, n);
+            let skip = ty != Ty::Bool && !named && opt::overwritten(rest.first(), raw, n);
             if skip {
                 self.body.zero_elided += n * u64::from(physical.bits() / 8);
             }
@@ -586,8 +636,8 @@ impl<'a> Lower<'a> {
                     Some(Local::Scalar(v, true)) => Ok(self.eval(v.ty, v.code)),
                     Some(Local::Dict(..)) => Err(n
                         .span
-                        .err("E_BUFFER", "a dict cannot be copied, returned or passed")),
-                    Some(Local::Buf(_)) => Err(n
+                        .err("E_BUFFER", "a dict cannot be copied or returned")),
+                    Some(Local::Buf(_) | Local::List(..)) => Err(n
                         .span
                         .err("E_BUFFER", "buffer cannot be copied or returned")),
                     None => Err(n.span.err("E_NAME", format!("unknown binding '{s}'"))),
@@ -606,7 +656,7 @@ impl<'a> Lower<'a> {
             return self.call(op, args, span);
         }
         match expected {
-            Some(Ty::Unit) if matches!(op, "copy" | "slot") => {
+            Some(Ty::Unit) if matches!(op, "copy" | "slot" | "push" | "pop") => {
                 self.expr(n, None)?;
                 return Ok(Value::unit());
             }
@@ -651,6 +701,20 @@ impl<'a> Lower<'a> {
                 };
                 self.store(&b, &index, &v);
             }
+            (_, [place, x])
+                if (op == "set" || update(op).is_some())
+                    && matches!(place.call(), Ok(("field", [_, _]))) =>
+            {
+                let to = self.place(place)?;
+                let v = match update(op) {
+                    Some(base) => self.combine(base, to.clone(), place.span, x)?,
+                    None => self.typed(x, to.ty)?,
+                };
+                self.line(format_args!("{} = {};", to.code, v.code));
+            }
+            ("push" | "pop" | "clear" | "resize" | "append", _) => {
+                return self.resizing(op, args, span);
+            }
             ("slot" | "find", [d, key]) => {
                 return self.slot(d, key, op == "slot", span);
             }
@@ -681,7 +745,7 @@ impl<'a> Lower<'a> {
                 return self.transform(op, id, source, expr);
             }
             ("find_eq", [a, x]) => {
-                let b = self.buffer(a, false)?;
+                let b = self.searched(a)?;
                 let value = self.typed(x, b.ty)?;
                 return Ok(self.find_eq(&b, &value));
             }
@@ -843,7 +907,7 @@ impl<'a> Lower<'a> {
             }
             ("len", [a]) => return Ok(Value::new(U64, self.buffer(a, false)?.len)),
             ("count_eq", [a, x]) => {
-                let b = self.buffer(a, false)?;
+                let b = self.searched(a)?;
                 let value = self.typed(x, b.ty)?;
                 return Ok(self.count_eq(&b, &value));
             }
@@ -1031,6 +1095,39 @@ impl<'a> Lower<'a> {
         Ok(Value::unit())
     }
 
+    /// A buffer whose elements can be compared.
+    fn searched(&mut self, n: &'a Node<'a>) -> Result<Buffer> {
+        let b = self.buffer(n, false)?;
+        if !self.records.compares(b.ty) {
+            return Err(n
+                .span
+                .err("E_TYPE", "only numbers, bools and enums compare"));
+        }
+        Ok(b)
+    }
+    /// What an assignment to a field changes, as an lvalue.
+    fn place(&mut self, n: &'a Node<'a>) -> Result<Value> {
+        match n.call() {
+            Ok(("field", [object, key])) => {
+                let of = self.place(object)?;
+                let (i, ty) = self.field(of.ty, key)?;
+                Ok(Value::new(ty, self.code(format_args!("{}.m{i}", of.code))))
+            }
+            Ok(("get", args @ [_, _])) => {
+                let (b, index) = self.access(args, true)?;
+                let code = self.code(format_args!("{}[{index}]", b.name));
+                Ok(Value::new(b.ty, code))
+            }
+            _ => match self.lookup(n.name()?) {
+                Some(Local::Scalar(v, true)) => Ok(v.clone()),
+                _ => {
+                    let text = "only a var, an element or one of their fields can change";
+                    Err(n.span.err("E_MUT", text))
+                }
+            },
+        }
+    }
+
     /// Check one element access. The index is evaluated once.
     fn access(&mut self, args: &'a [Node<'a>], write: bool) -> Result<(Buffer, String)> {
         let [a, i] = args else { unreachable!() };
@@ -1148,6 +1245,9 @@ impl<'a> Lower<'a> {
         let Some(Local::Buf(buf)) = self.lookup(r.source).cloned() else {
             return Ok(false);
         };
+        if !self.records.compares(buf.ty) {
+            return Ok(false);
+        }
         let Some(key) = r.key else {
             if buf.ty != Ty::U(8) {
                 return Ok(false);
@@ -1266,33 +1366,63 @@ impl<'a> Lower<'a> {
             ));
         }
         let mut loans = HashMap::default();
-        let mut values = Vec::new();
-        for (p, a) in f.params.iter().zip(args) {
-            if p.mode == Mode::Value {
-                let arg = self.typed(a, p.ty)?;
+        let mut values = vec![Vec::new(); args.len()];
+        let mut binds = Binds::new();
+        // A bare number takes the type that the other arguments decide.
+        let bare = |i: &usize| {
+            matches!(f.params[*i].ty, Ty::Any(_))
+                && matches!(args[*i].form, Form::Atom(s) if is_literal(s))
+        };
+        let order = (0..args.len()).filter(|i| !bare(i));
+        for i in order.chain((0..args.len()).filter(bare)) {
+            let (p, a) = (&f.params[i], &args[i]);
+            let ty = resolve(p.ty, &binds);
+            let open = matches!(ty, Ty::Any(_));
+            let found = if p.mode == Mode::Value {
+                let arg = self.scalar(a, (!open).then_some(ty))?;
                 if self.emit {
-                    values.push(arg.code);
+                    values[i].push(arg.code);
                 }
+                arg.ty
             } else {
-                let b = self.buffer(a, p.mode == Mode::Write)?;
-                b.ty.expect(p.ty, a.span)?;
-                if let Some(old) = loans.insert(b.root, p.mode)
-                    && (old == Mode::Write || p.mode == Mode::Write)
+                let (root, found, b) = match p.mode {
+                    Mode::Dict => (self.table(a)?.0, ty, None),
+                    Mode::List => {
+                        let (root, ty) = self.listed(a)?;
+                        (root, ty, None)
+                    }
+                    _ => {
+                        let b = self.buffer(a, p.mode == Mode::Write)?;
+                        (b.root, b.ty, Some(b))
+                    }
+                };
+                if let Some(old) = loans.insert(root, p.mode)
+                    && (old != Mode::Read || p.mode != Mode::Read)
                 {
                     return Err(a.span.err(
                         "E_ALIAS",
                         "a writable buffer must be the only reference to that buffer in a call",
                     ));
                 }
-                if self.emit {
-                    values.push(b.name);
-                    values.push(b.len);
-                    if let Some(bit) = b.bit {
-                        values.push(bit);
-                    }
+                if let Some(b) = b.filter(|_| self.emit) {
+                    values[i].extend([b.name, b.len]);
+                    values[i].extend(b.bit);
                 }
+                found
+            };
+            if let Ty::Any(c) = ty {
+                binds.push((c, found));
+            } else {
+                found.expect(ty, a.span)?;
             }
         }
+        let ret = resolve(f.ret, &binds);
+        let j = if binds.is_empty() {
+            j
+        } else {
+            binds.sort_unstable_by_key(|b| b.0);
+            self.instance((j, binds))
+        };
         self.body.calls.push(Call {
             target: j,
             span,
@@ -1301,7 +1431,20 @@ impl<'a> Lower<'a> {
             repeated: self.loops != 0,
             worker: false,
         });
-        Ok(self.eval(f.ret, format_args!("f{j}({})", values.join(","))))
+        Ok(self.eval(ret, format_args!("f{j}({})", values.concat().join(","))))
+    }
+
+    /// The place of an instance, which may be a new one behind all functions.
+    fn instance(&mut self, key: (usize, Binds)) -> usize {
+        if let Some(j) = self.instances.and_then(|known| known.get(&key)) {
+            return *j;
+        }
+        let wants = &mut self.body.wants;
+        let k = wants.iter().position(|w| *w == key).unwrap_or_else(|| {
+            wants.push(key);
+            wants.len() - 1
+        });
+        self.functions.len() + k
     }
 
     fn binary(

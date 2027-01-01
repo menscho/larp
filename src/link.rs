@@ -159,10 +159,79 @@ fn library(name: &str) -> Option<&'static str> {
         | "ExitProcess"
         | "GetConsoleMode"
         | "IsProcessorFeaturePresent"
+        | "LoadLibraryExW"
+        | "GetProcAddress"
+        | "FreeLibrary"
+        | "CreateThread"
+        | "WaitForSingleObject"
+        | "GetModuleHandleW"
+        | "GetProcessHeap"
+        | "HeapAlloc"
+        | "HeapFree"
+        | "GlobalMemoryStatusEx"
+        | "GetSystemTimes"
+        | "lstrcmpiW"
+        | "CloseHandle"
+        | "MultiByteToWideChar"
+        | "WideCharToMultiByte"
+        | "CreateFileW"
+        | "CreateDirectoryW"
+        | "FindFirstFileW"
+        | "FindNextFileW"
+        | "FindClose"
         | "GetCommandLineW"
         | "VirtualAlloc"
         | "VirtualQuery"
         | "AddVectoredExceptionHandler" => "KERNEL32.dll",
+        "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
+        | "CloseCompressor" | "CloseDecompressor" => "cabinet.dll",
+        _ if name.starts_with("WinHttp") => "winhttp.dll",
+        "CredWriteW" | "CredReadW" | "CredFree" | "CredDeleteW" => "advapi32.dll",
+        "InitCommonControlsEx"
+        | "SetWindowSubclass"
+        | "RemoveWindowSubclass"
+        | "DefSubclassProc" => "comctl32.dll",
+        "GetOpenFileNameW" | "GetSaveFileNameW" => "comdlg32.dll",
+        "DragAcceptFiles" | "DragFinish" | "DragQueryFileW" | "Shell_NotifyIconW" => "shell32.dll",
+        "D2D1CreateFactory" => "d2d1.dll",
+        "DwmSetWindowAttribute" => "dwmapi.dll",
+        "SetWindowTheme" => "uxtheme.dll",
+        "CreateSolidBrush" | "DeleteObject" | "Ellipse" | "GetStockObject" | "LineTo"
+        | "MoveToEx" | "Rectangle" | "SelectObject" | "SetBkColor" | "SetBkMode"
+        | "SetDCBrushColor" | "SetDCPenColor" | "SetTextColor" => "gdi32.dll",
+        "BeginPaint"
+        | "CreateDialogIndirectParamW"
+        | "DestroyWindow"
+        | "DispatchMessageW"
+        | "DrawFocusRect"
+        | "DrawTextW"
+        | "EndPaint"
+        | "FillRect"
+        | "GetClassNameW"
+        | "GetClientRect"
+        | "GetDlgItem"
+        | "GetDlgItemTextW"
+        | "GetMessageW"
+        | "GetWindowLongPtrW"
+        | "GetWindowRect"
+        | "GetWindowTextW"
+        | "InvalidateRect"
+        | "IsDialogMessageW"
+        | "LoadIconW"
+        | "LoadImageW"
+        | "MapWindowPoints"
+        | "MoveWindow"
+        | "PostMessageW"
+        | "SendDlgItemMessageW"
+        | "SendMessageW"
+        | "SetDlgItemTextW"
+        | "SetForegroundWindow"
+        | "SetProcessDpiAwarenessContext"
+        | "SetTimer"
+        | "SetWindowLongPtrW"
+        | "SetWindowPos"
+        | "ShowWindow"
+        | "TranslateMessage" => "user32.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,
     })
@@ -182,6 +251,7 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
+    #[cfg(all(windows, target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
     /// Address space for the stack. Windows commits it page by page.
@@ -292,6 +362,9 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         }
         if flags == RDATA {
             data.resize(data.len().next_multiple_of(8), 0);
+            if imports.contains(&"CreateDialogIndirectParamW") {
+                directories[2] = manifest(&mut data, base);
+            }
             table = import_table(&mut data, base, &imports, &mut slots, &mut directories);
             // The loader may move any image that has a relocation directory.
             data.resize(data.len().next_multiple_of(4), 0);
@@ -357,6 +430,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -373,6 +447,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         imports: table,
         absolute,
         directories,
+        #[cfg(all(windows, target_arch = "x86_64"))]
         names,
         size: end,
         stack: 1 << 20,
@@ -382,6 +457,31 @@ pub const BASE: u64 = 0x1_4000_0000;
 
 fn object_section(objects: &[Object], o: usize, i: usize) -> Option<usize> {
     objects[o].symbols[i].section.map(|s| s as usize)
+}
+
+// One RT_MANIFEST resource, with a directory each for type, name and language.
+fn manifest(data: &mut Vec<u8>, base: u32) -> (u32, u32) {
+    let xml = include_bytes!("../assets/ui.manifest");
+    let start = data.len();
+    let rva = base + start as u32;
+    data.resize(start + 88, 0);
+    for (i, key) in [24, 1, 0x409].into_iter().enumerate() {
+        let at = start + 24 * i;
+        data[at + 14] = 1;
+        put(data, at + 16, key);
+        let next = 24 * (i as u32 + 1);
+        put(
+            data,
+            at + 20,
+            if i == 2 { next } else { next | 0x8000_0000 },
+        );
+    }
+    put(data, start + 72, rva + 88);
+    put(data, start + 76, xml.len() as u32);
+    data.extend(xml);
+    let len = data.len() - start;
+    data.resize(data.len().next_multiple_of(8), 0);
+    (rva, len as u32)
 }
 
 fn import_table<'a>(
@@ -559,9 +659,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

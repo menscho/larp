@@ -26,6 +26,11 @@ pub fn symbol(dll: &CStr, name: &CStr) -> Option<NonZero<usize>> {
 /// command line that the program sees and must end with a zero.
 pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     debug_assert_eq!(command.last(), Some(&0));
+    // Threads of the program would get the stack of this process.
+    let small = image.stack <= 4 << 20;
+    if !small && image.imports.iter().any(|i| i.1 == "CreateThread") {
+        return None;
+    }
     // Reserve and commit. Untouched pages cost no memory, and all start at zero.
     let base = unsafe { VirtualAlloc(std::ptr::null_mut(), image.size as usize, 0x3000, 4) };
     if base.is_null() {
@@ -69,7 +74,7 @@ pub fn run(image: &Image, command: &[u16]) -> Option<std::convert::Infallible> {
     // Generated code ends in ExitProcess.
     let entry: extern "C" fn() -> std::convert::Infallible =
         unsafe { std::mem::transmute(base.add(image.entry() as usize)) };
-    if image.stack <= 4 << 20 {
+    if small {
         return Some(entry());
     }
     let deep = std::thread::Builder::new().stack_size(image.stack as usize);

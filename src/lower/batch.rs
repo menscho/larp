@@ -37,7 +37,7 @@ fn eligible(f: &Function) -> bool {
     let [p] = f.params.as_slice() else {
         return false;
     };
-    let [init @ .., repeat, result] = f.body else {
+    let [init @ .., repeat, result] = &*f.body else {
         return false;
     };
     let Ok(("while", args)) = repeat.call() else {
@@ -103,7 +103,7 @@ pub fn emit_batch(
     symbols: &HashMap<&str, usize>,
 ) -> Result<String> {
     let f = &functions[index];
-    let [init @ .., repeat, result] = f.body else {
+    let [init @ .., repeat, result] = &*f.body else {
         unreachable!()
     };
     let ("while", [cond, body @ ..]) = repeat.call()? else {

@@ -867,12 +867,10 @@ impl<'s> Reader<'s> {
             }
             let at = self.pos;
             let mut v = self.starred()?;
-            if end == "}" && (items.is_empty() || head == "dict") {
-                if self.take(":") {
-                    head = "dict";
-                    let value = self.expr()?;
-                    v = self.node(at, Form::List(Box::new([v, value])));
-                }
+            if end == "}" && (items.is_empty() || head == "dict") && self.take(":") {
+                head = "dict";
+                let value = self.expr()?;
+                v = self.node(at, Form::List(Box::new([v, value])));
             }
             self.skip();
             if items.is_empty() && self.word() == "for" {

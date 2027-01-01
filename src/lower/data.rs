@@ -56,8 +56,10 @@ impl<'a> Lower<'a> {
             }
             [id, source, predicate] => {
                 let b = self.buffer(source, false)?;
+                let plain = self.records.compares(b.ty);
                 // Never hoist an effect, trap or iteration-dependent read.
-                if let Ok(("==", [left, key])) = predicate.call()
+                if plain
+                    && let Ok(("==", [left, key])) = predicate.call()
                     && left.is(id.name()?)
                     && self.lookup(id.name()?).is_none()
                     && let Ok(raw) = key.atom()

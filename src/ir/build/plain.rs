@@ -69,11 +69,8 @@ mod at {
     pub const MESSAGE: u64 = 24;
     /// The trap text for an exception that nobody handles.
     pub const TRAP: u64 = 40;
-    pub const INPUT: u64 = 56;
-    pub const INPUT_END: u64 = 64;
-    pub const INPUT_AT: u64 = 72;
-    /// Texts that can still grow in place, used by the prelude.
-    pub const GROWING: u64 = 80;
+    // The prelude keeps the input buffer, its end and the position in it at 56
+    // to 72, and from 80 the texts that can still grow in place.
     pub const FREE: u32 = 80 + 8 + 8 * 24;
 }
 const CHUNK: u64 = 1 << 16;
@@ -232,8 +229,9 @@ struct Plain<'a> {
 pub fn compile(nodes: &[Node]) -> Result<Module> {
     let library = crate::plain::parse(PRELUDE).expect("the library reads");
     let (symbols, records) = (HashMap::default(), Records::default());
+    let picks = Picks::default();
     let mut p = Plain {
-        b: Builder::bare(&symbols, &records),
+        b: Builder::bare(&symbols, &picks, &records),
         cells: Vec::new(),
         tuples: Vec::new(),
         named: HashMap::default(),
@@ -303,7 +301,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
 }
 
 impl<'a> Builder<'a> {
-    fn bare(symbols: &'a HashMap<&'a str, usize>, records: &'a Records) -> Self {
+    fn bare(symbols: &'a HashMap<&'a str, usize>, picks: &'a Picks, records: &'a Records) -> Self {
         Self {
             functions: &[],
             symbols,
@@ -325,6 +323,11 @@ impl<'a> Builder<'a> {
             peak: 0,
             once: false,
             index: 0,
+            picks,
+            workers: Vec::new(),
+            panel: None,
+            compact: false,
+            native: false,
         }
     }
 }
@@ -552,11 +555,11 @@ impl<'a> Plain<'a> {
     fn cycles(&self) -> Vec<u32> {
         let n = self.insts.len();
         let mut reach = vec![BTreeSet::new(); n];
-        for i in 0..n {
+        for (i, reach) in reach.iter_mut().enumerate() {
             let mut todo = vec![i];
             while let Some(k) = todo.pop() {
                 for (_, to) in self.calls.range((k, 0)..(k + 1, 0)) {
-                    if reach[i].insert(*to) {
+                    if reach.insert(*to) {
                         todo.push(*to);
                     }
                 }
