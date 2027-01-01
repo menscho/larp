@@ -37,7 +37,7 @@ def verify(kind, path):
         return
     for app in ("counter.exe","fingerprint.exe","dashboard.exe","studio.exe"):
         assert (path / "out" / app).read_bytes() == (ROOT / "out" / app).read_bytes()
-    for folder in ("src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools"):
+    for folder in ("src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "examples/extern", "std", "tools"):
         for file in (ROOT / folder).iterdir():
             if file.is_file() and file.suffix not in (".pyc", ".pdb"):
                 assert (path / folder / file.name).read_bytes() == file.read_bytes(), file
@@ -46,7 +46,7 @@ def verify(kind, path):
         for name in ("snippets.json", "larp.tmLanguage.json", "language-configuration.json"):
             assert json.loads(extension.read("extension/" + name)) == json.loads(
                 (path / "editors/vscode" / name).read_bytes())
-    sources = [*path.glob("examples/*.larp"), *path.glob("bench/*.larp")]
+    sources = [*path.glob("examples/**/*.larp"), *path.glob("bench/*.larp")]
     for file in sources:
         src = file.read_bytes()
         compact = cli("compact", str(file))
