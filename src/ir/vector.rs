@@ -84,6 +84,236 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         true
     }
 
+    // Keep inclusive u64 bounds through straight-line arithmetic and short
+    // nested loops. At every other join discard the whole environment.
+    fn ranges(&self, ops: &[Op]) -> Vec<bool> {
+        let mut safe = vec![false; ops.len()];
+        let mut ends = vec![0; ops.len()];
+        for (end, op) in ops.iter().enumerate() {
+            if let Branch {
+                op: Lt,
+                ty: U,
+                a: R(_),
+                b: K(_),
+                when: true,
+                to,
+            } = op
+            {
+                let start = *to as usize;
+                if start < end && end - start <= 96 && self.edges[start] == 1 {
+                    ends[start] = end;
+                }
+            }
+        }
+        let mut values = vec![None::<(u64, u64)>; self.reads.len()];
+        let mut dirty = Vec::new();
+        let k = &self.local;
+        for (pc, op) in ops.iter().enumerate() {
+            if self.edges[pc] != 0 {
+                let end = ends[pc];
+                if end != 0
+                    && let Branch {
+                        a: R(i), b: K(n), ..
+                    } = ops[end]
+                    && let Some((lo, hi)) = values[k(i)]
+                    && hi < n
+                    && matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if d==i && r==i)
+                    && self.writes[k(i)] == 2
+                    && self.edges[pc..=end].iter().sum::<usize>()
+                        == ops[pc..=end]
+                            .iter()
+                            .filter_map(target)
+                            .filter(|t| (pc..=end).contains(t))
+                            .count()
+                {
+                    // Only the preheader and the latch enter this loop.
+                    // Kill everything except invariants and the counter.
+                    for inner in &ops[pc..=end] {
+                        writes(inner, |r| values[k(r)] = None);
+                    }
+                    values[k(i)] = Some((lo, n - 1));
+                    safe[end] = true;
+                } else {
+                    for r in dirty.drain(..) {
+                        values[r] = None;
+                    }
+                }
+            }
+            let get = |v| match v {
+                K(c) => Some((c, c)),
+                R(r) => values[k(r)],
+            };
+            let result = match *op {
+                Set { s, .. } => get(s),
+                Bin {
+                    op, ty: U, a, b, ..
+                } => get(a).zip(get(b)).and_then(|((l, h), (x, y))| {
+                    Some(match op {
+                        Add => (l.checked_add(x)?, h.checked_add(y)?),
+                        Sub => (l.checked_sub(y)?, h.checked_sub(x)?),
+                        Mul => (l.checked_mul(x)?, h.checked_mul(y)?),
+                        _ => return None,
+                    })
+                }),
+                Op::Host {
+                    h: Host::Read,
+                    ref args,
+                    ..
+                } => get(args[1]).map(|(_, n)| (0, n)),
+                Guard {
+                    op: Lt,
+                    ty: U,
+                    a: R(r),
+                    b: K(n),
+                    ..
+                } => {
+                    safe[pc] = values[k(r)].is_some_and(|(_, h)| h < n);
+                    None
+                }
+                _ => None,
+            };
+            writes(op, |r| {
+                let j = k(r);
+                if result.is_some() && values[j].is_none() {
+                    dirty.push(j);
+                }
+                values[j] = result;
+            });
+        }
+        safe
+    }
+
+    // Sum bit counts over one buffer or the XOR of two ranges. When
+    // starting at a lag, the second index runs from zero to n-lag.
+    fn popcounts(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        let [
+            Load {
+                ty: U,
+                base: p,
+                i: at,
+                d: x,
+            },
+            rest @ ..,
+        ] = &ops[start..end - 1]
+        else {
+            return None;
+        };
+        if *at != R(i) {
+            return None;
+        }
+        let (q, lag, value, rest) = match rest {
+            [
+                Bin {
+                    op: Sub,
+                    ty: U,
+                    d: j,
+                    a,
+                    b,
+                },
+                Guard {
+                    op: Lt,
+                    ty: U,
+                    a: test,
+                    b: cap,
+                    ..
+                },
+                Load {
+                    ty: U,
+                    base: q,
+                    i: index,
+                    d: y,
+                },
+                Bin {
+                    op: Xor,
+                    ty: U,
+                    d,
+                    a: left,
+                    b: right,
+                },
+                rest @ ..,
+            ] if *a == R(i)
+                && *test == R(*j)
+                && *cap == n
+                && *index == *test
+                && *left == R(*x)
+                && *right == R(*y) =>
+            {
+                (*q, *b, *d, rest)
+            }
+            [
+                Load {
+                    ty: U,
+                    base: q,
+                    i: index,
+                    d: y,
+                },
+                Bin {
+                    op: Xor,
+                    ty: U,
+                    d,
+                    a,
+                    b,
+                },
+                rest @ ..,
+            ] if *index == R(i) && *a == R(*x) && *b == R(*y) => (*q, K(0), *d, rest),
+            _ => (K(0), K(0), *x, rest),
+        };
+        let [
+            Op::Un {
+                op: crate::ir::Un::Popcnt,
+                ty: U,
+                d: bits,
+                a,
+            },
+            Bin {
+                op: Add,
+                ty: U,
+                d: out,
+                a: R(sum),
+                b,
+            },
+            tail @ ..,
+        ] = rest
+        else {
+            return None;
+        };
+        if *a != R(value)
+            || *b != R(*bits)
+            || *sum == i
+            || *out == i
+            || !matches!(ops[start.checked_sub(1)?],Set {d,s} if d==i && s==lag)
+            || !match tail {
+                [] => out == sum,
+                [Set { d, s }] => d == sum && *s == R(*out),
+                _ => false,
+            }
+        {
+            return None;
+        }
+        let args = [*p, q, n, lag];
+        if ops[start..end]
+            .iter()
+            .filter_map(super::pure)
+            .any(|r| args.contains(&R(r)))
+            || !self.closed(&ops[start..=end], &[i, *sum, *out])
+        {
+            return None;
+        }
+        let (out, sum, bits) = (*out, *sum, *bits);
+        ops[start] = kernel(Host::Vector("host_popcounts"), &args, &[bits]);
+        ops[start + 1] = Bin {
+            op: Add,
+            ty: U,
+            d: out,
+            a: R(sum),
+            b: R(bits),
+        };
+        ops[start + 2] = Set { d: sum, s: R(out) };
+        ops[start + 3] = Set { d: i, s: n };
+        ops[start + 4..=end].fill(Set { d: i, s: R(i) });
+        Some(())
+    }
+
     // A bit representation is private to one allocation. Count *all* uses:
     // passing the buffer, taking a slice or observing its bytes rules it out.
     fn flags(&self, ops: &mut [Op], threaded: bool) {
@@ -768,6 +998,7 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
         }
     }
 
+    let safe = facts.ranges(ops);
     for end in 0..ops.len() {
         if let Jump { to } = ops[end]
             && to as usize <= end
@@ -795,7 +1026,8 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
         }
         if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
             if facts.edges[end - 1] == 0
-                && (facts.axpy(ops, start, end, i, n).is_some()
+                && ((safe[end] && facts.popcounts(ops, start, end, i, n).is_some())
+                    || facts.axpy(ops, start, end, i, n).is_some()
                     || (facts.starts_at_zero(ops, start, end, i, n).is_some()
                         && facts.weighted(ops, start, end, i, n).is_some()))
             {
@@ -807,6 +1039,11 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
         }
     }
     facts.flags(ops, threaded);
+    for (op, proved) in ops.iter_mut().zip(safe) {
+        if proved && let Guard { a: R(r), .. } = *op {
+            *op = Set { d: r, s: R(r) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -817,17 +1054,44 @@ mod tests {
         syntax,
     };
 
-    fn uses(src: &str, kernel: Host) -> bool {
+    fn has(src: &str, check: impl Fn(&Op) -> bool) -> bool {
         let nodes = syntax::parse(src).unwrap();
         let p = compile(&nodes, Goal::Run(false), None, None).unwrap();
         let mut m = p.module.unwrap().ok().unwrap();
         crate::ir::opt::optimize(&mut m);
         m.funcs.into_iter().any(|mut f| {
             rewrite(&mut f.ops, m.regs.len(), |r| r as usize, false);
-            f.ops
-                .iter()
-                .any(|o| matches!(o,Op::Host{h,..} if *h==kernel))
+            f.ops.iter().any(&check)
         })
+    }
+
+    fn uses(src: &str, kernel: Host) -> bool {
+        has(src, |o| matches!(o,Op::Host{h,..} if *h==kernel))
+    }
+
+    #[test]
+    fn nested_bounds() {
+        let guard = |o: &Op| matches!(o, Guard { op: Lt, .. });
+        assert!(!has(include_str!("../../bench/held/blur.larp"), guard));
+        assert!(has(
+            "(buf a u8 256) (for y 0 16 (for x 0 16 (print (get a (+ (* y 16) x 1)))))",
+            guard
+        ));
+        assert!(has(
+            "(buf a u8 256) (for y 0 16 (for x 0 16 (print (get a (- (+ (* y 16) x) 1)))))",
+            guard
+        ));
+    }
+
+    #[test]
+    fn popcounts() {
+        let h = Host::Vector("host_popcounts");
+        assert!(uses(include_str!("../../bench/held/bits.larp"), h));
+        assert!(uses("(buf a u64 257) (print (sum x a (popcnt x)))", h));
+        assert!(!uses(
+            "(buf a u64 257) (print (sum i 1 257 (popcnt (^ (get a i) (get a (- i 2))))))",
+            h
+        ));
     }
 
     #[test]

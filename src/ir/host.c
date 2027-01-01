@@ -219,6 +219,20 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
 #endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
 #ifndef L_WASI
+static inline __attribute__((always_inline))
+uint64_t popcounts(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < n; ++i)
+        total += (unsigned)__builtin_popcountll(a[i] ^ (b ? b[i] : 0));
+    return total;
+}
+L_HOST_AVX2 static uint64_t popcounts256(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    return popcounts(a,b,n);
+}
+uint64_t host_popcounts(const uint64_t *a, const uint64_t *b, uint64_t n, uint64_t lag) {
+    return avx2() ? popcounts256(a+lag,b,n-lag) : popcounts(a+lag,b,n-lag);
+}
+
 /* One view, naturally aligned. Find compares a block before visiting
    the tail. A floating sum starts at the caller's value and stays ordered. */
 #define LANES(name, T, Sum) \
