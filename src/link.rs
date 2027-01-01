@@ -282,7 +282,7 @@ fn library(name: &str) -> Option<&'static str> {
     })
 }
 
-const PAGE: u32 = 4096;
+pub const PAGE: u32 = 4096;
 const HEADERS: usize = 512;
 
 /// A relocated image. Positions are relative to its load address.
@@ -296,12 +296,12 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
 }
 
-pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
+pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
     let mut globals = HashMap::default();
     for (o, object) in objects.iter().enumerate() {
         for (i, s) in object.symbols.iter().enumerate() {
@@ -372,13 +372,16 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
     };
     let mut place: Vec<Vec<u32>> = objects.iter().map(|o| vec![0; o.sections.len()]).collect();
     let mut parts: Vec<(u32, Vec<u8>, u32, u32)> = Vec::new();
-    let mut end = PAGE;
+    let mut end = if elf { 0 } else { PAGE };
     let mut directories = [(0, 0); 16];
     let mut slots = HashMap::default();
     let mut table = Vec::new();
     for (groups, flags) in [(0..1, TEXT), (1..3, RDATA), (3..5, 0xc000_0040)] {
         let base = end;
         let (mut data, mut size) = (Vec::new(), 0u64);
+        if elf && flags == TEXT {
+            size = crate::elf::HEADERS;
+        }
         for g in groups {
             let from = size as u32;
             for (o, object) in objects.iter().enumerate() {
@@ -386,7 +389,8 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
                     if !live[o][s] || group(section) != g {
                         continue;
                     }
-                    size = size.next_multiple_of(section.align.into());
+                    let start = u64::from(base);
+                    size = (start + size).next_multiple_of(section.align.into()) - start;
                     place[o][s] = base + size as u32;
                     if g < 4 {
                         // Gaps between functions hold int3.
@@ -415,7 +419,13 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         }
         if size != 0 {
             parts.push((base, data, size as u32, flags));
-            end = base + (size as u32).next_multiple_of(PAGE);
+            // ELF maps a shared file page at distinct virtual pages for each mode.
+            end = base + size as u32;
+            end = if elf {
+                end + PAGE
+            } else {
+                end.next_multiple_of(PAGE)
+            };
         }
     }
 
@@ -473,7 +483,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -490,7 +500,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         imports: table,
         absolute,
         directories,
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         names,
         size: end,
     })
@@ -700,11 +710,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

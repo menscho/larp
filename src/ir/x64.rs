@@ -2757,7 +2757,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
-    link::link(&objects, entry)
+    link::link(&objects, entry, config.linux)
 }
 
 #[cfg(test)]

@@ -78,5 +78,5 @@ pub fn image(out: &[u8], status: i32) -> Vec<u8> {
         });
     }
     object.entry(end, 72);
-    link::link(&[object], "start").unwrap().file(false)
+    link::link(&[object], "start", false).unwrap().file(false)
 }
