@@ -177,7 +177,10 @@ impl<'a> Machine<'a> {
         let ops: Vec<_> = m
             .funcs
             .iter()
-            .map(|f| prune(prepare(&f.ops, m.regs.len())))
+            .map(|f| {
+                let n = m.regs.len();
+                prune(copies(prepare(&f.ops, n), n))
+            })
             .collect();
         let own = m
             .funcs
@@ -1396,6 +1399,186 @@ fn prepare(ops: &[Op], nregs: usize) -> Vec<Op> {
         }
     }
     out
+}
+
+/// The operands and links of every instruction in one function.
+fn links(ops: &[Op]) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+    let n = ops.len();
+    let mut pred: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut succ: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut edge = |from: usize, to: usize| {
+        if to < n {
+            succ[from].push(to as u32);
+            pred[to].push(from as u32);
+        }
+    };
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Branch { to, .. } => {
+                edge(i, *to as usize);
+                edge(i, i + 1);
+            }
+            Op::Jump { to } => edge(i, *to as usize),
+            Op::Ret { .. } | Op::Trap { .. } | Op::Exit { .. } => {}
+            _ => edge(i, i + 1),
+        }
+    }
+    (pred, succ)
+}
+
+fn writes_reg(op: &Op, r: Reg) -> bool {
+    let mut found = false;
+    writes(op, |x| found |= x == r);
+    found
+}
+
+fn reads_reg(op: &Op, r: Reg) -> bool {
+    let mut found = false;
+    reads(op, |x| found |= x == r);
+    found
+}
+
+/// The definitions of `t` that reach the copy at `at`, or nothing when a path
+/// reaches the copy without writing `t`.
+fn reaching(ops: &[Op], pred: &[Vec<u32>], at: usize, t: Reg) -> Option<Vec<usize>> {
+    let mut seen = vec![false; ops.len()];
+    let mut queue: VecDeque<usize> = pred[at].iter().map(|p| *p as usize).collect();
+    seen[at] = true;
+    let mut defs = Vec::new();
+    while let Some(i) = queue.pop_front() {
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        if writes_reg(&ops[i], t) {
+            defs.push(i);
+            continue;
+        }
+        if i == 0 {
+            return None;
+        }
+        queue.extend(pred[i].iter().map(|p| *p as usize));
+    }
+    (!defs.is_empty()).then_some(defs)
+}
+
+/// Whether every path from a definition to the copy leaves the destination
+/// alone. Also stops at another definition or a call.
+fn separated(ops: &[Op], succ: &[Vec<u32>], from: usize, at: usize, d: Reg, t: Reg) -> bool {
+    let mut seen = vec![false; ops.len()];
+    let mut queue: VecDeque<usize> = succ[from].iter().map(|p| *p as usize).collect();
+    while let Some(i) = queue.pop_front() {
+        if i == at {
+            continue;
+        }
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        if writes_reg(&ops[i], d)
+            || reads_reg(&ops[i], d)
+            || writes_reg(&ops[i], t)
+            || matches!(ops[i], Op::Call { .. })
+        {
+            return false;
+        }
+        queue.extend(succ[i].iter().map(|p| *p as usize));
+    }
+    true
+}
+
+/// One copy whose source can be written to its destination directly.
+fn copy_at(ops: &[Op], nregs: usize) -> Option<(usize, Reg, Vec<usize>)> {
+    let mut uses = vec![0u32; nregs];
+    for op in ops {
+        reads(op, |r| uses[r as usize] += 1);
+    }
+    let (pred, succ) = links(ops);
+    for (at, op) in ops.iter().enumerate() {
+        let Op::Set { d, s: Src::R(t) } = op else {
+            continue;
+        };
+        if d == t || uses[*t as usize] != 1 {
+            continue;
+        }
+        let Some(defs) = reaching(ops, &pred, at, *t) else {
+            continue;
+        };
+        if defs.iter().any(|&f| {
+            matches!(&ops[f], Op::Call { .. })
+                || matches!(&ops[f], Op::Host { d: list, .. } if list.contains(d))
+        }) {
+            continue;
+        }
+        if defs.iter().all(|&f| separated(ops, &succ, f, at, *d, *t)) {
+            return Some((at, *d, defs));
+        }
+    }
+    None
+}
+
+fn retarget(op: &mut Op, from: Reg, to: Reg) {
+    let dest = match op {
+        Op::Set { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => std::slice::from_mut(d),
+        Op::Host { d, .. } => d,
+        _ => return,
+    };
+    for d in dest {
+        if *d == from {
+            *d = to;
+        }
+    }
+}
+
+/// Remove one instruction and map jumps over it to the next one.
+fn remove(ops: &[Op], at: usize) -> Vec<Op> {
+    let mut map = vec![0u32; ops.len()];
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len() - 1);
+    for (i, op) in ops.iter().enumerate() {
+        map[i] = out.len() as u32;
+        if i == at {
+            continue;
+        }
+        out.push(op.clone());
+    }
+    for op in &mut out {
+        match op {
+            Op::Branch { to, .. } | Op::Jump { to } => *to = map[*to as usize],
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Write a join copy's source directly to its destination. The source has one
+/// read, and every path from each definition to the copy leaves the
+/// destination alone, so the copy itself can go.
+fn copies(ops: Vec<Op>, nregs: usize) -> Vec<Op> {
+    if !ops
+        .iter()
+        .any(|op| matches!(op, Op::Set { s: Src::R(_), .. }))
+    {
+        return ops;
+    }
+    let mut ops = ops;
+    for _ in 0..ops.len().min(128) {
+        let Some((at, d, defs)) = copy_at(&ops, nregs) else {
+            break;
+        };
+        let Op::Set { s: Src::R(t), .. } = ops[at] else {
+            break;
+        };
+        for f in defs {
+            retarget(&mut ops[f], t, d);
+        }
+        ops = remove(&ops, at);
+    }
+    ops
 }
 
 /// One operand of a comparison in the facts below.
