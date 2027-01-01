@@ -38,6 +38,7 @@ def compile_host():
 def test_host():
     larp = ROOT / "larp.exe"
     cases = [
+        ("(print (sum b (chunks) (count_eq b 255)))", b"\\xff"*65537+b"x"*130),
         ("""(buf a u8 1027) (buf b u8 1027)
             (for j 0 1027 (put a j 254))
             (map x a (+ x 3))

@@ -88,9 +88,46 @@ static uint64_t l_sum_u8(const uint8_t *p, uint64_t n) {
     return result;
 }
 
+#ifdef L_HOST_AVX2
+/* Keep up to 128 matches per byte before widening. Each block is loaded
+   once and the four dependency chains can run in parallel. */
+L_HOST_AVX2 static uint64_t l_count256(const uint8_t *p, uint64_t n, uint8_t key) {
+    typedef unsigned char counts __attribute__((vector_size(32)));
+    typedef uint64_t sums __attribute__((vector_size(32)));
+    sums total = {0};
+    while (n >= 128) {
+        counts a[4] = {0};
+        unsigned groups = n >= 16384 ? 128 : (unsigned)n / 128;
+        n -= 128 * groups;
+        do {
+#pragma clang loop unroll(full)
+            for (unsigned j = 0; j < 4; ++j) {
+                block32 v;
+                __builtin_memcpy(&v,p+32*j,32);
+                a[j] -= (counts)(v == (char)key);
+            }
+            p += 128;
+        } while (--groups);
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < 4; ++j)
+            total += (sums)__builtin_ia32_psadbw256((block32)a[j], (block32){0});
+    }
+    for (; n >= 32; p += 32, n -= 32) {
+        block32 v;
+        __builtin_memcpy(&v,p,32);
+        total += (sums)__builtin_ia32_psadbw256((block32)((counts)(v == (char)key) & 1), (block32){0});
+    }
+    uint64_t result = total[0]+total[1]+total[2]+total[3];
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+    for (uint64_t i = 0; i < n; ++i) result += p[i] == key;
+    return result;
+}
+#endif
 static uint64_t l_count_u8(const uint8_t *p, uint64_t n, uint8_t key) {
-#ifdef L_DISPATCH
-    if(n>=1024 && L_HAS_AVX2())return l_scan256(p,n,key,1);
+#ifdef L_HOST_AVX2
+    if (n >= 128 && avx2()) return l_count256(p,n,key);
+#elif defined(L_DISPATCH)
+    if(n>=1024 && IsProcessorFeaturePresent(40))return l_scan256(p,n,key,1);
 #endif
     uint64_t result = 0;
 #if defined(L_WIDTH) && defined(__POPCNT__)
