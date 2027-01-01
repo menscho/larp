@@ -94,6 +94,7 @@
     ],
     "std/http": [
       "(http_listen WEB ADDRESS U16_PORT) -> bool. WEB is (buf web Http N) for N - 2 connections",
+      "(http_serve WEB SOCKET) -> bool. The same at a socket of net_listen, which parts of (parallel ...) can share, each with its own WEB and IN",
       "(http_port WEB) -> i64",
       "(http_next WEB IN) -> HttpRequest with the u64 fields start, body, end in IN, (buf in u8 N * LARGEST_REQUEST)",
       "(http_reply WEB U64_STATUS TYPE DATA) -> bool, answers the last request once",

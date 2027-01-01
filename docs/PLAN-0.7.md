@@ -70,7 +70,7 @@ State, Windows x64 only, `(syscall ...)` is still missing:
 - HTTPS for clients comes from WinHTTP. Write no TLS of our own. Servers stand behind a proxy.
 - Done when: 64 connections that send broken, slow and oversized requests neither stop nor grow the server, every module has tests against the real system, a server builds in 30 ms and has 10 KB at most, `std` adds 60 KB at most.
 
-State on `w/extern`, Windows x64 only except for `std/json` and dates: everything in the table is there but `std/process`. The old built-ins are not rebuilt on it yet.
+State, Windows x64 only except for `std/json` and dates: everything in the table is there but `std/process`. The old built-ins are not rebuilt on it yet.
 
 - 64 hostile connections (random bytes, one byte at a time, no reading, half requests, oversized bodies, resets) for 40 seconds: none of 1,902 honest requests was lost, the slowest took 6 ms, and the peak of the working set stayed at 6.2 MiB. With 150 silent clients on 64 places a new one waited 6 seconds.
 - A server builds in 28 ms (median of 15).
@@ -88,7 +88,7 @@ The server of `std/http` against a small one in Rust with a thread per connectio
 | 8 | 47,300 | 61,900 | 77,600 | 248,100 |
 | 64 | 47,000 | 61,800 | 78,300 | 251,400 |
 
-Larp loses with one connection, and in requests per second with many, because it uses one thread. Step 3 is for that. The programs have 17,408 and 143,872 bytes.
+Larp loses with one connection, and in requests per second with many, because this server uses one thread. Step 3 changes that. The programs have 17,408 and 143,872 bytes.
 
 ## 3. Threads that share nothing
 
@@ -98,6 +98,21 @@ Larp loses with one connection, and in requests per second with many, because it
 - The global results in `host_more`, the output buffer and the commit handler for growing memory need one instance per thread. Variants for workers exist for two of the services.
 - This replaces `parallel_sum` and its limits.
 - Done when: the server with one poll loop per core reaches the requests per second of the Rust server at 64 connections, 6 cores give at least 4.5 times the speed for a sum over a view, and random programs give the same output with 1 and 8 threads.
+
+State, Windows x64 only: done as `(parallel n f view arg ...)`, which splits a view, gives the function its part and returns when all are done. `parallel_sum` uses the same way and lost its limits. There is no `spawn`, because nothing in the target programs needs it yet. Linux has no threads, so the parts run in order there, as in the evaluator.
+
+- A search over numbers (Collatz) is 5.6 times as fast with 6 parts and 7.9 times with 12. A sum over 160 MB is 2.2 times as fast, because memory limits it. A call costs about 10 microseconds after the first.
+- Random programs give the same output in the evaluator, which runs the parts in order, and with threads.
+- The server with `http_serve` and six parts against the same server in Rust as above. The client is written in Larp too and needs less time than the one in Python used above, so compare within this table only. Middle of three runs:
+
+| Connections | Larp cycles per request | Rust | Larp requests per second | Rust | Larp memory | Rust |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 48,900 | 41,800 | 45,800 | 49,400 | 11.1 MiB | 5.0 MiB |
+| 8 | 64,000 | 60,200 | 245,000 | 229,200 | 11.2 MiB | 5.6 MiB |
+| 64 | 51,100 | 57,800 | 370,600 | 288,800 | 10.8 MiB | 9.7 MiB |
+| 512 | 53,800 | 63,600 | 262,200 | 181,600 | 11.3 MiB | 46.5 MiB |
+
+Larp still loses with one connection, and needs more cycles with 8. Each part keeps 1 MiB for its requests.
 
 ## 4. All of it in the plain form
 

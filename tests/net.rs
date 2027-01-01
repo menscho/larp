@@ -356,3 +356,62 @@ fn slow_and_silent_clients_make_room() {
     }
     assert_eq!(server.ask(&[b"GET /a HTTP/1.1\r\n\r\n"]), ok("/a|||"));
 }
+
+/// Each thread has two places, so six open connections need all three.
+#[test]
+fn threads_share_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("web.exe");
+    let src = r#"(import "std/http")
+(import "std/net")
+(fn serve ((web (rw Http)) (door i64) (at u64)) void
+  (buf in u8 4096)
+  (list out u8)
+  (assert (http_serve web door))
+  (while true
+    (let r (http_next web in))
+    (clear out)
+    (append out at " " (slice in (field r body) (field r end)))
+    (let _ (http_reply web 200 "" out))))
+(buf web Http 12)
+(assert (not (http_serve web -1)))
+(assert (not (http_serve (slice web 0 2) 5)))
+(let door (net_listen "127.0.0.1" 0))
+(print (net_port door))
+(flush)
+(parallel 3 serve web door)"#;
+    larp(&["build", "-", "-o", exe.to_str().unwrap()], src);
+    let mut program = Command::new(exe).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(program.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    let server = Server {
+        program,
+        port,
+        _dir: dir,
+    };
+    let mut all: Vec<_> = (0..6).map(|_| server.connect()).collect();
+    let mut parts = [0; 3];
+    for round in 0..20 {
+        for (i, s) in all.iter_mut().enumerate() {
+            let body = format!("{round}-{i}");
+            let n = body.len();
+            write!(s, "POST / HTTP/1.1\r\nContent-Length: {n}\r\n\r\n{body}").unwrap();
+        }
+        for (i, s) in all.iter_mut().enumerate() {
+            let mut got = [0; 200];
+            let n = s.read(&mut got).unwrap();
+            let text = std::str::from_utf8(&got[..n]).unwrap();
+            let (at, body) = text
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1
+                .split_once(' ')
+                .unwrap();
+            assert_eq!(body, format!("{round}-{i}"));
+            parts[at.parse::<usize>().unwrap() / 4] += 1;
+        }
+    }
+    assert_eq!(parts, [40; 3]);
+}

@@ -21,12 +21,18 @@
 (fn _http_now () u32
   (u32 (& (/ (_http_clock) 1000) 255)))
 
-(fn http_listen ((web (rw Http)) (host (ro u8)) (port u16)) bool
-  (if (or (< (len web) 3) (> (len web) 32767)) (return false))
-  (let door (net_listen host port))
-  (if (== door -1) (return false))
+; Serve at a socket of net_listen. Several threads can share one, each with
+; its own entries.
+(fn http_serve ((web (rw Http)) (door i64)) bool
+  (if (or (== door -1) (< (len web) 3) (> (len web) 32767)) (return false))
   (put web 0 (new Http 0 0 1 2))
-  (put web 1 (new Http door 256 0 0))
+  (put web 1 (new Http door 768 0 0))
+  true)
+
+(fn http_listen ((web (rw Http)) (host (ro u8)) (port u16)) bool
+  (let door (net_listen host port))
+  (if (not (http_serve web door)) (do (let _ (net_close door)) (return false)))
+  (put web 1 _wants 256)
   true)
 
 (fn http_port ((web (ro Http))) i64
@@ -198,7 +204,9 @@
     (let s (net_accept (get web 1 _socket) 0))
     (if (== s -1) (break))
     (put web n (new Http s 256 0 (_http_now)))
-    (+= n 1))
+    (+= n 1)
+    ; One at a time, so that threads that share the door get equally many.
+    (if (!= (get web 1 _wants) 256) (break)))
   (put web 0 _state (u32 n)))
 
 ; Go on after the answer to a request. Returns where the search continues.

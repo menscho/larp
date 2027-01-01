@@ -479,6 +479,7 @@ One thread serves many connections. The program provides the memory: two entries
 | Form | Meaning |
 | --- | --- |
 | `(http_listen web host port)` | Start, with host and port as for `net_listen`. `web` has 3 to 32,767 entries |
+| `(http_serve web s)` | Start at a socket of `net_listen`, which several threads can share |
 | `(http_port web)` | The port as `i64` |
 | `(http_next web in)` | Wait for the next whole request. The head is `(slice in start body)` of the result and the body `(slice in body end)`. Both are valid until the next call |
 | `(http_reply web status type data)` | Answer the last request, once. The type is that of the data, or `""` |
@@ -487,6 +488,21 @@ One thread serves many connections. The program provides the memory: two entries
 | `(http_field text name dst)` | Copy and decode a field of a form, or of the part of a target after `?`. Returns the length as `i64`, or -1 if it is missing, invalid or too long |
 
 Connections stay open for further requests. Both replies return `false` if the client does not take the answer or there is nothing to answer, which a server can ignore. A request without an answer closes its connection. The module refuses invalid requests itself with 400, 411 for a chunked body, 413 and 431 for too many bytes, and 505. A request has 60 seconds to arrive. When every entry is in use, connections that have waited for more than two seconds make room for new ones. Data from a client never belongs into a type or a header line, because it could contain line breaks. There is no TLS, so put a proxy in front of a public server.
+
+To use several cores, give each part of a `parallel` its own entries and bytes:
+
+```larp
+(import "std/http")
+(import "std/net")
+(fn serve ((web (rw Http)) (door i64) (at u64)) void
+  (buf in u8 1081344)
+  (assert (http_serve web door))
+  (while true
+    (let r (http_next web in))
+    (let _ (http_reply web 200 "text/plain" (word (slice in (field r start) (field r body)) 1)))))
+(buf web Http 396)
+(parallel 6 serve web (net_listen "127.0.0.1" 8080))
+```
 
 `(http_fetch method url headers data ms xs)` is the other side. It sends a request to an `http` or `https` address, appends the body of the answer to a `u8` list and returns the status as `i64`, or -1 without a valid answer.
 
