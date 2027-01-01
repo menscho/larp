@@ -943,6 +943,19 @@ fn standard_import_from_stdin_and_serve() {
 }
 
 #[test]
+fn modules_keep_their_declarations_to_themselves() {
+    rejects(r#"(import "std/file") (print (_file_error))"#, "E_FN");
+    rejects(
+        r#"(import "std/time") (print (parallel_sum _time_sleep 0 4))"#,
+        "E_FN",
+    );
+    let src = r#"(import "std/file") (let _ (file_remove "x"))"#;
+    let out = larp(&["check", "-", "--json"], src.as_bytes());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["functions"][0]["effects"], json!(["fs"]), "{v}");
+}
+
+#[test]
 fn standard_import_from_a_local_module() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.larp");

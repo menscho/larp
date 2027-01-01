@@ -70,6 +70,64 @@ fn files_and_directories() {
 }
 
 #[test]
+fn the_file_module() {
+    run(
+        r#"(import "std/file")
+        (let path "d\u03bb/\u00fc.txt")
+        (list names u8)
+        (append names "has:")
+        (assert (dir_create "d\u03bb"))
+        (assert (dir_read_all "d\u03bb" names))
+        (assert (== (file_open path "r") -1))
+        (assert (== (file_open path "x") -1))
+        (assert (== (file_open "" "w") -1))
+        (assert (== (file_open "a\u0000b" "w") -1))
+        (let h (file_open path "rw"))
+        (assert (file_write_all h "hello"))
+        (assert (== (file_size h) 5))
+        (assert (not (file_seek h -1)))
+        (assert (file_seek h 1))
+        (assert (file_write_all h "A"))
+        (assert (file_seek h 0))
+        (buf b u8 8)
+        (assert (== (file_read_into h (slice b 2 7)) 5))
+        (assert (== (file_read_into h b) 0))
+        (assert (file_close h))
+        (print (slice b 2 7))
+        (let a (file_open path "a"))
+        (let second (file_open path "a"))
+        (assert (and (file_write_all a "!") (file_write_all second "?") (== (file_size a) 7)))
+        (assert (and (file_close a) (file_close second)))
+        (assert (not (file_close -1)))
+        (assert (file_write "d\u03bb/new" "old"))
+        (assert (file_rename path "d\u03bb/new"))
+        (assert (dir_create "d\u03bb/in"))
+        (assert (dir_read_all "d\u03bb" names))
+        (write names)
+        (list all u8)
+        (append all "was:")
+        (assert (not (file_read_all path all)))
+        (assert (not (file_read_all "d\u03bb" all)))
+        (assert (file_read_all "d\u03bb/new" all))
+        (print all)
+        (let w (file_open "d\u03bb/new" "w"))
+        (assert (== (file_size w) 0))
+        (assert (== (file_read_into w b) -1))
+        (buf block u8 133000)
+        (put block 132999 42)
+        (assert (file_write_all w block))
+        (assert (file_close w))
+        (clear all)
+        (assert (file_read_all "d\u03bb/new" all))
+        (print (len all) " " (get all 132999))
+        (assert (file_remove "d\u03bb/new"))
+        (assert (not (file_remove "d\u03bb/new")))
+        (assert (not (dir_read_all path names)))"#,
+        b"hAllo\nhas:in/\nnew\nwas:hAllo!?\n133000 42\n",
+    );
+}
+
+#[test]
 fn json_bytes() {
     run(
         include_str!("../examples/json.larp"),

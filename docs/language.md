@@ -352,7 +352,11 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. They work on Windows only so far.
+
+A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
+
+### Time
 
 ```larp
 (import "std/time")
@@ -365,7 +369,35 @@ A program can use modules that come with the compiler. They are written in Larp,
 - `(time_ns)` reads a clock in nanoseconds that never goes back, as `i64`. Only the difference of two readings means something.
 - `(time_sleep ms)` waits for at least so many milliseconds, given as `u32`.
 
-All three have the effect `time`. A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`, or forge a handle.
+All three have the effect `time`.
+
+### Files
+
+```larp
+(import "std/file")
+(let log (file_open "log.txt" "a"))
+(if (== log -1) (exit 1))
+(assert (file_write_all log "started\n"))
+(assert (file_close log))
+(list text u8)
+(assert (file_read_all "log.txt" text))
+(write text)
+```
+
+| Form | Meaning |
+| --- | --- |
+| `(file_open path mode)` | A handle as `i64`, or -1. The mode `"r"` reads, `"w"` writes an empty or emptied file, `"a"` adds to the end, `"rw"` reads and writes. All but `"r"` create the file |
+| `(file_read_into h dst)` | Read the next bytes. Returns how many as `i64`, 0 at the end, -1 on failure |
+| `(file_write_all h data)` | Write everything, or return `false` |
+| `(file_seek h at)` | Continue at this byte, counted from the start as `i64` |
+| `(file_size h)` | The length in bytes as `i64`, or -1 |
+| `(file_close h)` | Close the handle. Its number can then stand for another file |
+| `(file_read_all path xs)` | Append a whole file to a `u8` list. On failure the list keeps its length |
+| `(file_remove path)` | Remove a file |
+| `(file_rename from to)` | Rename a file and replace an existing one in one step |
+| `(dir_read_all path xs)` | Append the names in a folder to a `u8` list, one per line, those of folders with a `/` at the end |
+
+Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
 
 ### Functions of the system
 

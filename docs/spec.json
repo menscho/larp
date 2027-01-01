@@ -64,6 +64,18 @@
       "(time_ms) -> i64, milliseconds since 1970 in UTC",
       "(time_ns) -> i64, nanoseconds of a clock that never goes back, for differences",
       "(time_sleep U32_MILLISECONDS) -> void"
+    ],
+    "std/file": [
+      "(file_open PATH MODE) -> i64 handle or -1. MODE \"r\", \"w\" empties, \"a\" appends, \"rw\". All but \"r\" create",
+      "(file_read_into HANDLE DEST) -> i64 bytes, 0 at the end, -1 on failure",
+      "(file_write_all HANDLE DATA) -> bool",
+      "(file_seek HANDLE I64_FROM_START) -> bool",
+      "(file_size HANDLE) -> i64 or -1",
+      "(file_close HANDLE) -> bool",
+      "(file_read_all PATH U8_LIST) -> bool, appends the whole file or nothing",
+      "(file_remove PATH) -> bool",
+      "(file_rename FROM TO) -> bool, replaces TO in one step",
+      "(dir_read_all PATH U8_LIST) -> bool, appends one name per line, folders end with /"
     ]
   },
   "forms": {

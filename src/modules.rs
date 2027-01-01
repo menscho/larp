@@ -14,6 +14,7 @@ use std::{
 /// The built-in library, in the order in which modules may use each other.
 const LIBRARY: &[(&str, &str)] = &[
     ("std/time", include_str!("../std/time.larp")),
+    ("std/file", include_str!("../std/file.larp")),
     #[cfg(test)]
     ("std/handle", tests::HANDLE),
 ];
