@@ -21,3 +21,7 @@ False
 50 False True 150
 3 -1 -1 0
 1.5372286728091295e+18 3002399751580331.0 -3.5
+item 2
+item 2
+item 3
+True False

@@ -47,3 +47,7 @@ for i in range(150):
 print(len(e), '149' in e, '150' in e, list(e)[0])
 print('abc'.find('', 3), 'abc'.find('', 4), 'abc'.find('a', 9), 'abc'.count('', 5))
 print(4611686018427388159 / len([1, 2, 3]), 9007199254740993 / 3, -7 / 2)
+def noisy(x):
+    print('item', x)
+    return x
+print(1 in [1, noisy(2)], 2 not in (noisy(2), noisy(3)))

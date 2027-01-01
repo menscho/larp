@@ -1011,11 +1011,17 @@ impl<'a> Plain<'a> {
         if let Ok(("tuple" | "list" | "set", items)) = n.call()
             && !items.iter().any(|n| matches!(n.call(), Ok(("*", [_]))))
         {
+            // All items come first, as one of them can fail.
+            let mut all = Vec::new();
+            for (i, x) in items.iter().enumerate() {
+                let x = self.expr(x)?;
+                let later = items[i + 1..].iter();
+                all.push(later.fold(x, |x, n| self.keep_over(&x, n)));
+            }
             let d = self.b.reg(Ty::Bool);
             let end = self.b.label();
             self.b.set(d, Src::K(1));
-            for x in items {
-                let x = self.expr(x)?;
+            for x in all {
                 let t = self.equal(v, &x, at)?;
                 self.b.branch(t.0, t.1, t.2, t.3, true, end);
             }
