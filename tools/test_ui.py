@@ -99,6 +99,7 @@ def exercise(path, name):
             assert post(item(h, idx), 0x00F5, 0, 0)  # BM_CLICK
         if name == "counter":
             assert get(101) == "0"
+            assert post(h, 0x8001, 0, 0)  # unrelated WM_APP+1
             for i in range(1, 6):
                 click(102)
                 wait(lambda: get(101) == str(i))
