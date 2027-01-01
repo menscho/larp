@@ -96,71 +96,6 @@ fn condition(ops: &mut [Op], i: usize, incoming: &mut [usize], uses: &[usize], k
     keep[end..=end + 1].fill(false);
 }
 
-// A chain of early Boolean returns feeding one test. Each jump into
-// the test must come from the chain, so the result is never live after it.
-fn returns(
-    ops: &mut [Op],
-    i: usize,
-    incoming: &mut [usize],
-    uses: &[usize],
-    keep: &mut [bool],
-) -> bool {
-    let Op::Jump { to: end } = ops[i + 2] else {
-        return false;
-    };
-    let end = end as usize;
-    let Op::Branch {
-        op: Ne,
-        ty: Ty::Bool,
-        a: R(d),
-        b: K(0),
-        when,
-        to,
-    } = ops[end]
-    else {
-        return false;
-    };
-    if end != i + 3 * incoming[end] + 1
-        || to as usize <= end
-        || uses.get(d as usize) != Some(&1)
-        || !matches!(ops[end-1],Op::Set{d:r,s:K(0|1)} if r==d)
-    {
-        return false;
-    }
-    for k in (i..end - 1).step_by(3) {
-        if incoming[k + 1..=k + 3] != [0, 0, 1]
-            || !matches!(ops[k],Op::Branch{to,..} if to as usize==k+3)
-            || !matches!(ops[k+1],Op::Set{d:r,s:K(0|1)} if r==d)
-            || !matches!(ops[k+2],Op::Jump{to} if to as usize==end)
-        {
-            return false;
-        }
-    }
-    let dest = |v| if (v == 1) == when { to } else { end as u32 + 1 };
-    for k in (i..end - 1).step_by(3) {
-        let Op::Set { s: K(v), .. } = ops[k + 1] else {
-            unreachable!()
-        };
-        let Op::Branch { when, to, .. } = &mut ops[k] else {
-            unreachable!()
-        };
-        *when = !*when;
-        *to = dest(v);
-        incoming[*to as usize] += 1;
-        keep[k + 1..=k + 2].fill(false);
-    }
-    let Op::Set { s: K(v), .. } = ops[end - 1] else {
-        unreachable!()
-    };
-    keep[end - 1] = false;
-    if dest(v) == to {
-        ops[end] = Op::Jump { to };
-    } else {
-        keep[end] = false;
-    }
-    true
-}
-
 pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses: &[usize]) {
     let mut incoming = vec![0; ops.len()];
     for op in &mut *ops {
@@ -200,9 +135,6 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
                 to,
             };
             keep[i + 1] = false;
-            continue;
-        }
-        if t == i + 3 && returns(ops, i, &mut incoming, uses, &mut keep) {
             continue;
         }
         if t == i + 3
@@ -291,51 +223,6 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn early_returns_branch_to_the_callers_two_exits() {
-        let cmp = |to| Op::Branch {
-            op: Eq,
-            ty: U64,
-            a: R(0),
-            b: K(to as u64),
-            when: false,
-            to,
-        };
-        let value = |v| Op::Set { d: 1, s: K(v) };
-        for when in [false, true] {
-            let mut ops = vec![
-                cmp(3),
-                value(1),
-                Op::Jump { to: 7 },
-                cmp(6),
-                value(0),
-                Op::Jump { to: 7 },
-                value(1),
-                Op::Branch {
-                    op: Ne,
-                    ty: Ty::Bool,
-                    a: R(1),
-                    b: K(0),
-                    when,
-                    to: 9,
-                },
-                Op::Exit { v: K(0) },
-                Op::Exit { v: K(1) },
-            ];
-            let mut shared = ops.clone();
-            shared.push(cmp(7));
-            select(&mut shared, &mut vec![U64, Ty::Bool], &[false; 11], &[3, 1]);
-            assert!(matches!(shared[1], Op::Set { .. }));
-            select(&mut ops, &mut vec![U64, Ty::Bool], &[false; 10], &[2, 1]);
-            let fall = if when { 3 } else { 2 };
-            assert!(matches!(ops[0], Op::Branch { when:true, to, .. } if to==fall+u32::from(when)));
-            assert!(
-                matches!(ops[1], Op::Branch { when:true, to, .. } if to==fall+u32::from(!when))
-            );
-            assert!(matches!(ops[fall as usize], Op::Exit { v: K(0) }));
-        }
-    }
-
     #[test]
     fn inline_range_branches_without_a_boolean() {
         for when in [false, true] {
