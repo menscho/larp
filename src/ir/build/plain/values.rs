@@ -597,6 +597,19 @@ impl<'a> Plain<'a> {
         if order && (self.edge(a) || self.edge(b)) {
             self.widen();
         }
+        if let Ok(("call", [f, x])) = a.call()
+            && f.is("type")
+            && self.callee("type").is_none()
+        {
+            let v = self.expr(x)?;
+            let kinds = match b.call() {
+                Ok(("tuple" | "list" | "set", all)) => all,
+                _ => std::slice::from_ref(b),
+            };
+            let r = self.is_type(&v, kinds, true);
+            let same = matches!(op, "==" | "is" | "in");
+            return Ok((if same { Bin::Ne } else { Bin::Eq }, Ty::Bool, r, Src::K(0)));
+        }
         match op {
             "in" | "not_in" => {
                 let v = self.expr(a)?;
@@ -737,13 +750,9 @@ impl<'a> Plain<'a> {
             (T::Mix(_), _) | (_, T::Mix(_)) => {
                 let want = Some(T::Int);
                 let r = self.pairs(&a, &b, want, at, &mut |p, x, y| {
-                    let mut f = |p: &mut Self, x: &Value, y: &Value| {
+                    p.ordered(x, y, want, at, &mut |p, x, y| {
                         Ok(Value::new(T::Int, &[p.order(x, y, at)?]))
-                    };
-                    if p.numeric(x.t) && p.numeric(y.t) {
-                        return p.numbers(x, y, want, at, &mut f);
-                    }
-                    f(p, x, y)
+                    })
                 })?;
                 r.p[0]
             }
@@ -783,10 +792,13 @@ impl<'a> Plain<'a> {
                 self.b.bin(Bin::Sub, I64, more, less)
             }
             _ => {
-                let text = format!("{} and {} have no order", self.show(a.t), self.show(b.t));
-                return Err(at.err("E_TYPE", text));
+                return self.no_order(&a, &b, at);
             }
         })
+    }
+    pub fn no_order<X>(&self, a: &Value, b: &Value, at: Span) -> Result<X> {
+        let text = format!("{} and {} have no order", self.show(a.t), self.show(b.t));
+        Err(at.err("E_TYPE", text))
     }
     pub fn equal(&mut self, a: &Value, b: &Value, at: Span) -> Result<Test> {
         use T::*;
@@ -874,11 +886,8 @@ impl<'a> Plain<'a> {
                 self.b.mark(end);
                 (Bin::Ne, Ty::Bool, Src::R(d), zero)
             }
-            // Values of different kinds are never equal. That is rarely meant.
-            (x, y) => {
-                let text = format!("{} and {} are never equal", self.show(x), self.show(y));
-                return Err(at.err("E_TYPE", text));
-            }
+            // Values of different kinds are never equal.
+            _ => Self::never(),
         })
     }
     /// The tag and the inside of a value that may be None.
@@ -932,7 +941,7 @@ impl<'a> Plain<'a> {
             (a, b) if a == b => (v.clone(), yes),
             // Nothing ever has this type.
             (Any, _) | (_, Any) => (self.zero(to), Src::K(0)),
-            (None, Opt(_)) | (Bool, Int | Nat | Float) | (Int | Nat, Float) => {
+            (None, Opt(_)) | (Bool, Int | Nat | Float) | (Int | Nat | Wide, Float) => {
                 (self.coerce(v, to, at), yes)
             }
             (Int | Nat | Bool, Wide) => (self.coerce(v, to, at), yes),
@@ -940,6 +949,11 @@ impl<'a> Plain<'a> {
                 let sign = self.b.bin(Bin::Shr, I64, v.p[0], Src::K(63));
                 let ok = self.b.bin(Bin::Eq, I64, v.p[1], sign);
                 (Value::new(Int, &v.p[..1]), ok)
+            }
+            (Wide, Nat | Bool) => {
+                let (v, ok) = self.fit(v, Int, at)?;
+                let (v, good) = self.fit(&v, to, at)?;
+                (v, and(self, ok, good))
             }
             (Int, Nat) | (Nat, Int) => {
                 let ok = self.b.bin(Bin::Ge, I64, v.p[0], Src::K(0));
@@ -950,7 +964,7 @@ impl<'a> Plain<'a> {
                 let bit = self.b.bin(Bin::And, U64, v.p[0], Src::K(1));
                 (Value::new(Bool, &[bit]), ok)
             }
-            (Float, Int | Bool) => {
+            (Float, Int | Bool | Nat | Wide) => {
                 let (d, ok) = (self.b.reg(I64), self.b.reg(Ty::Bool));
                 let end = self.b.label();
                 let edge = |x: f64| Src::K(x.to_bits());
@@ -1022,6 +1036,7 @@ impl<'a> Plain<'a> {
             return Ok(Src::K(u64::MAX));
         };
         let k = self.of(k);
+        self.hashable(v.t, at)?;
         if v.t == T::Any || k == T::Any {
             return Ok(Src::K(u64::MAX));
         }
@@ -1042,6 +1057,15 @@ impl<'a> Plain<'a> {
         self.b.set(d, e.p[0]);
         self.b.mark(end);
         Ok(Src::R(d))
+    }
+    /// Only what cannot change is a key.
+    fn hashable(&self, t: T, at: Span) -> Result<()> {
+        match t {
+            T::List(_) | T::Set(_) | T::Dict(..) => {
+                self.wrong(at, "a key that cannot change, use tuple(...)", t)
+            }
+            _ => Ok(()),
+        }
     }
     /// Whether a value can be in a container of `t`.
     pub fn kin(&self, a: T, b: T) -> bool {
@@ -1067,6 +1091,9 @@ impl<'a> Plain<'a> {
         if let Ok(("tuple" | "list" | "set", items)) = n.call()
             && !items.iter().any(|n| matches!(n.call(), Ok(("*", [_]))))
         {
+            if n.call()?.0 == "set" {
+                self.hashable(v.t, at)?;
+            }
             // All items come first, as one of them can fail.
             let mut all = Vec::new();
             for (i, x) in items.iter().enumerate() {
@@ -1131,9 +1158,11 @@ impl<'a> Plain<'a> {
             return self.wrong(at, "something that contains values", c.t);
         };
         let k = self.of(k);
+        if !matches!(c.t, T::List(_)) {
+            self.hashable(v.t, at)?;
+        }
         if !self.kin(v.t, k) {
-            let text = format!("{} is never in {}", self.show(v.t), self.show(c.t));
-            return Err(at.err("E_TYPE", text));
+            return Ok(Self::never());
         }
         let e = match c.t {
             T::List(_) => self.lib("_index_of", &[c, v.clone(), Self::int(0)], at)?.p[0],
@@ -2261,6 +2290,29 @@ impl<'a> Plain<'a> {
     }
 
     // Annotations.
+    /// Whether a value has one of some types. Only an exact test tells a bool
+    /// from an int.
+    pub fn is_type(&mut self, v: &Value, names: &'a [Node<'a>], exact: bool) -> Src {
+        let (tag, v) = self.opened(v);
+        let (mut same, mut kinds) = (false, 0);
+        for t in names {
+            let want = self.annotation(t);
+            same |= t.is("tuple") && matches!(v.t, T::Tuple(_) | T::Row(_));
+            same |= match (want, v.t) {
+                (T::List(a), T::List(b)) => self.queue(a) == self.queue(b),
+                (a, b) => std::mem::discriminant(&a) == std::mem::discriminant(&b),
+            };
+            kinds |= self.mask(want);
+            if want == T::Int && !exact {
+                kinds |= mix::BOOL;
+            }
+        }
+        let r = match same {
+            true => Src::K(1),
+            false => self.is_kind(&v, kinds),
+        };
+        self.b.bin(Bin::And, Ty::Bool, tag, r)
+    }
     /// The type that an annotation names. What it leaves open stays open.
     pub fn annotation(&mut self, n: &'a Node<'a>) -> T {
         if let Ok(s) = n.atom() {
@@ -2272,7 +2324,12 @@ impl<'a> Plain<'a> {
                 "str" => T::Str,
                 "bytes" => T::Bytes,
                 "None" => T::None,
-                "list" | "List" | "deque" | "bytearray" => T::List(self.cell_at(n, "")),
+                "deque" => {
+                    let c = self.cell_at(n, "");
+                    self.queues.insert(c);
+                    T::List(c)
+                }
+                "list" | "List" | "bytearray" => T::List(self.cell_at(n, "")),
                 "set" | "Set" => T::Set(self.cell_at(n, "")),
                 "dict" | "Dict" | "defaultdict" | "Counter" => {
                     let kind = u8::from(s == "defaultdict") + 2 * u8::from(s == "Counter");

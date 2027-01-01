@@ -350,8 +350,12 @@ impl<'a> Plain<'a> {
             args: out.into(),
             d: d.clone().into(),
         });
-        if !self.insts[i].library {
-            if self.handler().is_some() && self.caught.insert(i) {
+        let raises = self.throws.contains(&i);
+        if raises {
+            self.can_raise();
+        }
+        if raises || !self.insts[i].library {
+            if (raises || self.handler().is_some()) && self.caught.insert(i) {
                 self.changed = true;
             }
             if self.caught.contains(&i) {
@@ -360,7 +364,17 @@ impl<'a> Plain<'a> {
                     Some(to) => to,
                     None => *self.lost.get_or_insert_with(|| self.b.label()),
                 };
-                self.b.branch(Bin::Ne, U64, e, Src::K(0), true, to);
+                if raises && !self.library_code() {
+                    // The place in the library says nothing.
+                    let fine = self.b.label();
+                    self.b.branch(Bin::Eq, U64, e, Src::K(0), true, fine);
+                    let trap = self.b.trap("R_TYPE", at.start);
+                    self.set_trap(trap);
+                    self.b.jump(to);
+                    self.b.mark(fine);
+                } else {
+                    self.b.branch(Bin::Ne, U64, e, Src::K(0), true, to);
+                }
             }
         }
         if t == T::None && self.of(self.insts[i].ret) == T::Any {
@@ -521,7 +535,6 @@ impl<'a> Plain<'a> {
         let number = matches!(v.t, T::Int | T::Nat | T::Wide | T::Bool | T::Any);
         let text = matches!(v.t, T::Str | T::Bytes);
         match name {
-            "str" if v.t == T::Bytes => Ok(Value::new(T::Str, &v.p)),
             "str" => self.text(v, at),
             "repr" | "ascii" => self.repr(v, at),
             "int" if matches!(v.t, T::Nat | T::Wide) => Ok(v.clone()),
@@ -686,6 +699,9 @@ impl<'a> Plain<'a> {
             }
             "list" | "collections.deque" => {
                 let list = self.list_of(v, at)?;
+                if matches!(list.t, T::List(c) if self.queue(c)) != (name != "list") {
+                    return Err(at.err("E_PLAIN", format!("call {name} with its value here")));
+                }
                 let len = self.length(&list);
                 self.part_of(&list, Src::K(0), len, at)
             }
@@ -898,6 +914,7 @@ impl<'a> Plain<'a> {
         args: &'a [Node<'a>],
         n: &'a Node<'a>,
     ) -> Result<Value> {
+        self.ready(f);
         if let Ok(name) = f.atom() {
             if self.library_code() {
                 return self.intrinsic(name, args, n);
@@ -975,12 +992,21 @@ impl<'a> Plain<'a> {
             }
             ("list" | "collections.deque", []) => {
                 let c = self.cell_at(n, "");
+                if name != "list" {
+                    self.queues.insert(c);
+                }
                 Ok(self.empty(T::List(c), 0))
             }
             ("collections.deque", _) if all.len() > 1 || !named.is_empty() => {
                 self.plain(n, "deque has no maxlen here")
             }
-            ("list" | "collections.deque", [x]) => self.collect(x),
+            ("list" | "collections.deque", [x]) => {
+                let v = self.collect(x)?;
+                if let ("collections.deque", T::List(c)) = (name, v.t) {
+                    self.queues.insert(c);
+                }
+                Ok(v)
+            }
             ("tuple", []) => Ok(self.pack(n, &[])),
             ("tuple", [x]) => {
                 let v = match x.call() {
@@ -1114,22 +1140,7 @@ impl<'a> Plain<'a> {
                     Ok(("tuple", all)) => all,
                     _ => std::slice::from_ref(*t),
                 };
-                let (tag, v) = self.opened(&v);
-                let (mut r, mut kinds) = (false, 0);
-                for t in names {
-                    let want = self.annotation(t);
-                    r |= std::mem::discriminant(&want) == std::mem::discriminant(&v.t);
-                    kinds |= self.mask(want);
-                    if want == T::Int {
-                        kinds |= mix::BOOL;
-                    }
-                }
-                let r = if r {
-                    Src::K(1)
-                } else {
-                    self.is_kind(&v, kinds)
-                };
-                let r = self.b.bin(Bin::And, Ty::Bool, tag, r);
+                let r = self.is_type(&v, names, false);
                 Ok(Value::new(T::Bool, &[r]))
             }
             ("format", [x, spec]) => {
@@ -1513,6 +1524,7 @@ impl<'a> Plain<'a> {
     // Input.
     /// Load the input, and tell whether its lines are str or bytes.
     pub fn stream(&mut self, f: &'a Node<'a>, args: &'a [Node<'a>]) -> T {
+        self.ready(f);
         let path = self.path(f).unwrap_or_default();
         let mode = args
             .get(1)
@@ -1579,6 +1591,7 @@ impl<'a> Plain<'a> {
     }
     /// A constant or list of a module.
     pub fn member(&mut self, m: &'a Node<'a>, name: &'a str, n: &'a Node<'a>) -> Result<Value> {
+        self.ready(m);
         let Some(m) = self.path(m) else {
             return self.plain(n, "objects have only methods, call them with ()");
         };
@@ -1934,8 +1947,23 @@ impl<'a> Plain<'a> {
                     _ => self.lib("_pad", &[s, w, fill, Self::int(62)], at)?,
                 }
             }
-            ("encode", _) if v.t == T::Str => Value::new(T::Bytes, &v.p),
-            ("decode", _) if v.t == T::Bytes => Value::new(T::Str, &v.p),
+            ("encode" | "decode", _) if (v.t == T::Str) == (name == "encode") => {
+                let code = args.first().copied().or_else(|| take(named, "encoding"));
+                let code = match code.map(|n| &n.form) {
+                    None => "utf8".to_owned(),
+                    Some(Form::Text(s)) => s.to_lowercase().replace(['-', '_'], ""),
+                    _ => return self.plain(n, "the encoding must be a literal"),
+                };
+                match code.as_str() {
+                    "utf8" => {}
+                    "ascii" | "latin1" | "iso88591" => {
+                        let fine = self.lib("_ascii", &[s], at)?;
+                        self.check(Bin::Ne, Ty::Bool, fine.p[0], Src::K(0), "R_VALUE", at);
+                    }
+                    _ => return self.plain(n, "the encodings are utf-8 and ascii"),
+                }
+                Value::new(if name == "encode" { T::Bytes } else { T::Str }, &v.p)
+            }
             ("isascii", []) => self.lib("_ascii", &[s], at)?,
             _ => return Ok(None),
         };

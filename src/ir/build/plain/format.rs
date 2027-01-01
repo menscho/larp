@@ -87,8 +87,12 @@ impl<'a> Plain<'a> {
                 let quoted = Value::new(T::Str, &v.p);
                 self.lib("_quote", &[quoted, calls::flag(v.t == T::Bytes)], at)
             }
-            T::List(_) => {
-                let (a, b) = (self.literal("["), self.literal("]"));
+            T::List(c) => {
+                let (a, b) = match self.queue(c) {
+                    true => ("deque([", "])"),
+                    false => ("[", "]"),
+                };
+                let (a, b) = (self.literal(a), self.literal(b));
                 self.lib("_repr_list", &[v.clone(), a, b], at)
             }
             T::Row(_) => {
@@ -459,10 +463,16 @@ impl<'a> Plain<'a> {
             }
             let flags = flags.replace('*', &MARK.to_string());
             let mut v = next()?;
+            if kind == "d" {
+                v = self.unwrap(&v, at);
+            }
             match kind {
                 "s" => v = self.text(&v, at)?,
                 "r" => v = self.repr(&v, at)?,
-                "d" if v.t == T::Float => v = self.convert("int", &v, n)?,
+                "d" if self.mask(v.t) & mix::FLOAT != 0 => {
+                    v = self.solo(&v, mix::NUMBER, "R_TYPE", at);
+                    v = self.convert("int", &v, n)?;
+                }
                 _ => {}
             }
             let align = if left { "<" } else { ">" };

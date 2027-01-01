@@ -23,8 +23,24 @@ LARP = ROOT / ("larp.exe" if sys.platform == "win32" else "larp")
 SCALARS = ["int", "str", "bool", "float"]
 TYPES = SCALARS + ["list[int]", "list[str]", "list[list[int]]", "dict[str, int]", "dict[int, str]",
                    "dict[str, list[int]]", "set[int]", "set[str]", "tuple[int, str]",
-                   "list[tuple[int, str]]", "int | None", "dict[tuple[int, str], int]"]
+                   "list[tuple[int, str]]", "int | None", "dict[tuple[int, str], int]",
+                   "num", "any", "maybe", "list[num]", "list[any]", "list[maybe]", "set[num]",
+                   "dict[num, str]", "dict[any, num]", "dict[str, any]", "tuple[num, any]"]
+# Values whose kind is only known at run time.
+MIXED = """import math
+NUM = [0, 1, 2.0, 0.5, -3, -2.25, 7, 1e3, 1.0, 2]
+ANY = [0, "a", 1.0, True, "ab", 2.5, -3, "", 1, False, "12", 2.0]
+def num(i): return NUM[i % 10]
+def any_(i): return ANY[i % 12]
+def maybe(i): return None if i % 4 == 0 else ANY[i % 12]"""
 WORDS = ["", "a", "b", "ab", "ba", "abc", "x y", "  pad ", "A,b,,c", "12", "-7", "0", "Zz", "it's", "q\"", "1.5", "l\n"]
+
+
+def note(ty):
+    """A type as an annotation."""
+    for short, long in ("num", "float"), ("any", "int | str | float"), ("maybe", "int | str | None"):
+        ty = re.sub(rf"\b{short}\b", long, ty)
+    return ty
 
 
 class Gen:
@@ -77,6 +93,10 @@ class Gen:
             return self.pick("True", "False")
         if ty == "float":
             return repr(r.choice([0.0, 1.0, 0.5, -2.25, 3.14159, 1e10, 1e-7, 100.0, r.uniform(-1000, 1000)]))
+        if ty == "num":
+            return self.pick(self.literal("int"), self.literal("float"), f"num({r.randint(0, 9)})")
+        if ty in ("any", "maybe"):
+            return f"{ty.replace('any', 'any_')}({r.randint(0, 11)})"
         if ty == "int | None":
             return self.pick("None", self.small())
         n = r.randint(0, 3)
@@ -86,6 +106,8 @@ class Gen:
             return "{" + ", ".join(self.literal(ty[4:-1], d) for _ in range(max(n, 1))) + "}"
         if ty == "tuple[int, str]":
             return f"({self.small()}, {self.literal('str')})"
+        if ty == "tuple[num, any]":
+            return f"({self.literal('num')}, {self.literal('any')})"
         key, value = PAIRS[ty]
         return "{" + ", ".join(f"{self.literal(key)}: {self.literal(value)}" for _ in range(n)) + "}"
 
@@ -94,7 +116,7 @@ class Gen:
 
     def x_int(self, e, d):
         r = self.r
-        seq = self.pick("str", self.lists(), "dict[str, int]", "set[int]")
+        seq = self.pick("str", self.lists(), "dict[str, int]", "set[int]", "set[num]", "dict[any, num]")
         return r.choice([
             lambda: f"({e('int')} {self.pick('+', '-', '*', '+', '-')} {e('int')})",
             lambda: f"({e('int')} {self.pick('//', '%')} {self.pick(self.small(), e('int'))})",
@@ -120,12 +142,56 @@ class Gen:
             lambda: f"{e('list[int]')}.count({self.small()})",
             lambda: f"round({self.literal('float')})",
             lambda: f"{e('list[str]')}.index({e('str')})",
+            lambda: f"{self.pick('int', 'round', 'math.floor')}({e('num')})",
+            lambda: f"{self.pick('int', 'len')}({e('any')})",
+            lambda: f"{e(self.pick('list[num]', 'list[any]'))}.{self.pick('count', 'index')}({e(self.pick('num', 'any'))})",
+        ])()
+
+    def x_num(self, e, d):
+        return self.r.choice([
+            lambda: f"({e('num')} {self.pick('+', '-', '*')} {e(self.pick('num', 'int', 'float'))})",
+            lambda: f"({e(self.pick('num', 'float'))} {self.pick('//', '%', '/')} {self.pick(self.small(), e('num'))})",
+            lambda: f"({e('int')} if {e('bool')} else {e('float')})",
+            lambda: f"{self.pick('min', 'max')}({e('num')}, {e('num')})",
+            lambda: f"{self.pick('min', 'max', 'sum')}({e('list[num]')})",
+            lambda: f"sum({self.comp(self.pick('num', 'float'))})",
+            lambda: f"sum({e('list[num]')}, {self.literal('num')})",
+            lambda: f"{self.pick('abs', '-', '+')}({e('num')})",
+            lambda: f"round({e('num')}, {self.r.randint(0, 3)})",
+            lambda: f"{e('list[num]')}[{self.small()}]",
+            lambda: f"{e('tuple[num, any]')}[0]",
+            lambda: f"{e('dict[any, num]')}.get({e(self.pick('any', 'num', 'str'))}, {self.small()})",
+            lambda: f"({e('int | None')} or {e('float')})",
+        ])()
+
+    def x_any(self, e, d):
+        return self.r.choice([
+            lambda: f"({e('any')} if {e('bool')} else {e(self.pick('int', 'str', 'num', 'bool'))})",
+            lambda: f"{e('list[any]')}[{self.small()}]",
+            lambda: f"{e('tuple[num, any]')}[1]",
+            lambda: f"{e('dict[str, any]')}[{e('str')}]",
+            lambda: f"{e('dict[str, any]')}.get({e('str')}, {e('any')})",
+            lambda: f"({e('any')} {self.pick('+', '*')} {e(self.pick('any', 'num', 'str', 'int'))})",
+            lambda: f"({e('any')} {self.pick('or', 'and')} {e('any')})",
+            lambda: f"({e('maybe')} or {e('num')})",
+        ])()
+
+    def x_maybe(self, e, d):
+        return self.r.choice([
+            lambda: f"({e('any')} if {e('bool')} else None)",
+            lambda: f"{e('dict[str, any]')}.get({e('str')})",
+            lambda: f"{e('list[maybe]')}[{self.small()}]",
         ])()
 
     def x_str(self, e, d):
         r = self.r
         any_ = self.pick(*[t for t in TYPES if not t.startswith("set")])
         return r.choice([
+            lambda: f"{self.literal('str')}.join(str({v}) for {v} in {e(self.pick('list[any]', 'list[maybe]', 'list[num]'))})"
+            if (v := self.name()) else "",
+            lambda: f"{self.literal('str')}.join({v} for {v} in {e(self.pick('list[any]', 'list[maybe]'))} if isinstance({v}, str))"
+            if (v := self.name()) else "",
+            lambda: f"{e('any')}.{self.pick('upper', 'strip')}()",
             lambda: f"({e('str')} + {e('str')})",
             lambda: f"({e('str')} * {r.randint(-1, 3)})",
             lambda: f"str({e(any_)})", lambda: f"repr({e(any_)})",
@@ -167,14 +233,20 @@ class Gen:
         return self.pick("", "0", "1", "2", "-1", "-2", "5", "-9")
 
     def x_bool(self, e, d):
-        ty = self.pick("int", "str", "int", "float", "list[int]", "tuple[int, str]", "list[str]")
+        ty = self.pick("int", "str", "int", "float", "list[int]", "tuple[int, str]", "list[str]",
+                       "list[num]", "tuple[num, any]")
         return self.r.choice([
             lambda: f"({e(ty)} {self.pick('==', '!=', '<', '<=', '>', '>=')} {e(ty)})",
             lambda: f"({e('bool')} {self.pick('and', 'or')} {e('bool')})",
             lambda: f"(not {e(self.pick(*TYPES))})",
             lambda: f"({e('int')} {self.pick('in', 'not in')} {e(self.pick('list[int]', 'set[int]', 'dict[int, str]'))})",
             lambda: f"({e('str')} {self.pick('in', 'not in')} {e(self.pick('str', 'list[str]', 'set[str]', 'dict[str, int]'))})",
-            lambda: f"({e('int | None')} is {self.pick('', 'not ')}None)",
+            lambda: f"({e(self.pick('int | None', 'maybe'))} is {self.pick('', 'not ')}None)",
+            lambda: f"isinstance({e(self.pick('any', 'maybe', 'num'))}, {self.pick('int', 'str', 'float', 'bool', '(int, float)')})",
+            lambda: f"({e(self.pick('any', 'maybe'))} {self.pick('==', '!=')} {e(self.pick('any', 'num', 'str', 'maybe'))})",
+            lambda: f"({e('num')} {self.pick('==', '!=', '<', '<=', '>', '>=')} {e(self.pick('num', 'int', 'float'))})",
+            lambda: f"({e('any')} {self.pick('<', '>=')} {e('any')})",
+            lambda: f"({e(self.pick('num', 'any', 'int', 'float'))} {self.pick('in', 'not in')} {e(self.pick('list[any]', 'set[num]', 'dict[any, num]', 'dict[num, str]', 'list[maybe]'))})",
             lambda: f"{e('str')}.{self.pick('startswith', 'endswith')}({e('str')})",
             lambda: f"{e('str')}.{self.pick('isdigit', 'isalpha', 'isalnum', 'isspace', 'isupper', 'islower')}()",
             lambda: f"({self.small()} < {e('int')} <= {e('int')})",
@@ -196,7 +268,7 @@ class Gen:
 
     def comp(self, ty):
         """The inside of a generator expression."""
-        source = self.pick("list[int]", "list[str]", "range", "str", "list[tuple[int, str]]", "items", "enumerate", "zip")
+        source = self.pick("list[int]", "list[str]", "list[num]", "list[any]", "range", "str", "list[tuple[int, str]]", "items", "enumerate", "zip")
         v, w = self.name(), self.name()
         scope = {}
         if source == "range":
@@ -246,6 +318,12 @@ class Gen:
                         lambda: f"list({e('dict[str, int]')})", lambda: f"list(map(str, {e('list[int]')}))",
                         lambda: f"sorted({e(ty)}, key=len)", lambda: f"{e('str')}.splitlines()",
                         lambda: f"sorted({e('set[str]')})"]
+        if ty == "list[num]":
+            options += [lambda: f"({e('list[int]')} + {e(ty)})", lambda: f"sorted({e('set[num]')})",
+                        lambda: f"([{self.small()}] * {self.r.randint(0, 3)} + [{self.literal('float')}])"]
+        if ty == "list[any]":
+            options += [lambda: f"[{v} for {v} in {e('list[maybe]')} if {v} is not None]", lambda: f"list({e('dict[any, num]')})",
+                        lambda: f"[{self.literal('str')}, {self.small()}, {self.literal('float')}]"]
         if ty == "list[tuple[int, str]]":
             options += [lambda: f"list(enumerate({e('list[str]')}))", lambda: f"list(zip({e('list[int]')}, {e('list[str]')}))",
                         lambda: f"sorted({e(ty)}, key=lambda {v}: {v}[{self.pick(0, 1, -1)}])",
@@ -267,6 +345,9 @@ class Gen:
             lambda: f"set({e('list' + ty[3:])})", lambda: f"({e(ty)} {self.pick('|', '&', '-', '^')} {e(ty)})",
             lambda: f"{{{self.comp(ty[4:-1])}}}", lambda: f"{{{e(ty[4:-1])}}}",
         ])()
+
+    def x_pair(self, e, d):
+        return f"({e('num')}, {e('any')})"
 
     def x_tuple(self, e, d):
         return f"({e('int')}, {e('str')})"
@@ -300,7 +381,7 @@ class Gen:
                 return self.line(f"{r.choice(names)} = {self.expr(ty)}")
             text = self.expr(ty)
             n = self.name()
-            self.line(f"{n}: {ty} = {text}" if r.random() < 0.2 else f"{n} = {text}")
+            self.line(f"{n}: {note(ty)} = {text}" if r.random() < 0.2 else f"{n} = {text}")
             self.scopes[-1][n] = ty
         elif kind < 0.5:
             types = [r.choice(TYPES) for _ in range(r.randint(1, 3))]
@@ -356,7 +437,8 @@ class Gen:
         """Change an object that has a name."""
         r = self.r
         e = lambda t: self.expr(t, 2)
-        ty = r.choice(["list[int]", "list[str]", "dict[str, int]", "set[int]", "int", "str", "dict[str, list[int]]", "float", "list[list[int]]"])
+        ty = r.choice(["list[int]", "list[str]", "dict[str, int]", "set[int]", "int", "str", "dict[str, list[int]]", "float", "list[list[int]]",
+                       "num", "num", "any", "list[num]", "list[any]", "set[num]", "dict[any, num]", "dict[str, any]"])
         names = self.known(ty)
         if not names:
             return self.line("pass")
@@ -367,6 +449,15 @@ class Gen:
             return self.line(f"{n} {self.pick('+=', '-=', '*=')} {e('float')}")
         if ty == "str":
             return self.line(f"{n} += {e('str')}")
+        if ty == "num":
+            return self.line(f"{n} {self.pick('+=', '-=', '*=', '/=', '//=', '%=')} {e(self.pick('num', 'int', 'float'))}")
+        if ty == "any":
+            return self.line(f"{n} = {e(self.pick('any', 'int', 'str', 'float'))}")
+        if ty == "set[num]":
+            return self.line(self.pick(f"{n}.add({e('num')})", f"{n}.discard({e('num')})", f"{n}.update({e('list[int]')})"))
+        if ty in ("dict[any, num]", "dict[str, any]"):
+            key, value = PAIRS[ty]
+            return self.line(self.pick(f"{n}[{e(key)}] = {e(value)}", f"{n}.pop({e(key)}, None)", f"{n}[{e(key)}] += {e('num')}"))
         if ty == "set[int]":
             return self.line(self.pick(f"{n}.add({e('int')})", f"{n}.discard({e('int')})", f"{n}.update({e('list[int]')})", f"{n} |= {e(ty)}"))
         if ty == "dict[str, int]":
@@ -387,7 +478,7 @@ class Gen:
         ret = self.r.choice(TYPES)
         names = [self.name() for _ in params]
         typed = self.r.random() < 0.3
-        self.line(f"def {name}({', '.join(f'{n}: {t}' if typed else n for n, t in zip(names, params))}):")
+        self.line(f"def {name}({', '.join(f'{n}: {note(t)}' if typed else n for n, t in zip(names, params))}):")
         outer, self.scopes = self.scopes, [dict(zip(names, params))]
         self.depth += 1
         for _ in range(self.r.randint(0, 3)):
@@ -402,6 +493,7 @@ class Gen:
             # A limit above 64 bits switches to integers of 128 bits.
             self.line("LIMIT = 2 ** 63")
             self.line("print(len('ab') < LIMIT)")
+        self.out += MIXED.split("\n")
         for _ in range(self.r.randint(0, 3)):
             self.function()
         for _ in range(self.r.randint(3, 9)):
@@ -413,8 +505,10 @@ class Gen:
 
 
 PAIRS = {"dict[str, int]": ("str", "int"), "dict[int, str]": ("int", "str"),
+         "dict[num, str]": ("num", "str"), "dict[any, num]": ("any", "num"), "dict[str, any]": ("str", "any"),
          "dict[str, list[int]]": ("str", "list[int]"), "dict[tuple[int, str], int]": ("tuple[int, str]", "int")}
-KEYS = {"int": "int", "str": "str", "bool": "bool", "float": "float", "tuple[int, str]": "tuple", "int | None": "opt"}
+KEYS = {"int": "int", "str": "str", "bool": "bool", "float": "float", "tuple[int, str]": "tuple", "int | None": "opt",
+        "num": "num", "any": "any", "maybe": "maybe", "tuple[num, any]": "pair"}
 for _t in TYPES:
     if _t not in KEYS:
         _kind = _t.split("[")[0]

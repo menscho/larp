@@ -18,13 +18,13 @@ Functions with defaults and named arguments, nested functions, recursion, `globa
 
 ## Types
 
-Every variable, and the elements of every container, have one type. `None` may join any of them. An int and a float together become a float. A variable can take another type when it is assigned again. `E_TYPE` reports a mix, such as a list of numbers and strings.
+Every variable, and the elements of every container, have one type, found before the program starts. `None` may join any of them. `bool`, `int`, `float`, `str` and `bytes` may also mix, as in `[1, "a", 0.5]`, `x if ok else "none"` or a total that starts as `0` and grows by floats. Each value then carries its kind, so it prints, compares and hashes like in Python, and a wrong use raises `TypeError`. That costs time only where a mix exists. A variable can take another type when it is assigned again. `E_TYPE` reports what never fits, such as `"a" + 1` or a list of numbers and lists.
 
 ## Differences from Python
 
 - An int has 64 bits and never wraps. It stops the program with `R_OVERFLOW` instead. A program that compares with a limit of 64 bits, such as `x < 2**63`, gets ints of 128 bits. `u64(text)` reads unsigned numbers.
 - A `str` holds UTF-8 bytes. Its length and indices count bytes.
-- An int in a variable or container that also holds floats prints as a float.
+- A float power needs a whole exponent or 0.5.
 - Sets keep the order of insertion. CPython has another one.
 - Memory errors, `R_OVERFLOW` and endless recursion stop the program, and no handler sees them. An uncaught exception prints `CODE@BYTE` and exits with status 101, in CPython with 1.
 - `zip`, `map`, `enumerate` and generator expressions are lists when they are kept in a variable. The texts of built-in exceptions differ.

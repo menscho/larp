@@ -431,11 +431,25 @@ impl<'a> Plain<'a> {
                 let t = p.compare(op, x, y, at)?;
                 Ok(p.bool(t))
             };
-            if p.numeric(x.t) && p.numeric(y.t) {
-                return p.numbers(x, y, want, at, &mut f);
-            }
-            f(p, x, y)
+            p.ordered(x, y, want, at, &mut f)
         })
+    }
+    /// Run code for two values that have an order, if their groups have one.
+    pub fn ordered(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        want: Option<T>,
+        at: Span,
+        f: Both<'_, 'a>,
+    ) -> Result<Value> {
+        if self.numeric(a.t) && self.numeric(b.t) {
+            return self.numbers(a, b, want, at, f);
+        }
+        if self.mask(a.t) & self.mask(b.t) == 0 {
+            return self.no_order(a, b, at);
+        }
+        f(self, a, b)
     }
     /// Values of different kinds are never equal, but numbers can be.
     pub fn mixed_equal(&mut self, a: &Value, b: &Value, at: Span) -> Result<Src> {

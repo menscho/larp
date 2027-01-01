@@ -64,6 +64,10 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/wide.txt"),
         ),
         (
+            include_str!("plain/mixed.larp"),
+            include_str!("plain/mixed.txt"),
+        ),
+        (
             include_str!("plain/keys.larp"),
             include_str!("plain/keys.txt"),
         ),
@@ -111,9 +115,22 @@ fn a_limit_is_not_an_exception() {
 }
 
 #[test]
+fn a_wrong_kind_stops_the_program() {
+    stops(
+        "x = [1, 'a']\nprint(x[0] + 1)\nprint(x[1] + 1)\n",
+        "2\n",
+        "R_TYPE@",
+    );
+    stops("print(1)\nf()\ndef f():\n    print(2)\n", "1\n", "R_UNSET@");
+}
+
+#[test]
 fn types_are_checked_before_the_start() {
     rejects("print(1)\nprint('a' + 1)\n", ":2:");
     rejects("print(y)\n", "E_NAME");
+    rejects("print([1, [2]])\n", "E_TYPE");
+    rejects("print([1] in {2})\n", "E_TYPE");
+    rejects("print('a'.encode(''))\n", "E_PLAIN");
 }
 
 /// Each of these once took unbounded memory or stack.

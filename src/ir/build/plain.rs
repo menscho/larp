@@ -105,6 +105,7 @@ const KINDS: &[(&str, &str)] = &[
     ("OSError", "Exception"),
     ("UnicodeDecodeError", "ValueError"),
     ("AttributeError", "Exception"),
+    ("NameError", "Exception"),
 ];
 
 static PRELUDE: &str = include_str!("plain/prelude.larp");
@@ -176,6 +177,8 @@ struct Plain<'a> {
     cells: Vec<(Cell, T)>,
     tuples: Vec<Vec<Cell>>,
     named: HashMap<(usize, usize, &'a str), Cell>,
+    /// The lists that are deques.
+    queues: BTreeSet<Cell>,
     groups: HashMap<(usize, usize), u32>,
     insts: Vec<Inst<'a>>,
     functions: HashMap<(usize, &'a str), usize>,
@@ -191,11 +194,19 @@ struct Plain<'a> {
     /// Variables that come around a loop with another version.
     turned: BTreeSet<(usize, usize, Cell)>,
     caught: BTreeSet<usize>,
+    /// Library functions that can raise, for values of a wrong type.
+    throws: BTreeSet<usize>,
     calls: BTreeSet<(usize, usize)>,
     group: Vec<u32>,
     changed: bool,
     /// Names for functions and streams of modules.
     aliases: HashMap<(usize, &'a str), String>,
+    /// Names that definitions and imports of the script bind, those bound so
+    /// far, and those that a use can come before, with a flag in storage.
+    binders: BTreeSet<&'a str>,
+    bound: BTreeSet<&'a str>,
+    late: BTreeSet<&'a str>,
+    flags: HashMap<&'a str, u32>,
     /// The cell of hashes and positions.
     int_cell: Cell,
     errors: Vec<Error>,
@@ -253,6 +264,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         cells: Vec::new(),
         tuples: Vec::new(),
         named: HashMap::default(),
+        queues: BTreeSet::default(),
         groups: HashMap::default(),
         insts: Vec::new(),
         functions: HashMap::default(),
@@ -264,10 +276,15 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         split: HashMap::default(),
         turned: BTreeSet::new(),
         caught: BTreeSet::new(),
+        throws: BTreeSet::new(),
         calls: BTreeSet::new(),
         group: Vec::new(),
         changed: false,
         aliases: HashMap::default(),
+        binders: BTreeSet::new(),
+        bound: BTreeSet::new(),
+        late: BTreeSet::new(),
+        flags: HashMap::default(),
         int_cell: 0,
         errors: Vec::new(),
         fatal: None,
@@ -308,6 +325,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
     p.int_cell = p.cell(T::Int);
     p.declare("main", &[], nodes, None, None);
     p.share();
+    binders(nodes, &mut p.binders);
     p.fix(nodes);
     for _ in 0..200 {
         p.pass()?;
@@ -441,6 +459,52 @@ fn bindings<'a>(n: &'a Node<'a>, out: &mut Vec<&'a str>, known: &mut Vec<(&'a st
     items.iter().for_each(|n| bindings(n, out, known));
 }
 
+/// Names that a form uses, without nested functions.
+fn atoms<'a>(n: &'a Node<'a>, out: &mut BTreeSet<&'a str>) {
+    match &n.form {
+        Form::Atom(s) => {
+            out.insert(s);
+        }
+        Form::List(v) => {
+            let skip = match v.first() {
+                Some(h) if h.is("def") => return,
+                Some(h) if h.is(".") => 2,
+                Some(h) if h.is("named") => 1,
+                _ => 0,
+            };
+            for (i, n) in v.iter().enumerate() {
+                if i == 0 || i != skip {
+                    atoms(n, out);
+                }
+            }
+        }
+        Form::Text(_) => {}
+    }
+}
+/// Names that functions and imports of the script itself bind.
+fn binders<'a>(nodes: &'a [Node<'a>], out: &mut BTreeSet<&'a str>) {
+    for n in nodes {
+        match n.call() {
+            Ok(("def", [name, ..])) => out.extend(name.atom()),
+            Ok((op @ ("import" | "from"), [text])) => out.extend(imported(op, text)),
+            Ok(("decorate" | "do" | "if" | "try" | "except" | "else" | "finally", args)) => {
+                binders(args, out);
+            }
+            _ => {}
+        }
+    }
+}
+fn imported<'a>(op: &str, text: &'a Node<'a>) -> Vec<&'a str> {
+    let text = text.atom().unwrap_or("");
+    let names = match op {
+        "from" => text.split_once(" import").map_or("", |t| t.1),
+        _ => text,
+    };
+    let names = names.trim_matches(|c: char| c.is_whitespace() || "()".contains(c));
+    let last = |s: &'a str| s.split_whitespace().last();
+    names.split(',').filter_map(last).collect()
+}
+
 impl<'a> Plain<'a> {
     /// Find the names that stand for one known integer.
     fn fix(&mut self, nodes: &'a [Node<'a>]) {
@@ -538,27 +602,6 @@ impl<'a> Plain<'a> {
     }
     /// Find the variables that nested functions read or assign.
     fn share(&mut self) {
-        fn atoms<'a>(n: &'a Node<'a>, out: &mut BTreeSet<&'a str>) {
-            match &n.form {
-                Form::Atom(s) => {
-                    out.insert(s);
-                }
-                Form::List(v) => {
-                    let skip = match v.first() {
-                        Some(h) if h.is("def") => return,
-                        Some(h) if h.is(".") => 2,
-                        Some(h) if h.is("named") => 1,
-                        _ => 0,
-                    };
-                    for (i, n) in v.iter().enumerate() {
-                        if i == 0 || i != skip {
-                            atoms(n, out);
-                        }
-                    }
-                }
-                Form::Text(_) => {}
-            }
-        }
         for i in 1..self.insts.len() {
             let mut used = BTreeSet::new();
             self.insts[i].body.iter().for_each(|n| atoms(n, &mut used));
@@ -573,6 +616,50 @@ impl<'a> Plain<'a> {
                     self.insts[k].shared.insert(name);
                 }
             }
+        }
+    }
+
+    fn flag_of(&mut self, name: &'a str) -> Src {
+        let at = *self.flags.entry(name).or_insert_with(|| {
+            self.storage += 8;
+            self.storage - 8
+        });
+        self.word(at.into())
+    }
+    /// The script has come to a definition or an import.
+    fn bind(&mut self, name: &'a str) {
+        if self.me == 0 && self.bound.insert(name) && self.late.contains(name) {
+            let at = self.flag_of(name);
+            self.store_word(at, 0, Src::K(1));
+        }
+    }
+    /// Stop if the script uses a function or a module before it binds it.
+    fn ready(&mut self, f: &'a Node<'a>) {
+        let mut base = f;
+        while let Ok((".", [m, _])) = base.call() {
+            base = m;
+        }
+        let Ok(name) = base.atom() else { return };
+        if self.me == 0 && self.bound.len() < self.binders.len() {
+            // Everything that the call can reach counts.
+            let (mut all, mut todo) = (BTreeSet::from([name]), vec![name]);
+            while let Some(s) = todo.pop() {
+                for f in self.insts.iter().filter(|f| f.name == s && !f.library) {
+                    let mut used = BTreeSet::new();
+                    f.body.iter().for_each(|n| atoms(n, &mut used));
+                    todo.extend(used.into_iter().filter(|s| all.insert(s)));
+                }
+            }
+            for s in all {
+                if self.binders.contains(s) && !self.bound.contains(s) && self.late.insert(s) {
+                    self.changed = true;
+                }
+            }
+        }
+        if self.late.contains(name) && !self.library_code() {
+            let at = self.flag_of(name);
+            let set = self.b.load(U64, at, Src::K(0));
+            self.check(Bin::Ne, U64, set, Src::K(0), "R_UNSET", f.span);
         }
     }
 
@@ -592,6 +679,8 @@ impl<'a> Plain<'a> {
         };
         (self.places, self.storage) = (0, first);
         self.homes.clear();
+        self.bound.clear();
+        self.flags.clear();
         self.defaults.clear();
         self.singles.clear();
         self.errors.clear();
@@ -664,6 +753,11 @@ impl<'a> Plain<'a> {
     }
     fn of(&self, c: Cell) -> T {
         self.cells[self.root(c) as usize].1
+    }
+    /// Whether a list is a deque. Only its text and its name show that.
+    fn queue(&self, c: Cell) -> bool {
+        let c = self.root(c);
+        self.queues.iter().any(|q| self.root(*q) == c)
     }
     /// The cell that belongs to a place in the source, inside one function.
     fn cell_at(&mut self, n: &Node<'a>, name: &'a str) -> Cell {
@@ -974,6 +1068,7 @@ impl<'a> Plain<'a> {
             "R_BOUNDS" => ("IndexError", "index out of range"),
             "R_ZERO" => ("ZeroDivisionError", "division by zero"),
             "R_KEY" => ("KeyError", "missing key"),
+            "R_UNSET" => ("NameError", "a name is not defined"),
             "R_NONE" => ("TypeError", "the value is None"),
             "R_TYPE" => ("TypeError", "the value has another type"),
             "R_ATTRIBUTE" => ("AttributeError", "the value has no such method"),
@@ -982,6 +1077,7 @@ impl<'a> Plain<'a> {
             "R_END" => ("EOFError", "end of input"),
             _ => ("ValueError", "invalid value"),
         };
+        self.can_raise();
         match self.handler() {
             Some(to) => {
                 let label = self.b.label();
@@ -997,6 +1093,12 @@ impl<'a> Plain<'a> {
                 });
             }
             None => self.b.guard(op, ty, a, b, code, at.start),
+        }
+    }
+    /// Callers of a library function look for an exception only if it has any.
+    fn can_raise(&mut self) {
+        if self.library_code() && self.throws.insert(self.me) {
+            self.changed = true;
         }
     }
     /// Stop unless `a op b` holds. No handler sees this, because the program
@@ -1143,7 +1245,7 @@ impl<'a> Plain<'a> {
             let base = self.word(home.into());
             if !sure {
                 let set = self.b.load(U64, base, Src::K(0));
-                self.limit(Bin::Ne, U64, set, Src::K(0), "R_UNSET", at);
+                self.check(Bin::Ne, U64, set, Src::K(0), "R_UNSET", at);
             }
             let types = self.parts(t);
             let mut p = Vec::new();
@@ -1154,7 +1256,7 @@ impl<'a> Plain<'a> {
         }
         if !sure {
             if let Some(flag) = self.vars[v].flag {
-                self.limit(Bin::Ne, Ty::Bool, Src::R(flag), Src::K(0), "R_UNSET", at);
+                self.check(Bin::Ne, Ty::Bool, Src::R(flag), Src::K(0), "R_UNSET", at);
             } else if self.flagged.insert((self.me, name)) {
                 self.changed = true;
             }
@@ -1592,9 +1694,15 @@ impl<'a> Plain<'a> {
             ("pass" | "import" | "from" | "global" | "nonlocal", _) => {
                 if matches!(op, "import" | "from") {
                     self.import(args[0].atom()?, n)?;
+                    imported(op, &args[0])
+                        .into_iter()
+                        .for_each(|s| self.bind(s));
                 }
             }
-            ("def", [name, params, ..]) => self.defaults(name.atom()?, params)?,
+            ("def", [name, params, ..]) => {
+                self.defaults(name.atom()?, params)?;
+                self.bind(name.atom()?);
+            }
             ("decorate", [what, def]) => {
                 let Ok(("def", [name, ..])) = def.call() else {
                     return self.plain(n, "only functions can have a decorator");
@@ -1686,7 +1794,9 @@ impl<'a> Plain<'a> {
         }
         // The usual guard around the main function.
         match n.call() {
-            Ok(("==", [a, _])) if a.is("__name__") => Some(true),
+            Ok(("==", [a, b])) if a.is("__name__") => {
+                Some(matches!(&b.form, Form::Text(s) if &**s == "__main__"))
+            }
             _ => None,
         }
     }

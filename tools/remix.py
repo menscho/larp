@@ -97,6 +97,11 @@ def run(command, data):
     return p.returncode, p.stdout.replace(b"\r\n", b"\n"), p.stderr.decode("utf-8", "replace").strip()
 
 
+def plain(text):
+    # On Windows only CPython turns a line feed into two bytes, and only in text.
+    return text.replace(b"\r", b"") if os.name == "nt" else text
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--count", type=int, default=1000)
@@ -130,7 +135,9 @@ def main():
             bad.append((seed, source, data, want, got))
         elif "R_OVERFLOW" in got[2] or "R_MEMORY" in got[2] or "R_STACK" in got[2]:
             seen["beyond the limits of Larp"] += 1
-        elif (got[0] == 0) == (want[0] == 0) and got[1] == want[1]:
+        elif re.search(r"NameError: name '(sys|math|deque|Counter|defaultdict|\w*heap\w*)' is", want[2]):
+            seen["Larp needs no import"] += 1
+        elif (got[0] == 0) == (want[0] == 0) and plain(got[1]) == plain(want[1]):
             seen["equal" if got[0] == 0 else "equal, both fail"] += 1
         else:
             bad.append((seed, source, data, want, got))
