@@ -369,6 +369,11 @@ fn compare(old: &Subject, a: usize, new: &Subject, b: usize, left: &mut u64) -> 
     json!({"args":args,"old":x.show(&p),"new":y.show(&q),"differ":differ,"inputs":tried})
 }
 
+/// The function that an instance such as `most:u64` comes from.
+fn source(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
 /// Compare the named functions, and report callers whose behavior moved with
 /// them. Without names, compare every function that both programs define.
 pub fn diff(old: &[Node], new: &[Node], names: Option<&[String]>) -> Result<Value> {
@@ -382,7 +387,10 @@ pub fn diff(old: &[Node], new: &[Node], names: Option<&[String]>) -> Result<Valu
     let mut touched = vec![false; new.p.facts.len()];
     let mut queue = Vec::new();
     for (i, f) in new.p.facts.iter().enumerate() {
-        if f.test || f.name == "main" || names.is_some_and(|n| !n.contains(&f.name)) {
+        if f.test
+            || f.name == "main"
+            || names.is_some_and(|n| !n.iter().any(|n| n == source(&f.name)))
+        {
             continue;
         }
         if let Some(a) = old.find(&f.name) {
@@ -433,7 +441,7 @@ pub fn gentests(forms: &[Node]) -> String {
         return out;
     };
     for i in 0..s.p.facts.len() {
-        if !s.p.roots.contains(&i) {
+        if !s.p.roots.contains(&i) || s.p.facts[i].name.contains(':') {
             continue;
         }
         let name = &s.p.facts[i].name;

@@ -30,14 +30,14 @@ def verify(kind, path):
     src = b"(print (sum (ints)))"
     request = json.dumps({"id": 1, "op": "validate", "source": src.decode()})
     assert json.loads(cli("serve", data=request.encode())) == {"id": 1, "ok": True}
-    cli("build", "-", "--fresh", "-o", "add.exe", "--max-storage", "65536", data=src)
+    cli("build", "-", "--fresh", "-o", "add.exe", "--max-storage", "65600", data=src)
     assert sp.check_output([path / "add.exe"], input=b"10 20 12", cwd=path, timeout=10) == b"42\n"
     if kind:
         print(f"{kind[1:]} archive passed")
         return
-    for app in ("counter.exe","fingerprint.exe","fingerprint-small.exe","dashboard.exe","studio.exe"):
+    for app in ("counter.exe","fingerprint.exe","dashboard.exe","studio.exe"):
         assert (path / "out" / app).read_bytes() == (ROOT / "out" / app).read_bytes()
-    for folder in ("src", "src/lower", "src/ir", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools"):
+    for folder in ("src", "src/check", "src/ir", "src/ir/build", "src/ir/opt", "tests", "docs", "bench", "bench/peers", "bench/agents", "examples", "tools"):
         for file in (ROOT / folder).iterdir():
             if file.is_file() and file.suffix not in (".pyc", ".pdb"):
                 assert (path / folder / file.name).read_bytes() == file.read_bytes(), file

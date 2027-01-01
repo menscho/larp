@@ -1,5 +1,27 @@
 # Changes
 
+## Next
+
+**Compiler**
+
+- No part of Larp needs Zig, Clang or a linker any more. `build` uses the built-in generator for every program, including windows, encryption and services.
+- `--opt`, `--backend cc`, `larp emit` and `LARP_ZIG` are gone, and so are the macOS targets, which only Zig could build.
+- The build index is gone. A build leaves the output alone if it already has the right bytes.
+- `storage_bytes` is exact: it includes alignment, the state of streams and one byte per `bool`. Buffers of any type can take over each other's bytes. The report no longer counts transformations of the C route.
+
+**Language**
+
+- Functions can call themselves and each other, with their own buffers in every activation. 100,000 active calls are allowed, then `R_STACK`.
+- `(fn most ((a T) (b T)) T ...)` works for every type. A single uppercase letter in a signature is enough.
+- `(list xs T)` grows without moving, with `push`, `pop`, `append`, `resize` and `clear`. A `u8` list collects text. `(dict d)` without a size grows too.
+- Lists and dicts can be parameters, as `(xs (list T))` and `(d dict)`.
+- `(match k (num 1) ((add sub) 2))` selects by variant, number or character and reports missing variants.
+- Variants need no prefix where their enum is expected, and print as their name.
+- `(get ns i f)` and `(put ns i f v)` reach a field of an element.
+- `(sort b x y (> (field x n) (field y n)))` sorts by any condition and is stable. `(text_lt a b)` orders texts.
+- `if`, `cond` and `match` select texts: `(print (if ok "yes" "no"))`. `(let _ x)` drops a result.
+- Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
+
 ## 0.6
 
 The [report](bench/RELEASE06.md) has measurements against Rust, Zig, Blood and 0.5.

@@ -2,6 +2,7 @@
 //! work and no access to the system. Input and output are byte buffers.
 use super::*;
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub fuel: u64,
     pub output: usize,
@@ -40,8 +41,12 @@ pub struct Outcome {
 pub struct Machine<'a> {
     m: &'a Module,
     regs: Vec<u64>,
-    /// Constant data followed by zero-initialized storage.
-    memory: Vec<u8>,
+    /// The registers of each function that can call itself, and their values
+    /// in the activations that wait for such a call.
+    own: Vec<Vec<Reg>>,
+    kept: Vec<u64>,
+    memory: Memory,
+    limits: Limits,
     input: &'a [u8],
     /// How far the operating system has handed out input, and how far the
     /// current stream has consumed it. Leaving a stream drops the difference.
@@ -49,10 +54,93 @@ pub struct Machine<'a> {
     at: usize,
     /// The first argument's place in memory, and where each one ends.
     args: Vec<u64>,
-    limit: usize,
     o: Outcome,
     /// What the entry function returned, if it did.
     result: Option<Vec<u64>>,
+}
+
+/// Where growing memory begins. Smaller addresses are data and storage.
+const HIGH: u64 = 1 << 46;
+
+/// Constant data followed by zero-initialized storage, and the used part of
+/// each region that grows.
+struct Memory {
+    fixed: Vec<u8>,
+    areas: Vec<Area>,
+    grown: Vec<Vec<Vec<u8>>>,
+    left: u64,
+    full: bool,
+}
+impl Memory {
+    /// The region behind an address, and the position inside it.
+    fn place(&self, at: u64) -> (usize, usize, usize) {
+        let at = at - HIGH;
+        let k = self.areas.partition_point(|a| a.start <= at) - 1;
+        let a = &self.areas[k];
+        let i = (at - a.start) >> a.shift;
+        (k, i as usize, (at - a.start - (i << a.shift)) as usize)
+    }
+    #[inline(always)]
+    fn bytes(&self, at: u64, n: usize) -> &[u8] {
+        if at < HIGH {
+            return &self.fixed[at as usize..][..n];
+        }
+        self.high(at, n)
+    }
+    /// Memory that nobody wrote to is not read either, except for nothing.
+    fn high(&self, at: u64, n: usize) -> &[u8] {
+        if n == 0 {
+            return &[];
+        }
+        let (k, i, from) = self.place(at);
+        &self.grown[k][i][from..from + n]
+    }
+    /// Nothing when this much memory is more than the limit allows.
+    #[inline(always)]
+    fn space(&mut self, at: u64, n: usize) -> &mut [u8] {
+        if at < HIGH {
+            return &mut self.fixed[at as usize..][..n];
+        }
+        self.grow(at, n)
+    }
+    fn grow(&mut self, at: u64, n: usize) -> &mut [u8] {
+        if n == 0 {
+            return &mut [];
+        }
+        let (k, i, from) = self.place(at);
+        let list = &mut self.grown[k];
+        if list.len() <= i {
+            list.resize_with(i + 1, Vec::new);
+        }
+        let data = &mut list[i];
+        if data.len() < from + n {
+            // The end of a struct can be padding, which copies read.
+            let end = (from + n).next_multiple_of(8);
+            let more = (end - data.len()) as u64;
+            if more > self.left {
+                self.full = true;
+                return &mut [];
+            }
+            self.left -= more;
+            data.resize(end, 0);
+        }
+        &mut data[from..from + n]
+    }
+    fn put(&mut self, at: u64, bytes: &[u8]) {
+        let to = self.space(at, bytes.len());
+        if to.len() == bytes.len() {
+            to.copy_from_slice(bytes);
+        }
+    }
+    fn copy(&mut self, from: u64, n: usize, to: u64) {
+        if from.max(to) < HIGH {
+            let from = from as usize;
+            self.fixed.copy_within(from..from + n, to as usize);
+        } else {
+            let bytes = self.bytes(from, n).to_vec();
+            self.put(to, &bytes);
+        }
+    }
 }
 
 pub fn run(m: &Module, entry: u32, input: &[u8], args: &[String], limits: &Limits) -> Outcome {
@@ -78,6 +166,10 @@ impl<'a> Machine<'a> {
         // Zeroed pages come straight from the system and cost nothing until used.
         let mut memory = vec![0; m.data.len() + m.storage as usize];
         memory[..m.data.len()].copy_from_slice(&m.data);
+        if !m.areas.is_empty() {
+            memory[m.data.len()..][..8].copy_from_slice(&HIGH.to_le_bytes());
+        }
+        let own = m.funcs.iter().map(registers).collect();
         let mut places = Vec::new();
         if !args.is_empty() {
             places.push(memory.len() as u64);
@@ -89,12 +181,20 @@ impl<'a> Machine<'a> {
         Some(Self {
             m,
             regs: vec![0; m.regs.len()],
-            memory,
+            own,
+            kept: Vec::new(),
+            memory: Memory {
+                fixed: memory,
+                areas: m.areas.clone(),
+                grown: vec![Vec::new(); m.areas.len()],
+                left: u64::from(limits.storage - m.storage),
+                full: false,
+            },
+            limits: *limits,
             input,
             fed: 0,
             at: 0,
             args: places,
-            limit: limits.output,
             o: Outcome::default(),
             result: None,
         })
@@ -103,9 +203,12 @@ impl<'a> Machine<'a> {
     /// Call one function with values for its parameters. Functions clear
     /// their own buffers, so calls do not influence each other.
     pub fn call(&mut self, f: u32, args: &[u64], fuel: u64) -> (End, u64) {
+        // The count of active calls, if there is one, starts at zero.
+        let args = args.iter().copied().chain([0]);
         for (p, v) in self.m.funcs[f as usize].params.iter().zip(args) {
-            self.regs[*p as usize] = *v;
+            self.regs[*p as usize] = v;
         }
+        self.kept.clear();
         self.o.err.clear();
         let end = self.go(f, fuel);
         (end, self.o.steps)
@@ -127,10 +230,10 @@ impl<'a> Machine<'a> {
         }
     }
     #[inline(always)]
-    fn read(&self, ty: Ty, at: usize) -> u64 {
+    fn read(&self, ty: Ty, at: u64) -> u64 {
         macro_rules! load {
             ($t:ty) => {{
-                let bytes = &self.memory[at..at + size_of::<$t>()];
+                let bytes = self.memory.bytes(at, size_of::<$t>());
                 <$t>::from_le_bytes(bytes.try_into().unwrap())
             }};
         }
@@ -141,7 +244,7 @@ impl<'a> Machine<'a> {
             Ty::I(16) => load!(i16) as u64,
             Ty::I(32) => load!(i32) as u64,
             Ty::U(64) | Ty::I(64) | Ty::F(_) => load!(u64),
-            _ => self.memory[at].into(),
+            _ => self.memory.bytes(at, 1)[0].into(),
         }
     }
     fn trap(&mut self, text: &str) -> End {
@@ -152,7 +255,8 @@ impl<'a> Machine<'a> {
 
     fn go(&mut self, entry: u32, fuel: u64) -> End {
         let m = self.m;
-        let mut stack: Vec<(&[Op], usize, &[Reg])> = Vec::new();
+        let mut stack: Vec<(usize, usize, &[Reg])> = Vec::new();
+        let mut here = entry as usize;
         let mut ops: &[Op] = &m.funcs[entry as usize].ops;
         let mut pc = 0;
         let mut left = fuel;
@@ -188,13 +292,16 @@ impl<'a> Machine<'a> {
                 }
                 Op::Load { ty, d, base, i } => {
                     let at = self.get(*base) + self.get(*i) * size(*ty);
-                    self.regs[*d as usize] = self.read(*ty, at as usize);
+                    self.regs[*d as usize] = self.read(*ty, at);
                 }
                 Op::Store { ty, base, i, v } => {
                     let n = size(*ty) as usize;
-                    let at = (self.get(*base) + self.get(*i) * n as u64) as usize;
+                    let at = self.get(*base) + self.get(*i) * n as u64;
                     let v = self.get(*v).to_le_bytes();
-                    self.memory[at..at + n].copy_from_slice(&v[..n]);
+                    self.memory.put(at, &v[..n]);
+                    if self.memory.full {
+                        break End::Storage;
+                    }
                 }
                 Op::Jump { to } => pc = *to as usize,
                 Op::Un { op, ty, d, a } => self.regs[*d as usize] = un(*op, *ty, self.get(*a)),
@@ -206,24 +313,51 @@ impl<'a> Machine<'a> {
                     self.regs[*d as usize] = base + u64::from(*at);
                 }
                 Op::Call { f, args, d } => {
-                    let f = &m.funcs[*f as usize];
-                    for (p, a) in f.params.iter().zip(args.iter()) {
-                        self.regs[*p as usize] = self.get(*a);
+                    let to = *f as usize;
+                    let f = &m.funcs[to];
+                    if f.group != 0 && f.group == m.funcs[here].group {
+                        // The arguments can be registers that the call reuses.
+                        let values: Vec<_> = args.iter().map(|a| self.get(*a)).collect();
+                        let own = &self.own[here];
+                        let (regs, kept) = (&self.regs, &mut self.kept);
+                        kept.extend(own.iter().map(|r| regs[*r as usize]));
+                        if kept.len() as u64 * 8 > self.memory.left {
+                            break End::Storage;
+                        }
+                        for (p, v) in f.params.iter().zip(values) {
+                            self.regs[*p as usize] = v;
+                        }
+                    } else {
+                        for (p, a) in f.params.iter().zip(args.iter()) {
+                            self.regs[*p as usize] = self.get(*a);
+                        }
                     }
-                    stack.push((ops, pc, d));
-                    (ops, pc) = (&f.ops, 0);
+                    stack.push((here, pc, d));
+                    (here, ops, pc) = (to, &f.ops, 0);
                 }
                 Op::Ret { v } => {
-                    let Some((code, at, d)) = stack.pop() else {
+                    let Some((to, at, d)) = stack.pop() else {
                         let v: Vec<_> = v.iter().map(|v| self.get(*v)).collect();
                         let status = v.first().map_or(0, |v| *v as i32);
                         self.result = Some(v);
                         break End::Exit(status);
                     };
-                    for (d, v) in d.iter().zip(v.iter()) {
-                        self.regs[*d as usize] = self.get(*v);
+                    let f = &m.funcs[to];
+                    if f.group != 0 && f.group == m.funcs[here].group {
+                        let values: Vec<_> = v.iter().map(|v| self.get(*v)).collect();
+                        let from = self.kept.len() - self.own[to].len();
+                        for (r, v) in self.own[to].iter().zip(self.kept.drain(from..)) {
+                            self.regs[*r as usize] = v;
+                        }
+                        for (d, v) in d.iter().zip(values) {
+                            self.regs[*d as usize] = v;
+                        }
+                    } else {
+                        for (d, v) in d.iter().zip(v.iter()) {
+                            self.regs[*d as usize] = self.get(*v);
+                        }
                     }
-                    (ops, pc) = (code, at);
+                    (here, ops, pc) = (to, &f.ops, at);
                 }
                 Op::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
                 Op::Exit { v } => break End::Exit(self.get(*v) as i32),
@@ -241,8 +375,11 @@ impl<'a> Machine<'a> {
                     for (d, v) in d.iter().zip(r) {
                         self.regs[*d as usize] = v;
                     }
-                    if self.o.out.len() + self.o.err.len() > self.limit {
+                    if self.o.out.len() + self.o.err.len() > self.limits.output {
                         break End::Output;
+                    }
+                    if self.memory.full {
+                        break End::Storage;
                     }
                 }
             }
@@ -258,7 +395,7 @@ impl<'a> Machine<'a> {
             &mut self.o.err
         };
         // One byte past the limit is enough to stop the program.
-        let n = bytes.len().min(self.limit + 1);
+        let n = bytes.len().min(self.limits.output + 1);
         out.extend_from_slice(&bytes[..n]);
     }
 
@@ -271,12 +408,12 @@ impl<'a> Machine<'a> {
 
     /// Returns the work done, in steps, and up to three results.
     fn host(&mut self, h: Host, a: [u64; 4]) -> (u64, [u64; 3]) {
-        let span = |at: u64, n: u64| at as usize..(at + n) as usize;
         let mut r = [0; 3];
         let mut work = 0;
         match h {
             Host::Write | Host::PutS => {
-                let bytes = self.memory[span(a[1], a[2].min(self.limit as u64 + 1))].to_vec();
+                let n = a[2].min(self.limits.output as u64 + 1);
+                let bytes = self.memory.bytes(a[1], n as usize).to_vec();
                 work = bytes.len() as u64 / 16;
                 self.put(a[0], &bytes);
                 if h == Host::PutS && a[3] != 0 {
@@ -293,8 +430,7 @@ impl<'a> Machine<'a> {
             Host::Read => {
                 self.o.read = true;
                 let n = (self.input.len() - self.fed).min(a[1] as usize);
-                self.memory[a[0] as usize..][..n]
-                    .copy_from_slice(&self.input[self.fed..self.fed + n]);
+                self.memory.put(a[0], &self.input[self.fed..self.fed + n]);
                 self.fed += n;
                 work = n as u64 / 16;
                 r[0] = n as u64;
@@ -302,7 +438,8 @@ impl<'a> Machine<'a> {
             Host::Digits(_) | Host::Line | Host::Word => {
                 self.o.read = true;
                 // A zeroed state marks the first call of a stream.
-                if std::mem::replace(&mut self.memory[a[0] as usize], 1) == 0 {
+                if self.read(Ty::U(8), a[0]) == 0 {
+                    self.memory.put(a[0], &[1]);
                     self.at = self.fed;
                 }
                 let before = self.at;
@@ -312,27 +449,27 @@ impl<'a> Machine<'a> {
                 } else {
                     let (status, from, n) =
                         self.text_item(h == Host::Line, a[2] as usize, a[3] as usize);
-                    self.memory[a[1] as usize..][..n].copy_from_slice(&self.input[from..from + n]);
+                    self.memory.put(a[1], &self.input[from..from + n]);
                     r = [status, a[1], n as u64];
                 }
                 work = (self.at - before) as u64 / 4;
             }
             Host::Parse(ty) => {
-                let [code, bits] = parse_text(ty, &self.memory[span(a[0], a[1])]);
+                let [code, bits] = parse_text(ty, self.memory.bytes(a[0], a[1] as usize));
                 (r[0], r[1]) = (code, bits);
                 work = a[1];
             }
             Host::Sort(ty) => {
-                let n = size(ty) as usize;
+                let n = size(ty);
                 let mut items = Vec::with_capacity(a[1] as usize);
-                for i in 0..a[1] as usize {
-                    let v = self.read(ty, a[0] as usize + i * n);
+                for i in 0..a[1] {
+                    let v = self.read(ty, a[0] + i * n);
                     items.push((sort_key(ty, v), v));
                 }
                 arrange(&mut items);
                 for (i, (_, v)) in items.iter().enumerate() {
-                    let at = a[0] as usize + i * n;
-                    self.memory[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+                    let v = &v.to_le_bytes()[..n as usize];
+                    self.memory.put(a[0] + i as u64 * n, v);
                 }
                 work = a[1] * 8;
             }
@@ -343,7 +480,7 @@ impl<'a> Machine<'a> {
                 r[1] = self.args[i + 1] - r[0];
             }
             Host::Count8 | Host::Find8 => {
-                let bytes = &self.memory[span(a[0], a[1])];
+                let bytes = self.memory.bytes(a[0], a[1] as usize);
                 work = a[1] / 16;
                 r[0] = if h == Host::Count8 {
                     bytes.iter().filter(|b| **b == a[2] as u8).count() as u64
@@ -353,53 +490,70 @@ impl<'a> Machine<'a> {
             }
             Host::Sum8 => {
                 work = a[1] / 16;
-                r[0] = self.memory[span(a[0], a[1])]
-                    .iter()
-                    .map(|b| u64::from(*b))
-                    .sum();
+                let bytes = self.memory.bytes(a[0], a[1] as usize);
+                r[0] = bytes.iter().map(|b| u64::from(*b)).sum();
             }
             Host::Zero => {
                 work = a[1] / 16;
-                self.memory[span(a[0], a[1])].fill(0);
+                self.memory.space(a[0], a[1] as usize).fill(0);
             }
             Host::Copy => {
                 work = a[1] / 16;
-                self.memory.copy_within(span(a[0], a[1]), a[2] as usize);
+                self.memory.copy(a[0], a[1] as usize, a[2]);
             }
-            Host::Equal => {
+            Host::Equal | Host::Less => {
                 work = a[1] / 16;
-                r[0] = (self.memory[span(a[0], a[1])] == self.memory[span(a[2], a[3])]).into();
+                let [x, y] =
+                    [(a[0], a[1]), (a[2], a[3])].map(|(at, n)| self.memory.bytes(at, n as usize));
+                r[0] = if h == Host::Less { x < y } else { x == y }.into();
             }
             Host::Dict => {
-                let at = a[0] as usize;
-                self.memory[at..at + 32 + 4 * (1 + a[3] as usize)].fill(0);
+                self.memory
+                    .space(a[0], 32 + 4 * (1 + a[3] as usize))
+                    .fill(0);
                 for (i, v) in a[1..].iter().enumerate() {
-                    self.memory[at + 8 * (i + 1)..][..8].copy_from_slice(&v.to_le_bytes());
+                    self.memory.put(a[0] + 8 * (i as u64 + 1), &v.to_le_bytes());
                 }
                 work = a[3] / 2;
             }
-            Host::Slot => {
-                work = 4 + a[2] / 8;
-                r[0] = self.slot(a[0] as usize, span(a[1], a[2]), a[3] != 0);
+            Host::Table => {
+                let first = [0, MARK, 0, FIRST].map(u64::to_le_bytes);
+                self.memory.put(a[0], first.as_flattened());
+                self.memory.space(a[0] + 32, 64).fill(0);
             }
-            Host::Key => {
-                let key = self.key(a[0] as usize, a[1] as usize);
-                (r[0], r[1]) = (key.start as u64, key.len() as u64);
+            Host::Show(_) | Host::ShowFixed => {
+                let text = match h {
+                    Host::Show(Ty::I(_)) => (a[1] as i64).to_string(),
+                    Host::Show(Ty::Bool) => (a[1] != 0).to_string(),
+                    Host::Show(ty) if ty.float() => show_float(ty, a[1]),
+                    Host::Show(_) => a[1].to_string(),
+                    _ => show_fixed(f64::from_bits(a[1]), a[2] as usize),
+                };
+                self.memory.put(a[0], text.as_bytes());
+                (work, r[0]) = (2, text.len() as u64);
+            }
+            Host::Slot | Host::SlotAny => {
+                work = 4 + a[2] / 8;
+                r[0] = self.slot(a[0], (a[1], a[2]), a[3] != 0);
+            }
+            Host::Key | Host::KeyAny => {
+                (r[0], r[1]) = self.key(a[0], a[1]);
             }
             Host::Cut => {
-                let text = &self.memory[span(a[0], a[1])];
+                let text = self.memory.bytes(a[0], a[1] as usize);
                 let (start, size) = cut(text, a[2], a[3]);
                 work = (start + size) as u64 / 16;
                 (r[0], r[1]) = (a[0] + start as u64, size as u64);
             }
             Host::Utf8 => {
                 work = a[1] / 16;
-                r[0] = std::str::from_utf8(&self.memory[span(a[0], a[1])])
+                r[0] = std::str::from_utf8(self.memory.bytes(a[0], a[1] as usize))
                     .map_or(u64::MAX, |s| s.chars().count() as u64);
             }
             Host::Hex => {
                 let mut text = String::new();
-                for b in &self.memory[span(a[0], a[1].min(self.limit as u64))] {
+                let n = a[1].min(self.limits.output as u64);
+                for b in self.memory.bytes(a[0], n as usize) {
                     text.push_str(&format!("{b:02x}"));
                 }
                 text.push('\n');
@@ -413,48 +567,76 @@ impl<'a> Machine<'a> {
         (work, r)
     }
 
-    /// The bytes of one key in the layout of `dict.c`.
-    fn key(&self, at: usize, i: usize) -> std::ops::Range<usize> {
-        let word = |k: usize| self.read(U64, at + 8 * k) as usize;
-        let ends = at + 32 + 4 * (word(3) + 1);
-        let end = |i: usize| self.read(Ty::U(32), ends + 4 * i) as usize;
-        let bytes = ends + 4 * word(1);
-        bytes + if i > 0 { end(i - 1) } else { 0 }..bytes + end(i)
+    /// Address and length of one key in the layout of `dict.c`.
+    fn key(&self, at: u64, i: u64) -> (u64, u64) {
+        let (ends, bytes) = self.parts(at);
+        let end = |i| self.read(Ty::U(32), ends + 4 * i);
+        let from = if i > 0 { end(i - 1) } else { 0 };
+        (bytes + from, end(i) - from)
     }
-    fn slot(&mut self, at: usize, key: std::ops::Range<usize>, add: bool) -> u64 {
-        let word = |k: usize| self.read(U64, at + 8 * k);
-        let (len, keys, room, mask) = (word(0), word(1), word(2), word(3));
+    /// Where a dict keeps the end of each key, and the keys.
+    fn parts(&self, at: u64) -> (u64, u64) {
+        let word = |k: u64| self.read(U64, at + 8 * k);
+        if word(1) == MARK {
+            return (at + ENDS, at + ENDS + 4 * KEYS);
+        }
+        let ends = at + 32 + 4 * (word(3) + 1);
+        (ends, ends + 4 * word(1))
+    }
+    fn hash(&self, key: (u64, u64)) -> u64 {
         let mut h = crate::memory::Quick::default();
-        std::hash::Hasher::write(&mut h, &self.memory[key.clone()]);
-        let mut i = std::hash::Hasher::finish(&h) & mask;
+        std::hash::Hasher::write(&mut h, self.memory.bytes(key.0, key.1 as usize));
+        std::hash::Hasher::finish(&h)
+    }
+    /// Double the index of a dict that grows.
+    fn widen(&mut self, at: u64, mask: u64) {
+        self.memory.put(at + 24, &mask.to_le_bytes());
+        let mut index = vec![0u32; mask as usize + 1];
+        for i in 0..self.read(U64, at) {
+            let mut k = self.hash(self.key(at, i)) & mask;
+            while index[k as usize] != 0 {
+                k = (k + 1) & mask;
+            }
+            index[k as usize] = i as u32 + 1;
+        }
+        let bytes: Vec<_> = index.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.memory.put(at + 32, &bytes);
+    }
+    fn slot(&mut self, at: u64, key: (u64, u64), add: bool) -> u64 {
+        let word = |k: u64| self.read(U64, at + 8 * k);
+        let text = |(at, n): (u64, u64)| self.memory.bytes(at, n as usize);
+        let (len, keys, room, mask) = (word(0), word(1), word(2), word(3));
+        let grows = keys == MARK;
+        let (keys, room) = if grows { (KEYS, ROOM) } else { (keys, room) };
+        let mut i = self.hash(key) & mask;
         loop {
-            match self.read(Ty::U(32), at + 32 + 4 * i as usize) {
+            match self.read(Ty::U(32), at + 32 + 4 * i) {
                 0 if !add => return len,
                 0 => break,
-                k if self.memory[self.key(at, k as usize - 1)] == self.memory[key.clone()] => {
-                    return k - 1;
-                }
+                k if text(self.key(at, k - 1)) == text(key) => return k - 1,
                 _ => i = (i + 1) & mask,
             }
         }
         let used = match len {
             0 => 0,
             n => {
-                let last = self.key(at, n as usize - 1);
-                last.end - self.key(at, 0).start
+                let last = self.key(at, n - 1);
+                last.0 + last.1 - self.key(at, 0).0
             }
         };
-        if len == keys || key.len() > room as usize - used {
+        if len == keys || key.1 > room - used {
             return u64::MAX;
         }
-        let ends = at + 32 + 4 * (mask as usize + 1);
-        let to = ends + 4 * keys as usize + used;
-        let end = (used + key.len()) as u32;
-        self.memory.copy_within(key, to);
-        self.memory[ends + 4 * len as usize..][..4].copy_from_slice(&end.to_le_bytes());
-        self.memory[at + 32 + 4 * i as usize..][..4]
-            .copy_from_slice(&(len as u32 + 1).to_le_bytes());
-        self.memory[at..at + 8].copy_from_slice(&(len + 1).to_le_bytes());
+        let (ends, bytes) = self.parts(at);
+        self.memory.copy(key.0, key.1 as usize, bytes + used);
+        let end = (used + key.1) as u32;
+        self.memory.put(ends + 4 * len, &end.to_le_bytes());
+        let entry = (len as u32 + 1).to_le_bytes();
+        self.memory.put(at + 32 + 4 * i, &entry);
+        self.memory.put(at, &(len + 1).to_le_bytes());
+        if grows && 2 * len >= mask && !self.memory.full {
+            self.widen(at, 2 * mask + 1);
+        }
         len
     }
 
@@ -570,4 +752,16 @@ fn cut(text: &[u8], separator: u64, index: u64) -> (usize, usize) {
         }
         (at, left) = (at + size + 1, left - 1);
     }
+}
+
+/// The registers that calls must keep for a function in a group.
+fn registers(f: &Func) -> Vec<Reg> {
+    if f.group == 0 {
+        return Vec::new();
+    }
+    let mut all = f.params.clone();
+    f.ops.iter().for_each(|op| writes(op, |r| all.push(r)));
+    all.sort_unstable();
+    all.dedup();
+    all
 }

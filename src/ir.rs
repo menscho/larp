@@ -124,12 +124,22 @@ pub enum Host {
     Copy,
     /// a length b length -> equal
     Equal,
+    Less,
     /// dict keys bytes mask. Prepare an empty dict.
     Dict,
     /// dict address length add -> position
     Slot,
     /// dict index -> address length
     Key,
+    /// dict. Prepare an empty dict that grows.
+    Table,
+    /// Like Slot and Key, for a dict of either kind.
+    SlotAny,
+    KeyAny,
+    /// destination value -> length. Write a number as text.
+    Show(Ty),
+    /// destination f64 digits -> length
+    ShowFixed,
     /// address length separator index -> address length
     Cut,
     /// address length -> scalar count or u64 maximum
@@ -226,6 +236,19 @@ pub enum Op {
     },
 }
 
+pub fn writes(op: &Op, mut f: impl FnMut(Reg)) {
+    match op {
+        Op::Set { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => f(*d),
+        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
+        _ => {}
+    }
+}
+
 /// Bytes reserved for the scanner state of one stream.
 pub const STATE: u64 = 64;
 
@@ -241,15 +264,61 @@ pub fn room(op: &str, cap: u64) -> u64 {
     }
 }
 
+/// How many calls of functions that can call each other may be active.
+pub const NEST: u64 = 100_000;
+/// The most bytes of buffers in one such function.
+pub const ACTIVATION: u64 = 64 << 20;
+/// The most address space that growing memory can reserve.
+pub const ARENA: u64 = 1 << 46;
+/// What a list without a limit can hold, and one in a recursive function.
+pub const GROWTH: u64 = 1 << 30;
+pub const LOCAL: u64 = 32 << 20;
+/// The most bytes that a list with a limit can hold.
+pub const LARGEST: u64 = 1 << 40;
+/// The widest text of a number.
+pub const SHOWN: u64 = 336;
+
+/// Address space for so many bytes that grow.
+pub fn region(bytes: u64) -> u64 {
+    bytes.max(4096).next_power_of_two()
+}
+
+/// A dict that grows keeps its index, the ends of its keys and their bytes in
+/// three regions, one after the other. Its second word is marked.
+pub const TABLE: [u64; 3] = [ENDS, 4 * KEYS, ROOM];
+pub const MARK: u64 = 1 << 63;
+pub const KEYS: u64 = 1 << 26;
+pub const ENDS: u64 = 1 << 30;
+pub const ROOM: u64 = 1 << 30;
+/// The mask of its first index.
+pub const FIRST: u64 = 15;
+
 #[derive(Clone, Default)]
 pub struct Func {
     pub ops: Vec<Op>,
     pub params: Vec<Reg>,
     pub returns: Vec<Ty>,
+    /// Functions that can call each other share a number, others have zero.
+    /// Their last parameter counts the active calls of the group, from zero.
+    pub group: u32,
 }
 
-/// Registers are numbered across the whole module. Calls cannot recurse, so
-/// one value per register is enough.
+/// Equal regions of growing memory at `start`, each `1 << shift` bytes.
+/// Elements never move, and only the pages in use are resident.
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub start: u64,
+    pub shift: u32,
+    pub count: u64,
+}
+impl Area {
+    pub fn end(&self) -> u64 {
+        self.start + (self.count << self.shift)
+    }
+}
+
+/// Registers are numbered across the whole module and hold one value each. A
+/// call inside a group of mutual callers keeps the registers of its caller.
 #[derive(Clone, Default)]
 pub struct Module {
     pub funcs: Vec<Func>,
@@ -257,9 +326,20 @@ pub struct Module {
     pub regs: Vec<Ty>,
     pub data: Vec<u8>,
     pub storage: u32,
+    /// Growing memory, in order. If there is any, storage begins with a word
+    /// for its address.
+    pub areas: Vec<Area>,
     pub traps: Vec<String>,
 }
 impl Module {
+    /// Bytes of address space to reserve.
+    pub fn arena(&self) -> u64 {
+        self.areas.last().map_or(0, Area::end)
+    }
+    /// Whether the program recurses or uses memory that grows.
+    pub fn grows(&self) -> bool {
+        !self.areas.is_empty() || self.funcs.iter().any(|f| f.group != 0)
+    }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {
         use Host::{Digits, Line, Read, Word};

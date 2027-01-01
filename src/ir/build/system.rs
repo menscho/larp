@@ -1,6 +1,5 @@
 //! Windows services. The checker has established effects and buffer ownership.
 use super::*;
-use crate::storage::{Layout, Lifetimes};
 
 macro_rules! services {
     ($($name:ident => $symbol:literal),* $(,)?) => {
@@ -68,31 +67,6 @@ services! {
 }
 
 impl<'a> Builder<'a> {
-    // The checker budgets bytes after the last use of each view. Treat
-    // other live storage as a prefix that this sequence cannot reclaim.
-    fn byte_layout(&self) -> Layout {
-        let mut layout = Layout::default();
-        layout.reserve(&mut Layout::default(), Ty::U(8), self.active);
-        layout
-    }
-
-    pub(super) fn byte_buffer(&mut self, id: &Node, n: u64, plan: &mut Lifetimes) -> R<Src> {
-        let (at, _) = plan.allocate(
-            id.name().unwrap(),
-            Ty::U(8),
-            n as u32,
-            &mut self.byte_layout(),
-            &mut Layout::default(),
-        );
-        self.storage_at(at, n, true, id)
-    }
-
-    pub(super) fn expire_bytes(&mut self, plan: &mut Lifetimes, i: usize) {
-        let mut layout = self.byte_layout();
-        plan.expire(i, &mut layout);
-        self.active = layout.bytes() as u32;
-    }
-
     pub(super) fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))
@@ -119,7 +93,13 @@ impl<'a> Builder<'a> {
             return self.no("worker", n);
         };
         self.signature(j);
-        Ok(Src::K(j as u64))
+        if self.groups[j] == 0 {
+            return Ok(Src::K(j as u64));
+        }
+        self.workers.push(j);
+        Ok(Src::K(
+            (self.functions.len() + self.workers.len() - 1) as u64,
+        ))
     }
 
     fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
