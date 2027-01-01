@@ -19,6 +19,41 @@ fn kernel(h: Host, args: &[Src], d: &[Reg]) -> Op {
     }
 }
 
+// Single-view kernels. The wide modes agree with LANES in host.c.
+#[derive(Clone, Copy)]
+enum Action {
+    Fill,
+    Add,
+    Sub,
+    Mul,
+    Count,
+    Find,
+    Sum,
+}
+
+fn lanes(ty: Ty, action: Action, base: Src, n: Src, key: Src) -> Option<(Host, Vec<Src>)> {
+    let name = match ty {
+        Ty::U(32) => "host_u32",
+        U => "host_u64",
+        Ty::F(32) => "host_f32",
+        Ty::F(64) => "host_f64",
+        Ty::U(8) | Ty::Bool => {
+            return Some(match action {
+                Action::Fill | Action::Add if ty != Ty::Bool => (
+                    Host::Vector("host_map8"),
+                    vec![base, n, key, K(action as u64)],
+                ),
+                Action::Count => (Host::Count8, vec![base, n, key]),
+                Action::Find if ty != Ty::Bool => (Host::Find8, vec![base, n, key]),
+                Action::Sum => (Host::Sum8, vec![base, n]),
+                _ => return None,
+            });
+        }
+        _ => return None,
+    };
+    Some((Host::Vector(name), vec![base, n, key, K(action as u64)]))
+}
+
 struct Facts<F> {
     local: F,
     reads: Vec<usize>,
@@ -420,143 +455,233 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         Some(())
     }
 
-    // An early exit sets the user's destination only on a hit.
-    fn find(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+    // A unit-stride traversal with one optional load. Every removed guard
+    // must check this exact range. A second view is allowed only for a
+    // forward byte copy, which preserves overlapping dependencies.
+    fn linear(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
         self.starts_at_zero(ops, start, end, i, n)?;
-        let body = match &ops[start..end - 1] {
-            [
-                Guard {
-                    op: Lt,
-                    ty: U,
-                    a,
-                    b,
-                    ..
-                },
-                tail @ ..,
-            ] if *a == R(i) && *b == n => tail,
-            body => body,
-        };
-        let [
-            Load {
-                ty: Ty::U(8),
-                base,
-                i: index,
-                d,
-            },
-            Branch {
-                op: Eq,
-                ty: Ty::U(8),
-                a: value,
-                b: key,
-                when: false,
-                to,
-            },
-            Set { d: out, s },
-            Jump { to: stop },
-        ] = body
-        else {
-            return None;
-        };
-        if *index != R(i)
-            || *value != R(*d)
-            || *to as usize != end - 1
-            || *s != R(i)
-            || *stop as usize != end + 1
-            || [*base, *key, n].contains(&R(i))
-            || !self.closed(&ops[start..=end], &[i, *out])
-        {
-            return None;
-        }
-        let (out, stop) = (*out, *stop);
-        ops[start] = kernel(Host::Find8, &[*base, n, *key], &[i]);
-        ops[start + 1] = Branch {
-            op: Eq,
-            ty: U,
-            a: R(i),
-            b: n,
-            when: true,
-            to: stop,
-        };
-        ops[start + 2] = Set { d: out, s: R(i) };
-        ops[start + 3..=end].fill(Set { d: i, s: R(i) });
-        Some(())
-    }
-
-    fn bytes(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
-        self.starts_at_zero(ops, start, end, i, n)?;
-        if self.weighted(ops, start, end, i, n).is_some() {
-            return Some(());
-        }
-        let strip = |body: &[Op]| match body.first() {
-            Some(Guard {
-                op: Lt,
-                ty: U,
-                a,
-                b,
-                ..
-            }) if *a == R(i) && *b == n => 1,
-            _ => 0,
+        let skip = |body: &[Op]| {
+            usize::from(matches!(body.first(),
+            Some(Guard {op:Lt, ty:U,a,b,..}) if *a==R(i) && *b==n))
         };
         let body = &ops[start..end - 1];
-        let body = &body[strip(body)..];
-        let (h, args) = match body {
-            [
-                Op::Store {
-                    ty: Ty::U(8),
-                    base,
-                    i: index,
-                    v,
-                },
-            ] if *index == R(i) => (Host::Vector("host_map8"), vec![*base, n, *v, K(0)]),
-            [
-                Load {
-                    ty: Ty::U(8),
-                    base: src,
-                    i: at,
-                    d,
-                },
-                tail @ ..,
-            ] if *at == R(i) => match &tail[strip(tail)..] {
+        let body = &body[skip(body)..];
+        let back = self.edges[end - 1];
+        let mut carried = vec![i];
+        let mut result = vec![];
+        let mut after = vec![Set { d: i, s: n }];
+        let (h, args) = if let [Op::Store { ty, base, i: at, v }] = body {
+            if back != 0 || *at != R(i) {
+                return None;
+            }
+            lanes(*ty, Action::Fill, *base, n, *v)?
+        } else {
+            let [Load { ty, base, i: at, d }, tail @ ..] = body else {
+                return None;
+            };
+            if *at != R(i) {
+                return None;
+            }
+            let (ty, base, x) = (*ty, *base, R(*d));
+            let tail = &tail[skip(tail)..];
+            match tail {
                 [
                     Op::Store {
                         ty: Ty::U(8),
-                        base,
-                        i: index,
+                        base: dst,
+                        i: at,
                         v,
                     },
-                ] if *index == R(i) && *v == R(*d) => (Host::Copy, vec![*src, n, *base]),
+                ] if back == 0 && ty == Ty::U(8) && *at == R(i) && *v == x => {
+                    (Host::Copy, vec![base, n, *dst])
+                }
                 [
-                    Bin {
-                        op: Add,
-                        ty: Ty::U(8),
-                        d: t,
+                    Bin { op, ty: t, a, b, d },
+                    Op::Store {
+                        ty: u,
+                        base: dst,
+                        i: at,
+                        v,
+                    },
+                ] if back == 0
+                    && *t == ty
+                    && *u == ty
+                    && *dst == base
+                    && *at == R(i)
+                    && *v == R(*d)
+                    && *a == x =>
+                {
+                    let action = match op {
+                        Add => Action::Add,
+                        Sub => Action::Sub,
+                        Mul => Action::Mul,
+                        _ => return None,
+                    };
+                    lanes(ty, action, base, n, *b)?
+                }
+                [
+                    Branch {
+                        op: Eq,
+                        ty: t,
                         a,
                         b,
+                        when: false,
+                        to,
                     },
-                    Op::Store {
-                        ty: Ty::U(8),
-                        base,
-                        i: index,
-                        v,
-                    },
-                ] if *index == R(i) && base == src && *a == R(*d) && *v == R(*t) => {
-                    (Host::Vector("host_map8"), vec![*base, n, *b, K(1)])
+                    Set { d: out, s },
+                    Jump { to: stop },
+                ] if back == 1
+                    && *t == ty
+                    && *a == x
+                    && *s == R(i)
+                    && *to as usize == end - 1
+                    && *stop as usize == end + 1 =>
+                {
+                    // A user loop leaves its destination untouched on a miss.
+                    carried.push(*out);
+                    result.push(i);
+                    after = vec![
+                        Branch {
+                            op: Eq,
+                            ty: U,
+                            a: R(i),
+                            b: n,
+                            when: true,
+                            to: *stop,
+                        },
+                        Set { d: *out, s: R(i) },
+                    ];
+                    lanes(ty, Action::Find, base, n, *b)?
                 }
-                _ => return self.reduce(ops, start, end, i, n),
-            },
-            _ => return self.reduce(ops, start, end, i, n),
+                [
+                    Set { d: out, s },
+                    Branch {
+                        op: Eq,
+                        ty: t,
+                        a,
+                        b,
+                        when: true,
+                        to,
+                    },
+                ] if back == 0
+                    && *t == ty
+                    && *a == x
+                    && *s == R(i)
+                    && *to as usize == end + 2
+                    && matches!(ops.get(end+1),Some(Set {d,s}) if d==out && *s==n) =>
+                {
+                    carried.push(*out);
+                    result.push(i);
+                    after = vec![Set { d: *out, s: R(i) }, Jump { to: *to }];
+                    lanes(ty, Action::Find, base, n, *b)?
+                }
+                _ if back == 0 => {
+                    let (input, from, cmp, rest) = match tail {
+                        [Bin { op, ty: t, a, b, d }, rest @ ..]
+                            if *t == ty && *a == x && op.compares() =>
+                        {
+                            (R(*d), Ty::Bool, Some((*op, *b)), rest)
+                        }
+                        _ => (x, ty, None, tail),
+                    };
+                    let acc = if matches!(from, Ty::F(_)) {
+                        Ty::F(64)
+                    } else {
+                        U
+                    };
+                    let (wide, rest) = match rest {
+                        [Cast { from: f, to, d, a }, rest @ ..]
+                            if *f == from && *to == acc && *a == input =>
+                        {
+                            (R(*d), rest)
+                        }
+                        _ if from != Ty::F(32) => (input, rest),
+                        _ => return None,
+                    };
+                    let [
+                        Bin {
+                            op: Add,
+                            ty: t,
+                            d: out,
+                            a: R(sum),
+                            b,
+                        },
+                        tail @ ..,
+                    ] = rest
+                    else {
+                        return None;
+                    };
+                    if *t != acc
+                        || *b != wide
+                        || *sum == i
+                        || wide == R(*sum)
+                        || !match tail {
+                            [] => out == sum,
+                            [Set { d, s }] => d == sum && *s == R(*out),
+                            _ => false,
+                        }
+                    {
+                        return None;
+                    }
+                    carried.push(*sum);
+                    if acc == Ty::F(64) {
+                        // Pass the initial accumulator to keep every rounding in order.
+                        result.push(*sum);
+                    } else {
+                        let R(tmp) = wide else { return None };
+                        result.push(tmp);
+                        after.insert(
+                            0,
+                            Bin {
+                                op: Add,
+                                ty: U,
+                                d: *sum,
+                                a: R(*sum),
+                                b: wide,
+                            },
+                        );
+                    }
+                    match cmp {
+                        None => lanes(
+                            ty,
+                            Action::Sum,
+                            base,
+                            n,
+                            if acc == U { K(0) } else { R(*sum) },
+                        )?,
+                        Some((Eq, key)) => lanes(ty, Action::Count, base, n, key)?,
+                        Some((op, key)) if ty == Ty::U(8) => {
+                            let mode = match op {
+                                Lt => 0,
+                                Le => 1,
+                                Ge => 2,
+                                Gt => 3,
+                                Ne => 4,
+                                _ => return None,
+                            };
+                            (Host::Vector("host_compare8"), vec![base, n, key, K(mode)])
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
         };
-        if !self.closed(&ops[start..=end], &[i])
-            || ops[start..end]
-                .iter()
-                .filter_map(super::pure)
-                .any(|r| args.contains(&R(r)))
+        let initial =
+            matches!(h, Host::Vector("host_f32" | "host_f64")) && args[3] == K(Action::Sum as u64);
+        if ops[start..end].iter().filter_map(super::pure).any(|r| {
+            args.iter()
+                .enumerate()
+                .any(|(j, a)| *a == R(r) && !(initial && j == 2))
+        }) || !self.closed(&ops[start..=end], &carried)
         {
             return None;
         }
-        ops[start] = kernel(h, &args, &[]);
-        ops[start + 1] = Set { d: i, s: n };
-        ops[start + 2..=end].fill(Set { d: i, s: R(i) });
+        ops[start] = kernel(h, &args, &result);
+        ops[start + 1..=end].fill(Set { d: i, s: R(i) });
+        for (dst, op) in ops[start + 1..=end].iter_mut().zip(after) {
+            *dst = op;
+        }
         Some(())
     }
 
@@ -626,124 +751,6 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         ops[start + 2..=end].fill(Set { d: i, s: R(i) });
         Some(())
     }
-
-    fn reduce(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
-        let body = &ops[start..end - 1];
-        let body = match body {
-            [
-                Guard {
-                    op: Lt,
-                    ty: U,
-                    a,
-                    b,
-                    ..
-                },
-                tail @ ..,
-            ] if *a == R(i) && *b == n => tail,
-            other => other,
-        };
-        let [
-            Load {
-                ty,
-                base,
-                i: index,
-                d,
-            },
-            rest @ ..,
-        ] = body
-        else {
-            return None;
-        };
-        if *index != R(i) || !matches!(ty, Ty::U(8) | Ty::Bool) {
-            return None;
-        }
-        let mut args = vec![*base, n];
-        let (h, input, rest) = match rest {
-            [
-                Bin {
-                    op,
-                    ty: t,
-                    a,
-                    b,
-                    d: key,
-                },
-                tail @ ..,
-            ] if *t == *ty && *a == R(*d) && op.compares() => {
-                args.push(*b);
-                let h = if *op == Eq {
-                    Host::Count8
-                } else if *ty == Ty::U(8) {
-                    // Count below the threshold, optionally including it or inverting the result.
-                    args.push(K(match op {
-                        Lt => 0,
-                        Le => 1,
-                        Ge => 2,
-                        Gt => 3,
-                        Ne => 4,
-                        _ => return None,
-                    }));
-                    Host::Vector("host_compare8")
-                } else {
-                    return None;
-                };
-                (h, *key, tail)
-            }
-            _ => (Host::Sum8, *d, rest),
-        };
-        let cast = if h == Host::Sum8 { *ty } else { Ty::Bool };
-        let (wide, rest) = match rest {
-            [Cast { from, to: U, d, a }, tail @ ..] if *from == cast && *a == R(input) => {
-                (*d, tail)
-            }
-            _ if cast == Ty::Bool => (input, rest),
-            _ => return None,
-        };
-        let [
-            Bin {
-                op: Add,
-                ty: U,
-                d: out,
-                a: R(sum),
-                b,
-            },
-            tail @ ..,
-        ] = rest
-        else {
-            return None;
-        };
-        if *b != R(wide)
-            || !match tail {
-                [] => out == sum,
-                [Set { d, s: R(t) }] => d == sum && t == out,
-                _ => false,
-            }
-        {
-            return None;
-        }
-        let sum = *sum;
-        if i == sum
-            || wide == sum
-            || wide == i
-            || ops[start..end]
-                .iter()
-                .filter_map(super::pure)
-                .any(|r| args.contains(&R(r)))
-            || !self.closed(&ops[start..=end], &[sum, i])
-        {
-            return None;
-        }
-        ops[start] = kernel(h, &args, &[wide]);
-        ops[start + 1] = Bin {
-            op: Add,
-            ty: U,
-            d: sum,
-            a: R(sum),
-            b: R(wide),
-        };
-        ops[start + 2] = Set { d: i, s: n };
-        ops[start + 3..=end].fill(Set { d: sum, s: R(sum) });
-        Some(())
-    }
 }
 
 pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize, threaded: bool) {
@@ -787,11 +794,14 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
             continue;
         }
         if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
-            if facts.edges[end - 1] == 1 {
-                facts.find(ops, start, end, i, n);
-            } else if facts.edges[end - 1] == 0 && facts.axpy(ops, start, end, i, n).is_none() {
-                facts.bytes(ops, start, end, i, n);
+            if facts.edges[end - 1] == 0
+                && (facts.axpy(ops, start, end, i, n).is_some()
+                    || (facts.starts_at_zero(ops, start, end, i, n).is_some()
+                        && facts.weighted(ops, start, end, i, n).is_some()))
+            {
+                continue;
             }
+            facts.linear(ops, start, end, i, n);
         } else if facts.edges[end - 1] == 0 {
             facts.stride(ops, start, end, i, n);
         }
@@ -877,6 +887,33 @@ mod tests {
             "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))",
             map
         ));
+    }
+
+    #[test]
+    fn wide() {
+        for ty in ["u32", "u64", "f32", "f64"] {
+            let h = Host::Vector(match ty {
+                "u32" => "host_u32",
+                "u64" => "host_u64",
+                "f32" => "host_f32",
+                _ => "host_f64",
+            });
+            for body in [
+                "(map x a (+ x 1)) (print (get a 4))",
+                "(print (sum a))",
+                "(print (count_eq a 1))",
+                "(print (find_eq a 1))",
+            ] {
+                assert!(
+                    uses(&format!("(buf a {ty} 1025) (put a 4 1) {body}"), h),
+                    "{ty} {body}"
+                );
+            }
+            assert!(!uses(
+                &format!("(buf a {ty} 256) (for i 0 257 (put a i 1)) (print (sum i 0 5 i))"),
+                h
+            ));
+        }
     }
 
     #[test]
