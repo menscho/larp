@@ -18,6 +18,7 @@ mod modules;
 mod observe;
 #[cfg(windows)]
 mod pe;
+mod plain;
 mod program;
 mod records;
 mod storage;
@@ -443,6 +444,18 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         }
         _ => {}
     }
+    if plain::is(src) {
+        if !matches!(opt.cmd.as_str(), "check" | "eval" | "run" | "build") {
+            let text = format!("{} needs a program in the prefix form", opt.cmd);
+            return Err(failure("E_PLAIN", text));
+        }
+        let p = program::plain(src)?;
+        return if opt.cmd == "eval" {
+            evaluate(p, &opt.args)
+        } else {
+            finish(opt, p, program::Goal::Build)
+        };
+    }
     let nodes = syntax::parse(src)?;
     if opt.cmd == "diff" {
         return compare(opt, &nodes);
@@ -490,6 +503,11 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     if opt.cmd == "eval" {
         return evaluate(p, &opt.args);
     }
+    finish(opt, p, goal)
+}
+
+/// Report, build or run a checked program.
+fn finish(opt: &Options, p: program::Program, goal: program::Goal) -> Result<i32> {
     let summary = format!(
         "{} buffer bytes, {} stored, call depth {}, {} tests",
         p.report["buffer_bytes"],
@@ -665,7 +683,9 @@ fn run() -> i32 {
         file.clone_from(&opt.file);
         if !file.is_empty() && opt.cmd != "doc" {
             src = read_source(&file)?;
-            sources = modules::expand(&file, &mut src)?;
+            if !plain::is(&src) {
+                sources = modules::expand(&file, &mut src)?;
+            }
         }
         execute(&opt, &src)
     });

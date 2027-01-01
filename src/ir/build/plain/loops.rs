@@ -30,6 +30,12 @@ pub enum Iter<'a> {
         it: Box<Self>,
     },
     Zip(Vec<Self>, &'a Node<'a>),
+    /// The columns of a list of rows.
+    Turn {
+        v: Value,
+        i: Reg,
+        n: Src,
+    },
     /// A generator, whose names live in a scope of their own.
     Gen {
         it: Box<Self>,
@@ -75,7 +81,7 @@ impl<'a> Plain<'a> {
         let d = self.b.reg(U64);
         let done = self.b.label();
         self.b.set(d, Src::K(0));
-        let mut side = |p: &mut Self, up: bool| {
+        let side = |p: &mut Self, up: bool| {
             let (lo, hi) = if up { (from, end) } else { (end, from) };
             p.b.branch(Bin::Ge, I64, lo, hi, true, done);
             let room = p.b.bin(Bin::Sub, U64, hi, lo);
@@ -143,6 +149,14 @@ impl<'a> Plain<'a> {
                         let i = self.start(from);
                         return Ok(Iter::Count { i, it });
                     }
+                    ("zip", [x]) if matches!(x.call(), Ok(("*", _))) => {
+                        let v = self.load_at(&x.call()?.1[0])?;
+                        let v = self.list_of(&v, x.span)?;
+                        let v = self.keep(&v);
+                        let n = self.lib("_least", &[v.clone()], x.span)?.p[0];
+                        let i = self.start(Src::K(0));
+                        return Ok(Iter::Turn { v, i, n });
+                    }
                     ("zip", args) if !args.iter().any(|a| matches!(a.call(), Ok(("*" | "named", _)))) => {
                         let mut all = Vec::new();
                         for x in args {
@@ -166,6 +180,9 @@ impl<'a> Plain<'a> {
                     ("open" | "sys.stdin.readlines" | "sys.stdin.buffer.readlines", _) => {
                         return Ok(Iter::Lines(self.stream(f, args)));
                     }
+                    ("zip" | "enumerate" | "map" | "filter" | "iter" | "reversed", _) => {
+                        return self.plain(n, "this call is not supported with these arguments");
+                    }
                     _ => {}
                 }
             }
@@ -184,7 +201,7 @@ impl<'a> Plain<'a> {
         let v = self.load_at(n)?;
         self.over(&v, n.span)
     }
-    fn entries(&mut self, d: &Value, what: u64, at: Span) -> Result<Iter<'a>> {
+    pub fn entries(&mut self, d: &Value, what: u64, at: Span) -> Result<Iter<'a>> {
         if !matches!(d.t, T::Dict(..) | T::Any) {
             return Err(at.err("E_TYPE", format!("expected dict, found {}", self.show(d.t))));
         }
@@ -210,7 +227,7 @@ impl<'a> Plain<'a> {
                 let i = self.start(Src::K(0));
                 Iter::List { v, i }
             }
-            T::Tuple(_) => {
+            T::Tuple(_) | T::Row(_) => {
                 let v = self.list_of(&v, at)?;
                 let i = self.start(Src::K(0));
                 Iter::List { v, i }
@@ -358,6 +375,15 @@ impl<'a> Plain<'a> {
                     items.push(self.step(it, stop, at)?);
                 }
                 Ok(self.pack(n, &items))
+            }
+            Iter::Turn { v, i, n } => {
+                self.b.branch(Bin::Lt, U64, Src::R(*i), *n, false, stop);
+                let args = [v.clone(), Value::new(T::Int, &[Src::R(*i)])];
+                let r = self.lib("_turn", &args, at)?;
+                let next = self.b.bin(Bin::Add, U64, Src::R(*i), one);
+                self.b.set(*i, next);
+                let T::List(c) = r.t else { return Ok(r) };
+                Ok(Value { t: T::Row(c), p: r.p })
             }
             Iter::Map { f, of } => {
                 let mut args = Vec::new();

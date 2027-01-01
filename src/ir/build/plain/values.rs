@@ -14,7 +14,7 @@ impl<'a> Plain<'a> {
         self.b.ops.push(Op::Load { ty, d, base, i });
         Src::R(d)
     }
-    fn store_word(&mut self, base: Src, i: u64, v: Src) {
+    pub fn store_word(&mut self, base: Src, i: u64, v: Src) {
         self.b.store(U64, base, Src::K(i), v);
     }
     pub fn literal(&mut self, text: &str) -> Value {
@@ -43,8 +43,8 @@ impl<'a> Plain<'a> {
     pub fn coerce(&mut self, v: &Value, to: T, at: Span) -> Value {
         use T::*;
         let p = match (v.t, to) {
-            (a, b) if a == b => return v.clone(),
             (Any, _) => return self.zero(to),
+            (a, b) if a == b => return v.clone(),
             (_, Any) => return self.any(),
             (Int | Bool, Float) => vec![self.b.convert(I64, F64, v.p[0])],
             (Nat, Float) => vec![self.b.convert(U64, F64, v.p[0])],
@@ -71,6 +71,9 @@ impl<'a> Plain<'a> {
                 let inner = self.unwrap(v, at);
                 return self.coerce(&inner, to, at);
             }
+            (Tuple(_), Row(c)) => {
+                return self.as_row(v, c, at);
+            }
             (Tuple(_), Tuple(_)) => {
                 let (from, types) = (self.elements(v.t), self.elements(to));
                 let (mut p, mut k) = (Vec::new(), 0);
@@ -92,6 +95,19 @@ impl<'a> Plain<'a> {
         }
         Value { t: to, p }
     }
+    fn as_row(&mut self, v: &Value, c: Cell, at: Span) -> Value {
+        let list = self.empty(T::List(c), v.p.len() as u64);
+        let mut i = 0;
+        for t in self.elements(v.t) {
+            let n = self.parts(t).len();
+            let x = Value::new(t, &v.p[i..i + n]);
+            i += n;
+            if let Err(e) = self.append(&list, &x, at) {
+                self.errors.push(e);
+            }
+        }
+        Value { t: T::Row(c), p: list.p }
+    }
     /// The value inside an optional one. None traps.
     pub fn unwrap(&mut self, v: &Value, at: Span) -> Value {
         let T::Opt(c) = v.t else { return v.clone() };
@@ -102,7 +118,7 @@ impl<'a> Plain<'a> {
         let v = self.expr(n)?;
         Ok(self.unwrap(&v, n.span))
     }
-    fn wrong<X>(&self, at: Span, want: &str, t: T) -> Result<X> {
+    pub fn wrong<X>(&self, at: Span, want: &str, t: T) -> Result<X> {
         Err(at.err("E_TYPE", format!("expected {want}, found {}", self.show(t))))
     }
     /// An integer operand.
@@ -198,14 +214,11 @@ impl<'a> Plain<'a> {
             }
             ("dict", items) => {
                 let (k, v) = (self.cell_at(n, "key"), self.cell_at(n, "value"));
-                let d = self.empty(T::Dict(k, v, false), 0);
+                let d = self.empty(T::Dict(k, v, 0), 0);
                 for x in items {
                     let [key, value] = x.list()? else {
                         return self.plain(x, "** is not supported, use update");
                     };
-                    if matches!(value.call(), Ok(("bytes", _))) && x.list()?.len() != 2 {
-                        unreachable!();
-                    }
                     let key = self.expr(key)?;
                     let value = self.expr(value)?;
                     self.set_item(&d, &key, &value, x.span)?;
@@ -232,7 +245,7 @@ impl<'a> Plain<'a> {
             }
             ("dictcomp", [pair, clauses @ ..]) => {
                 let (k, v) = (self.cell_at(n, "key"), self.cell_at(n, "value"));
-                let d = self.empty(T::Dict(k, v, false), 0);
+                let d = self.empty(T::Dict(k, v, 0), 0);
                 let pair = pair.list()?;
                 self.clauses(clauses, &mut |p| {
                     let key = p.expr(&pair[0])?;
@@ -270,7 +283,7 @@ impl<'a> Plain<'a> {
                 self.b.mark(other);
                 let after = std::mem::replace(&mut self.known, before);
                 self.branch(c, &out, b)?;
-                self.known = &self.known & &after;
+                self.known = self.known.meet(&after);
                 self.b.mark(end);
                 let p = out.into_iter().map(Src::R).collect();
                 Ok(Value { t, p })
@@ -391,7 +404,9 @@ impl<'a> Plain<'a> {
             T::Int | T::Nat => (Bin::Ne, I64, v.p[0], zero),
             T::Float => (Bin::Ne, F64, v.p[0], zero),
             T::Str | T::Bytes => (Bin::Ne, U64, v.p[1], zero),
-            T::List(_) | T::Set(_) | T::Dict(..) => (Bin::Ne, U64, self.length(v), zero),
+            T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => {
+                (Bin::Ne, U64, self.length(v), zero)
+            }
             T::Tuple(_) => (Bin::Ne, I64, Src::K(self.elements(v.t).len() as u64), zero),
             T::Opt(c) => {
                 let inner = Value::new(self.of(c), &v.p[1..]);
@@ -609,6 +624,10 @@ impl<'a> Plain<'a> {
             (T::Any, _) | (_, T::Any) => Src::K(0),
             (T::Str, T::Str) | (T::Bytes, T::Bytes) => self.lib("_compare", &[a, b], at)?.p[0],
             (T::List(_), T::List(_)) => self.lib("_compare_lists", &[a, b], at)?.p[0],
+            (T::Row(_), T::Row(_) | T::Tuple(_)) | (T::Tuple(_), T::Row(_)) => {
+                let (x, y) = (self.list_of(&a, at)?, self.list_of(&b, at)?);
+                self.order(&x, &y, at)?
+            }
             (T::Tuple(_), T::Tuple(_)) => {
                 let (ta, tb) = (self.elements(a.t), self.elements(b.t));
                 let d = self.b.reg(I64);
@@ -680,6 +699,10 @@ impl<'a> Plain<'a> {
             (List(_), List(_)) => {
                 let r = self.lib("_equal_lists", &[a.clone(), b.clone()], at)?;
                 (Bin::Ne, Ty::Bool, r.p[0], zero)
+            }
+            (Row(_), Row(_) | Tuple(_)) | (Tuple(_), Row(_)) => {
+                let (x, y) = (self.list_of(a, at)?, self.list_of(b, at)?);
+                self.equal(&x, &y, at)?
             }
             (Dict(..), Dict(..)) => {
                 let r = self.lib("_equal_dicts", &[a.clone(), b.clone()], at)?;
@@ -764,6 +787,7 @@ impl<'a> Plain<'a> {
             (Opt(a), b) => self.kin(self.of(a), b),
             (a, Opt(b)) => self.kin(a, self.of(b)),
             (Tuple(x), Tuple(y)) => self.tuples[x as usize].len() == self.tuples[y as usize].len(),
+            (Tuple(_), Row(_)) | (Row(_), Tuple(_)) => true,
             _ => plain(a) && plain(b) || std::mem::discriminant(&a) == std::mem::discriminant(&b),
         }
     }
@@ -815,7 +839,7 @@ impl<'a> Plain<'a> {
                 let r = self.lib("_index_of", &[list, v.clone(), Self::int(0)], at)?;
                 return Ok((Bin::Ge, I64, r.p[0], Src::K(0)));
             }
-            if let T::Tuple(_) = c.t {
+            if let T::Tuple(_) | T::Row(_) = c.t {
                 let list = self.list_of(&c, at)?;
                 let r = self.lib("_index_of", &[list, v.clone(), Self::int(0)], at)?;
                 return Ok((Bin::Ge, I64, r.p[0], Src::K(0)));
@@ -918,6 +942,19 @@ impl<'a> Plain<'a> {
                 self.lib("_extend", &[r.clone(), a.clone()], at)?;
                 self.lib("_extend", &[r.clone(), b.clone()], at)?;
                 return Ok(r);
+            }
+            ("+", Row(c), Row(_) | Tuple(_)) | ("+", Tuple(_), Row(c)) => {
+                let (x, y) = (self.list_of(a, at)?, self.list_of(b, at)?);
+                let r = self.empty(List(c), 0);
+                self.extend(&r, &x, at)?;
+                self.extend(&r, &y, at)?;
+                return Ok(Value { t: Row(c), p: r.p });
+            }
+            ("*", Row(c), t) if whole(t) => {
+                let k = self.as_int(b, at)?;
+                let list = self.list_of(a, at)?;
+                let r = self.lib("_repeat_list", &[list, k], at)?;
+                return Ok(Value { t: Row(c), p: r.p });
             }
             ("+", Tuple(_), Tuple(_)) => {
                 let mut types = self.elements(a.t);
@@ -1119,11 +1156,11 @@ impl<'a> Plain<'a> {
                 return self.plain(n, "a power needs a whole exponent or 0.5");
             }
             let x = self.coerce(a, T::Float, at);
-            return Ok(self.root(&x, at));
+            return Ok(self.square_root(&x, at));
         }
         let t = if a.t == T::Bool { T::Int } else { a.t };
         let (x, y) = (Value::new(t, &a.p), self.as_int(b, at)?.p[0]);
-        let mut times = |p: &mut Self, x: Src, y: Src| match t {
+        let times = |p: &mut Self, x: Src, y: Src| match t {
             T::Float => p.b.bin(Bin::Mul, F64, x, y),
             T::Nat => p.exactly(Bin::Mul, U64, x, y, at),
             _ => p.exactly(Bin::Mul, I64, x, y, at),
@@ -1180,7 +1217,7 @@ impl<'a> Plain<'a> {
         });
         Src::R(d)
     }
-    pub fn root(&mut self, x: &Value, at: Span) -> Value {
+    pub fn square_root(&mut self, x: &Value, at: Span) -> Value {
         self.check(Bin::Ge, F64, x.p[0], Src::K(0), "R_VALUE", at);
         let d = self.b.reg(F64);
         let a = x.p[0];
@@ -1195,7 +1232,7 @@ impl<'a> Plain<'a> {
 
     // Containers.
     /// Bytes of one element, and whether it is a single byte.
-    fn stride(&mut self, t: T) -> (u64, bool) {
+    pub fn stride(&mut self, t: T) -> (u64, bool) {
         if t == T::Bool {
             return (1, true);
         }
@@ -1203,7 +1240,7 @@ impl<'a> Plain<'a> {
     }
     pub fn empty(&mut self, t: T, room: u64) -> Value {
         let zero = Src::K(0);
-        let head = self.alloc(Src::K(if matches!(t, T::List(_)) { 24 } else { 40 }));
+        let head = self.alloc(Src::K(if matches!(t, T::List(_)) { 32 } else { 40 }));
         let v = Value::new(t, &[head]);
         match t {
             T::List(c) => {
@@ -1212,13 +1249,14 @@ impl<'a> Plain<'a> {
                 self.store_word(head, 0, data);
                 self.store_word(head, 1, zero);
                 self.store_word(head, 2, Src::K(room));
+                self.store_word(head, 3, zero);
             }
             _ => {
                 for i in 0..4 {
-                    let part = self.alloc(Src::K(24));
-                    self.store_word(part, 0, zero);
-                    self.store_word(part, 1, zero);
-                    self.store_word(part, 2, zero);
+                    let part = self.alloc(Src::K(32));
+                    for k in 0..4 {
+                        self.store_word(part, k, zero);
+                    }
                     self.store_word(head, i, part);
                 }
                 self.store_word(head, 4, zero);
@@ -1243,7 +1281,7 @@ impl<'a> Plain<'a> {
     pub fn length(&mut self, v: &Value) -> Src {
         match v.t {
             T::Str | T::Bytes => v.p[1],
-            T::List(_) => self.load_word(U64, v.p[0], Src::K(1)),
+            T::List(_) | T::Row(_) => self.load_word(U64, v.p[0], Src::K(1)),
             T::Set(_) | T::Dict(..) => self.load_word(U64, v.p[0], Src::K(4)),
             T::Tuple(_) => Src::K(self.elements(v.t).len() as u64),
             _ => Src::K(0),
@@ -1325,6 +1363,7 @@ impl<'a> Plain<'a> {
         let v = self.unwrap(v, at);
         match v.t {
             T::List(_) => Ok(v),
+            T::Row(c) => Ok(Value::new(T::List(c), &v.p)),
             T::Str | T::Bytes => self.lib("_chars", &[v], at),
             T::Set(_) | T::Dict(..) => self.lib("_live_keys", &[v], at),
             T::Any => {
@@ -1358,7 +1397,7 @@ impl<'a> Plain<'a> {
         c
     }
     /// A checked position, counted from the end when it is negative.
-    fn place_of(&mut self, n: Src, i: &Value, at: Span) -> Result<Src> {
+    pub fn place_of(&mut self, n: Src, i: &Value, at: Span) -> Result<Src> {
         let i = self.as_int(i, at)?.p[0];
         if self.library_code() {
             return Ok(i);
@@ -1414,6 +1453,10 @@ impl<'a> Plain<'a> {
     pub fn item(&mut self, c: &Value, i: &Value, at: Span) -> Result<Value> {
         match c.t {
             T::Any => Ok(self.any()),
+            T::Row(_) => {
+                let list = self.list_of(c, at)?;
+                self.item(&list, i, at)
+            }
             T::List(_) => {
                 let n = self.length(c);
                 let i = self.place_of(n, i, at)?;
@@ -1428,8 +1471,8 @@ impl<'a> Plain<'a> {
                 let p = self.b.bin(Bin::Add, U64, c.p[0], i);
                 Ok(Value::new(T::Str, &[p, Src::K(1)]))
             }
-            T::Dict(k, _, empty) => {
-                if empty {
+            T::Dict(k, values, kind) => {
+                if kind == 1 {
                     self.merge(k, i.t, "a key", at)?;
                 }
                 let t = self.of(k);
@@ -1437,13 +1480,27 @@ impl<'a> Plain<'a> {
                     return self.wrong(at, &format!("a key of type {}", self.show(t)), i.t);
                 }
                 let key = self.coerce(i, t, at);
-                let name = if empty { "_slot" } else { "_find_key" };
+                let name = if kind == 1 { "_slot" } else { "_find_key" };
                 let e = self.lib(name, &[c.clone(), key], at)?.p[0];
-                if !empty {
+                let list = self.column(c, 1);
+                if kind == 2 {
+                    // A counter answers zero and stays as it is.
+                    let t = self.of(values);
+                    let out = self.fresh(t);
+                    let end = self.b.label();
+                    let zero = self.zero(t);
+                    self.hold(&out, &zero);
+                    self.b.branch(Bin::Lt, I64, e, Src::K(0), true, end);
+                    let v = self.element(&list, e);
+                    self.hold(&out, &v);
+                    self.b.mark(end);
+                    let p = out.into_iter().map(Src::R).collect();
+                    return Ok(Value { t, p });
+                }
+                if kind == 0 {
                     self.check(Bin::Ge, I64, e, Src::K(0), "R_KEY", at);
                 }
-                let values = self.column(c, 1);
-                Ok(self.element(&values, e))
+                Ok(self.element(&list, e))
             }
             t => self.wrong(at, "a list, dict or str", t),
         }
@@ -1540,7 +1597,7 @@ impl<'a> Plain<'a> {
     }
 
     // Slices.
-    fn bound(&mut self, n: &'a Node<'a>, len: Src, missing: Src) -> Result<Src> {
+    pub fn bound(&mut self, n: &'a Node<'a>, len: Src, missing: Src) -> Result<Src> {
         if n.is("_") || n.is("None") {
             return Ok(missing);
         }
@@ -1607,6 +1664,9 @@ impl<'a> Plain<'a> {
         if c.t == T::Any {
             return Ok(self.any());
         }
+        if let T::Tuple(_) | T::Row(_) = c.t {
+            return self.tuple_slice(c, from, to, step, at);
+        }
         if !text && !matches!(c.t, T::List(_)) {
             return self.wrong(at, "a list or str", c.t);
         }
@@ -1623,6 +1683,41 @@ impl<'a> Plain<'a> {
             return Ok(Value::new(c.t, &[p, n]));
         }
         self.part_of(c, lo, hi, at)
+    }
+    fn tuple_slice(
+        &mut self,
+        c: &Value,
+        from: &'a Node<'a>,
+        to: &'a Node<'a>,
+        step: Option<&'a Node<'a>>,
+        at: Span,
+    ) -> Result<Value> {
+        let types = self.elements(c.t);
+        let len = types.len() as i128;
+        let bound = |p: &Self, n: &Node, other: i128| {
+            if n.is("_") {
+                return Some(other);
+            }
+            let k = p.constant(n)?;
+            Some(if k < 0 { (k + len).max(0) } else { k.min(len) })
+        };
+        if let (T::Tuple(_), None, Some(a), Some(b)) =
+            (c.t, step, bound(self, from, 0), bound(self, to, len))
+        {
+            let (mut i, mut all) = (0, Vec::new());
+            for (k, t) in types.into_iter().enumerate() {
+                let n = self.parts(t).len();
+                if (a..b).contains(&(k as i128)) {
+                    all.push(Value::new(t, &c.p[i..i + n]));
+                }
+                i += n;
+            }
+            return Ok(self.pack(from, &all));
+        }
+        let list = self.list_of(c, at)?;
+        let r = self.slice(&list, from, to, step, at)?;
+        let T::List(k) = r.t else { return Ok(r) };
+        Ok(Value { t: T::Row(k), p: r.p })
     }
     pub fn part_of(&mut self, list: &Value, lo: Src, hi: Src, at: Span) -> Result<Value> {
         let [lo, hi] = [lo, hi].map(|p| Value::new(T::Int, &[p]));
@@ -1674,7 +1769,10 @@ impl<'a> Plain<'a> {
                 "list" | "List" | "deque" | "bytearray" => T::List(self.cell_at(n, "")),
                 "set" | "Set" => T::Set(self.cell_at(n, "")),
                 "dict" | "Dict" | "defaultdict" | "Counter" => {
-                    T::Dict(self.cell_at(n, "key"), self.cell_at(n, "value"), s.starts_with('d') && s.len() > 4)
+                    {
+                    let kind = u8::from(s == "defaultdict") + 2 * u8::from(s == "Counter");
+                    T::Dict(self.cell_at(n, "key"), self.cell_at(n, "value"), kind)
+                }
                 }
                 _ => T::Any,
             };
@@ -1687,7 +1785,10 @@ impl<'a> Plain<'a> {
                 };
                 if base.is("tuple") || base.is("Tuple") {
                     if items.iter().any(|n| n.is("...")) {
-                        return T::Any;
+                        let c = self.cell_at(n, "");
+                        let t = self.annotation(&items[0]);
+                        self.join(c, t);
+                        return T::Row(c);
                     }
                     let types: Vec<_> = items.iter().map(|n| self.annotation(n)).collect();
                     return self.tuple_at(n, &types);

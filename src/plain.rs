@@ -56,8 +56,26 @@ pub fn parse(src: &str) -> Result<Vec<Node<'_>>> {
     let body = r.block(first)?;
     match r.line()? {
         Some(_) => Err(r.error("unexpected indentation")),
+        None if tall(&body) => {
+            Err(Span::default().err("E_LIMIT", "the program nests too deep, split it"))
+        }
         None => Ok(body),
     }
+}
+
+/// Whether the tree is too high for the recursion of later passes. Operators
+/// in a row nest as well.
+fn tall(nodes: &[Node]) -> bool {
+    let mut todo: Vec<_> = nodes.iter().map(|n| (n, 0)).collect();
+    while let Some((n, depth)) = todo.pop() {
+        if depth > 256 {
+            return true;
+        }
+        if let Form::List(items) = &n.form {
+            todo.extend(items.iter().map(|n| (n, depth + 1)));
+        }
+    }
+    false
 }
 
 impl<'s> Reader<'s> {
@@ -88,8 +106,8 @@ impl<'s> Reader<'s> {
     }
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.depth += 1;
-        if self.depth > 100 || self.count > 250_000 {
-            let text = "maximum nesting 100 and maximum 250000 nodes";
+        if self.depth > 64 || self.count > 250_000 {
+            let text = "maximum nesting 64 and maximum 250000 nodes";
             return Err(self.span(self.pos).err("E_LIMIT", text));
         }
         let v = f(self);
@@ -230,6 +248,9 @@ impl<'s> Reader<'s> {
     fn statement(&mut self, width: usize, out: &mut Vec<Node<'s>>) -> Result<()> {
         self.skip();
         let start = self.pos;
+        if self.count > 250_000 {
+            return Err(self.span(start).err("E_LIMIT", "maximum 250000 nodes"));
+        }
         if self.peek() == b'@' {
             self.pos += 1;
             let what = self.expr()?;
@@ -347,16 +368,24 @@ impl<'s> Reader<'s> {
         !text.starts_with(['=', '.', '[', ')', ',']) && line.trim_end().ends_with(':')
     }
     fn branch(&mut self, start: usize, width: usize) -> Result<Node<'s>> {
-        let test = self.expr()?;
-        let mut items = vec![test, self.suite(width)?];
-        if self.follows(width, "elif")? {
-            let at = self.pos;
-            let more = self.nested(|r| r.branch(at, width))?;
-            items.push(self.form(at, "do", vec![more]));
-        } else if self.follows(width, "else")? {
-            items.push(self.suite(width)?);
+        let mut tests = vec![(start, self.expr()?, self.suite(width)?)];
+        while self.follows(width, "elif")? {
+            tests.push((self.pos, self.expr()?, self.suite(width)?));
         }
-        Ok(self.form(start, "if", items))
+        let mut last = None;
+        if self.follows(width, "else")? {
+            last = Some(self.suite(width)?);
+        }
+        while let Some((at, test, body)) = tests.pop() {
+            let mut items = vec![test, body];
+            items.extend(last);
+            let node = self.form(at, "if", items);
+            if tests.is_empty() {
+                return Ok(node);
+            }
+            last = Some(self.form(at, "do", vec![node]));
+        }
+        unreachable!()
     }
     /// Parameters as (name type default), with `_` for what is missing.
     fn params(&mut self, end: &str, typed: bool) -> Result<Node<'s>> {
@@ -653,7 +682,7 @@ impl<'s> Reader<'s> {
         self.skip();
         let start = self.pos;
         let mut left = self.binary(level + 1)?;
-        loop {
+        for _ in 0..200 {
             self.skip();
             let text = self.rest();
             let found = ops.iter().find(|op| {
@@ -670,6 +699,8 @@ impl<'s> Reader<'s> {
             let right = self.binary(level + 1)?;
             left = self.form(start, op, vec![left, right]);
         }
+        let text = "more than 200 operators in a row";
+        Err(self.span(start).err("E_LIMIT", text))
     }
     fn unary(&mut self) -> Result<Node<'s>> {
         self.skip();
@@ -693,7 +724,7 @@ impl<'s> Reader<'s> {
         self.skip();
         let start = self.pos;
         let mut v = self.primary()?;
-        loop {
+        for _ in 0..200 {
             self.skip();
             match self.peek() {
                 b'(' => {
@@ -716,6 +747,7 @@ impl<'s> Reader<'s> {
                 _ => return Ok(v),
             }
         }
+        Err(self.span(start).err("E_LIMIT", "more than 200 calls in a row"))
     }
     fn arguments(&mut self) -> Result<Vec<Node<'s>>> {
         let mut out = Vec::new();

@@ -279,7 +279,7 @@ impl<'a> Plain<'a> {
         if args.iter().any(|v| v.t == T::Any) {
             // The argument never has a value, so nothing finds it.
             let none = if name == "_slot" { 0 } else { u64::MAX };
-            return Ok(Value::new(T::Any, &[Src::K(none)]));
+            return Ok(Value::new(T::Any, &[Src::K(none); 3]));
         }
         let mut key = String::from(name);
         for a in args {
@@ -337,7 +337,8 @@ impl<'a> Plain<'a> {
             }
         }
         if t == T::None && self.of(self.insts[i].ret) == T::Any {
-            return Value::new(T::Any, &[Src::K(0)]);
+            // Enough parts for whatever the type turns out to be.
+            return Value::new(T::Any, &[Src::K(0); 3]);
         }
         let p = d.into_iter().map(Src::R).collect();
         Value { t, p }
@@ -465,7 +466,7 @@ impl<'a> Plain<'a> {
     }
 
     // Conversions of one value.
-    fn convert(&mut self, name: &str, v: &Value, n: &'a Node<'a>) -> Result<Value> {
+    pub fn convert(&mut self, name: &str, v: &Value, n: &'a Node<'a>) -> Result<Value> {
         let at = n.span;
         let v = &if matches!(name, "str" | "repr" | "bool" | "print") {
             v.clone()
@@ -576,7 +577,7 @@ impl<'a> Plain<'a> {
             }
             "math.sqrt" if number || v.t == T::Float => {
                 let v = self.coerce(v, T::Float, at);
-                Ok(self.root(&v, at))
+                Ok(self.square_root(&v, at))
             }
             "math.isqrt" if number => {
                 let v = self.as_int(v, at)?;
@@ -986,7 +987,7 @@ impl<'a> Plain<'a> {
                     return Ok(v);
                 }
                 let digits = self.digits(digits)?;
-                let s = self.fixed(&v, digits, span)?;
+                let s = self.decimals(&v, digits, span)?;
                 self.convert("float", &s, n)
             }
             ("divmod", [a, b]) => {
@@ -1142,7 +1143,7 @@ impl<'a> Plain<'a> {
                 let x = self.b.bin(Bin::Mul, F64, x, x);
                 let y = self.b.bin(Bin::Mul, F64, y, y);
                 let s = self.b.bin(Bin::Add, F64, x, y);
-                Ok(self.root(&Value::new(T::Float, &[s]), span))
+                Ok(self.square_root(&Value::new(T::Float, &[s]), span))
             }
             ("heapq.heapify", [x]) => {
                 let h = self.load_at(x)?;
@@ -2121,7 +2122,7 @@ impl<'a> Plain<'a> {
                 Ok(Value::new(T::Bool, &[r]))
             }
             "_small" => {
-                let most = self.b.bin(Bin::Div, U64, Src::K(1 << 36), a(0));
+                let most = self.b.bin(Bin::Div, U64, Src::K(1 << 32), a(0));
                 self.limit(Bin::Le, U64, a(1), most, "R_MEMORY", at);
                 Ok(Value::none())
             }
@@ -2152,15 +2153,11 @@ impl<'a> Plain<'a> {
                 Ok(Value::none())
             }
             "_new" => Ok(self.empty(v[0].t, 0)),
-            "_shift" => {
+            "_head" => int(a(0)),
+            "_size" => {
                 let T::List(c) = v[0].t else { unreachable!() };
                 let size = self.stride(self.of(c)).0;
-                for (i, op, by) in [(0, Bin::Add, size), (1, Bin::Sub, 1), (2, Bin::Sub, 1)] {
-                    let old = self.load_word(U64, a(0), Src::K(i));
-                    let new = self.b.bin(op, U64, old, Src::K(by));
-                    self.store_word(a(0), i, new);
-                }
-                Ok(Value::none())
+                int(Src::K(size))
             }
             "_keys" => Ok(self.column(&v[0], 0)),
             "_vals" => Ok(self.column(&v[0], 1)),

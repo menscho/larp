@@ -26,6 +26,22 @@ pub struct Program {
     pub facts: Vec<Fact>,
 }
 
+/// A program in the plain form. It has one entry and no tests.
+pub fn plain(src: &str) -> Result<Program> {
+    let module = ir::build::plain::compile(&crate::plain::parse(src)?)?;
+    let report = json!({"buffer_bytes":0,"tests":[],"max_call_depth":0,
+        "storage_bytes":u64::from(module.storage),"functions":[]});
+    Ok(Program {
+        // Nothing compiles this text, but it identifies the program.
+        c: src.into(),
+        report,
+        has_main: true,
+        modern: Some("the plain form"),
+        module: Some(Ok(module)),
+        ..Program::default()
+    })
+}
+
 /// What an edit reply needs to know about each function.
 pub struct Fact {
     pub name: String,

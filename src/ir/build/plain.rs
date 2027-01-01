@@ -7,7 +7,7 @@
 //! released at the end.
 use super::*;
 use crate::syntax::{Error, Result, Span};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod calls;
 mod format;
@@ -30,9 +30,12 @@ enum T {
     Bytes,
     List(Cell),
     Set(Cell),
-    /// Keys, values, and whether a missing key gets an empty value.
-    Dict(Cell, Cell, bool),
+    /// Keys, values, and what a missing key does: 0 fails, 1 gets an empty
+    /// value, 2 counts as zero.
+    Dict(Cell, Cell, u8),
     Tuple(u32),
+    /// A tuple of any length, kept like a list.
+    Row(Cell),
     Opt(Cell),
 }
 
@@ -96,7 +99,6 @@ static PRELUDE: &str = include_str!("plain/prelude.larp");
 /// A function, with the script itself as the first one.
 struct Inst<'a> {
     name: &'a str,
-    at: u32,
     params: &'a [Node<'a>],
     body: &'a [Node<'a>],
     ret_type: Option<&'a Node<'a>>,
@@ -121,6 +123,33 @@ struct Var {
     flag: Option<Reg>,
 }
 
+/// What is certain at a place: which variables have a value, and which of
+/// their versions holds it. A name gets another version with each new type.
+#[derive(Clone, Default)]
+struct State {
+    set: BTreeSet<usize>,
+    now: BTreeMap<Cell, u32>,
+}
+const MIXED: u32 = u32::MAX;
+impl State {
+    fn insert(&mut self, v: usize) {
+        self.set.insert(v);
+    }
+    fn version(&self, c: Cell) -> u32 {
+        self.now.get(&c).copied().unwrap_or(0)
+    }
+    /// What two paths have in common.
+    fn meet(&self, other: &Self) -> Self {
+        let mut now = BTreeMap::new();
+        for c in self.now.keys().chain(other.now.keys()) {
+            let (a, b) = (self.version(*c), other.version(*c));
+            now.insert(*c, if a == b { a } else { MIXED });
+        }
+        let set = &self.set & &other.set;
+        Self { set, now }
+    }
+}
+
 struct Cold {
     label: u32,
     kind: usize,
@@ -142,24 +171,37 @@ struct Plain<'a> {
     kinds: Vec<(&'a str, &'a str)>,
     /// What earlier passes found, which also must come to rest.
     flagged: BTreeSet<(usize, &'a str)>,
+    /// Assignments that start another version of a variable.
+    split: HashMap<(usize, u32), u32>,
+    /// Variables that come around a loop with another version.
+    turned: BTreeSet<(usize, usize, Cell)>,
     caught: BTreeSet<usize>,
     calls: BTreeSet<(usize, usize)>,
     group: Vec<u32>,
     changed: bool,
-    raw_input: bool,
+    /// Names for functions and streams of modules.
+    aliases: HashMap<(usize, &'a str), String>,
+    /// The cell of hashes and positions.
+    int_cell: Cell,
     errors: Vec<Error>,
+    fatal: Option<Error>,
 
     // The current pass and function.
     queue: Vec<usize>,
     made: Vec<(u32, Func)>,
     places: u32,
     homes: HashMap<(usize, &'a str), u32>,
+    /// Storage for defaults and for results of cached functions.
+    defaults: HashMap<usize, u32>,
     storage: u32,
     new_calls: BTreeSet<(usize, usize)>,
     me: usize,
     vars: Vec<Var>,
+    versions: HashMap<(usize, u32), usize>,
     scopes: Vec<HashMap<&'a str, usize>>,
-    known: BTreeSet<usize>,
+    known: State,
+    /// Every assignment so far, as the variable and its version.
+    wrote: Vec<(Cell, u32)>,
     loops: Vec<(u32, u32)>,
     handlers: Vec<u32>,
     /// Loops and handlers that a finally clause encloses.
@@ -167,9 +209,16 @@ struct Plain<'a> {
     active: Vec<[Src; 3]>,
     cold: Vec<Cold>,
     out: u32,
+    /// Where an exception goes that nobody handles.
+    lost: Option<u32>,
+    /// The arguments of the running call of a cached function.
+    memo: Option<Value>,
+    /// What an inner call would overwrite, and its content before.
+    saved: Vec<(u32, Vec<Reg>)>,
+    /// Registers with the address of a literal of one byte.
+    singles: HashMap<Reg, u8>,
     level: Option<Reg>,
     reads: bool,
-    depth: usize,
 }
 
 /// Check and build a program. The entry function comes first.
@@ -188,38 +237,49 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         instances: HashMap::default(),
         kinds: KINDS.to_vec(),
         flagged: BTreeSet::new(),
+        split: HashMap::default(),
+        turned: BTreeSet::new(),
         caught: BTreeSet::new(),
         calls: BTreeSet::new(),
         group: Vec::new(),
         changed: false,
-        raw_input: false,
+        aliases: HashMap::default(),
+        int_cell: 0,
         errors: Vec::new(),
+        fatal: None,
         queue: Vec::new(),
         made: Vec::new(),
         places: 0,
         homes: HashMap::default(),
+        defaults: HashMap::default(),
         storage: 0,
         new_calls: BTreeSet::new(),
         me: 0,
         vars: Vec::new(),
+        versions: HashMap::default(),
         scopes: Vec::new(),
-        known: BTreeSet::new(),
+        known: State::default(),
+        wrote: Vec::new(),
         loops: Vec::new(),
         handlers: Vec::new(),
         fences: Vec::new(),
         active: Vec::new(),
         cold: Vec::new(),
         out: 0,
+        lost: None,
+        memo: None,
+        saved: Vec::new(),
+        singles: HashMap::default(),
         level: None,
         reads: false,
-        depth: 0,
     };
     for f in &library {
         if let Ok(("def", [name, ..])) = f.call() {
             p.library.insert(name.atom()?, f);
         }
     }
-    p.declare("main", 0, &[], nodes, None, None);
+    p.int_cell = p.cell(T::Int);
+    p.declare("main", &[], nodes, None, None);
     p.share();
     for _ in 0..200 {
         p.pass()?;
@@ -245,6 +305,11 @@ impl<'a> Builder<'a> {
             params: Vec::new(),
             depth: Vec::new(),
             pools: Vec::new(),
+            groups: Vec::new(),
+            frame: None,
+            framed: false,
+            frames: Vec::new(),
+            level: Src::K(0),
             ops: Vec::new(),
             labels: Vec::new(),
             scopes: Vec::new(),
@@ -309,7 +374,6 @@ impl<'a> Plain<'a> {
     fn declare(
         &mut self,
         name: &'a str,
-        at: u32,
         params: &'a [Node<'a>],
         body: &'a [Node<'a>],
         ret_type: Option<&'a Node<'a>>,
@@ -326,7 +390,6 @@ impl<'a> Plain<'a> {
         let ret = self.cell(T::Any);
         self.insts.push(Inst {
             name,
-            at,
             params,
             body,
             ret_type,
@@ -352,7 +415,7 @@ impl<'a> Plain<'a> {
                     let body = &body.list().unwrap()[1..];
                     let params = params.list().unwrap();
                     let ret = (!ret.is("_")).then_some(ret);
-                    let f = self.declare(id, name.span.start, params, body, ret, Some(me));
+                    let f = self.declare(id, params, body, ret, Some(me));
                     self.functions.insert((me, id), f);
                 }
                 ("decorate", [what, def]) => {
@@ -435,9 +498,13 @@ impl<'a> Plain<'a> {
             shift: 40,
             count: 1,
         });
-        (self.changed, self.reads) = (false, false);
-        (self.places, self.storage) = (0, at::FREE);
+        self.changed = false;
+        // The input buffer comes first, at a place that is known.
+        let first = if self.reads { 4096 + CHUNK as u32 } else { at::FREE };
+        (self.places, self.storage) = (0, first);
         self.homes.clear();
+        self.defaults.clear();
+        self.singles.clear();
         self.errors.clear();
         self.new_calls.clear();
         self.made.clear();
@@ -448,6 +515,9 @@ impl<'a> Plain<'a> {
         self.reach(0);
         while let Some(i) = self.queue.pop() {
             self.function(i)?;
+            if let Some(e) = self.fatal.take() {
+                return Err(e);
+            }
         }
         let calls = std::mem::take(&mut self.new_calls);
         if calls != self.calls {
@@ -458,9 +528,6 @@ impl<'a> Plain<'a> {
         self.made.sort_by_key(|f| f.0);
         let made = std::mem::take(&mut self.made);
         self.b.m.funcs = made.into_iter().map(|f| f.1).collect();
-        if self.reads {
-            self.storage = self.storage.next_multiple_of(4096) + CHUNK as u32;
-        }
         self.b.m.storage = self.storage.next_multiple_of(16);
         self.b.m.entry = 0;
         Ok(())
@@ -556,6 +623,32 @@ impl<'a> Plain<'a> {
     }
     /// Move a cell up so that it also holds `t`. False when nothing does.
     fn join(&mut self, c: Cell, t: T) -> bool {
+        let before = self.of(c);
+        let fits = self.join_types(c, t);
+        if before != self.of(c) && self.endless(c, &mut Vec::new()) {
+            // A list would have an address here, but these parts have none.
+            self.fatal = Some(Span::default().err("E_TYPE", "a tuple contains itself, use a list"));
+            let c = self.root(c) as usize;
+            self.cells[c].1 = T::Any;
+        }
+        fits
+    }
+    /// Whether a value would be a part of itself.
+    fn endless(&self, c: Cell, open: &mut Vec<Cell>) -> bool {
+        let c = self.root(c);
+        if open.contains(&c) {
+            return true;
+        }
+        open.push(c);
+        let found = match self.of(c) {
+            T::Opt(a) => self.endless(a, open),
+            T::Tuple(id) => self.tuples[id as usize].iter().any(|a| self.endless(*a, open)),
+            _ => false,
+        };
+        open.pop();
+        found
+    }
+    fn join_types(&mut self, c: Cell, t: T) -> bool {
         use T::*;
         let now = self.of(c);
         match (now, t) {
@@ -574,22 +667,37 @@ impl<'a> Plain<'a> {
                 self.put_cell(c, Opt(inner));
                 true
             }
-            (Opt(a), Opt(b)) | (List(a), List(b)) | (Set(a), Set(b)) => self.unify(a, b),
+            (Opt(a), Opt(b)) | (List(a), List(b)) | (Set(a), Set(b)) | (Row(a), Row(b)) => {
+                self.unify(a, b)
+            }
             (Opt(a), _) => self.join(a, t),
             (a, Opt(inner)) => {
                 self.put_cell(c, t);
                 self.join(inner, a)
             }
             (Dict(k, v, f), Dict(k2, v2, g)) => {
-                if g && !f {
-                    self.put_cell(c, Dict(k, v, true));
+                if g > f {
+                    self.put_cell(c, Dict(k, v, g));
                 }
                 self.unify(k, k2) && self.unify(v, v2)
             }
             (Tuple(a), Tuple(b)) => {
                 let (a, b) = (&self.tuples[a as usize], &self.tuples[b as usize]);
                 let pairs: Vec<_> = a.iter().copied().zip(b.iter().copied()).collect();
-                a.len() == b.len() && pairs.into_iter().all(|(x, y)| self.unify(x, y))
+                if a.len() != b.len() {
+                    let row = self.cell(Any);
+                    self.put_cell(c, Row(row));
+                    return self.join(c, now) && self.join(c, t);
+                }
+                pairs.into_iter().all(|(x, y)| self.unify(x, y))
+            }
+            (Row(a), Tuple(b)) => {
+                let cells = self.tuples[b as usize].clone();
+                cells.into_iter().all(|x| self.join(a, self.of(x)))
+            }
+            (Tuple(_), Row(_)) => {
+                self.put_cell(c, t);
+                self.join(c, now)
             }
             _ => false,
         }
@@ -629,6 +737,7 @@ impl<'a> Plain<'a> {
             T::Set(a) => format!("set[{}]", c(a)),
             T::Dict(k, v, _) => format!("dict[{}, {}]", c(k), c(v)),
             T::Opt(a) => format!("{} | None", c(a)),
+            T::Row(a) => format!("tuple[{}, ...]", c(a)),
             T::Tuple(id) => {
                 let v: Vec<_> = self.tuples[id as usize].iter().map(|x| c(*x)).collect();
                 format!("tuple[{}]", v.join(", "))
@@ -640,6 +749,7 @@ impl<'a> Plain<'a> {
         match t {
             T::List(a) => format!("L{}", self.root(a)),
             T::Set(a) => format!("S{}", self.root(a)),
+            T::Row(a) => format!("R{}", self.root(a)),
             T::Opt(a) => format!("O{}", self.root(a)),
             T::Dict(k, v, f) => format!("D{}.{}.{f}", self.root(k), self.root(v)),
             T::Tuple(id) => self.tuples[id as usize]
@@ -656,33 +766,24 @@ impl<'a> Plain<'a> {
         }
     }
     /// The registers that hold a value.
-    fn parts(&mut self, t: T) -> Vec<Ty> {
-        self.depth += 1;
-        let v = if self.depth > 30 {
-            let e = Span::default().err("E_TYPE", "a type contains itself");
-            self.errors.push(e);
-            vec![]
-        } else {
-            match t {
-                T::None => vec![],
-                T::Bool => vec![Ty::Bool],
-                T::Any | T::Int => vec![I64],
-                T::Float => vec![Ty::F(64)],
-                T::Nat | T::List(_) | T::Set(_) | T::Dict(..) => vec![U64],
-                T::Str | T::Bytes => vec![U64; 2],
-                T::Opt(c) => {
-                    let mut v = vec![Ty::Bool];
-                    v.extend(self.parts(self.of(c)));
-                    v
-                }
-                T::Tuple(_) => {
-                    let all = self.elements(t);
-                    all.into_iter().flat_map(|t| self.parts(t)).collect()
-                }
+    fn parts(&self, t: T) -> Vec<Ty> {
+        match t {
+            T::None => vec![],
+            T::Bool => vec![Ty::Bool],
+            T::Any | T::Int => vec![I64],
+            T::Float => vec![Ty::F(64)],
+            T::Nat | T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => vec![U64],
+            T::Str | T::Bytes => vec![U64; 2],
+            T::Opt(c) => {
+                let mut v = vec![Ty::Bool];
+                v.extend(self.parts(self.of(c)));
+                v
             }
-        };
-        self.depth -= 1;
-        v
+            T::Tuple(id) => {
+                let all = self.tuples[id as usize].iter();
+                all.flat_map(|c| self.parts(self.of(*c))).collect()
+            }
+        }
     }
     fn zero(&mut self, t: T) -> Value {
         let n = self.parts(t).len();
@@ -859,10 +960,32 @@ impl<'a> Plain<'a> {
         self.scopes[0].insert(name, v);
         Some(v)
     }
+    /// The variable that holds a version of another one.
+    fn version(&mut self, v: usize, k: u32) -> usize {
+        if k == 0 {
+            return v;
+        }
+        let key = (v, k);
+        if let Some(v) = self.versions.get(&key) {
+            return *v;
+        }
+        let key_cell = (usize::MAX - k as usize, self.vars[v].cell as usize, "");
+        let cell = match self.named.get(&key_cell) {
+            Some(c) => *c,
+            None => {
+                let c = self.cell(T::Any);
+                self.named.insert(key_cell, c);
+                c
+            }
+        };
+        let new = self.var(cell, None, false);
+        self.versions.insert(key, new);
+        new
+    }
     fn read_var(&mut self, v: usize, name: &'a str, at: Span) -> Value {
-        let t = self.of(self.vars[v].cell);
-        let sure = self.known.contains(&v) || self.library_code();
+        let sure = self.known.set.contains(&v) || self.library_code();
         if let Some(home) = self.vars[v].home {
+            let t = self.of(self.vars[v].cell);
             let base = self.word(home.into());
             if !sure {
                 let set = self.b.load(U64, base, Src::K(0));
@@ -882,28 +1005,79 @@ impl<'a> Plain<'a> {
                 self.changed = true;
             }
         }
+        let k = self.known.version(self.vars[v].cell);
+        if k == MIXED {
+            let text = format!("'{name}' has another type on one of the ways to this place");
+            self.errors.push(at.err("E_TYPE", text));
+            return Value::new(T::Any, &[Src::K(0)]);
+        }
+        let v = self.version(v, k);
+        let t = self.of(self.vars[v].cell);
         let p = self.regs(v).into_iter().map(Src::R).collect();
         Value { t, p }
     }
     fn write_var(&mut self, v: usize, name: &str, value: &Value, at: Span) -> Result<()> {
-        let cell = self.vars[v].cell;
-        self.merge(cell, value.t, &format!("'{name}'"), at)?;
-        let value = self.coerce(value, self.of(cell), at);
+        let first = self.vars[v].cell;
         if let Some(home) = self.vars[v].home {
+            self.merge(first, value.t, &format!("'{name}'"), at)?;
+            let value = self.coerce(value, self.of(first), at);
             let base = self.word(home.into());
             for (i, s) in value.p.iter().enumerate() {
                 self.b.store(U64, base, Src::K(1 + i as u64), *s);
             }
             self.b.store(U64, base, Src::K(0), Src::K(1));
-        } else {
-            let regs = self.regs(v);
-            self.hold(&regs, &value);
-            if let Some(flag) = self.vars[v].flag {
-                self.b.set(flag, Src::K(1));
-            }
+            self.known.insert(v);
+            return Ok(());
+        }
+        let site = (self.me, at.start);
+        let mut k = self.split.get(&site).copied().unwrap_or(0);
+        let mut slot = self.version(v, k);
+        while !self.join(self.vars[slot].cell, value.t) {
+            k += 1;
+            slot = self.version(v, k);
+            self.split.insert(site, k);
+            self.changed = true;
+        }
+        let value = self.coerce(value, self.of(self.vars[slot].cell), at);
+        let regs = self.regs(slot);
+        self.hold(&regs, &value);
+        if let Some(flag) = self.vars[v].flag {
+            self.b.set(flag, Src::K(1));
         }
         self.known.insert(v);
+        self.known.now.insert(first, k);
+        self.wrote.push((first, k));
         Ok(())
+    }
+    /// Enter a loop: what its body leaves with another version is mixed here.
+    fn enter(&mut self, n: &Node) -> usize {
+        let key = std::ptr::from_ref(n) as usize;
+        for (_, _, c) in self.turned.range((self.me, key, 0)..=(self.me, key, Cell::MAX)) {
+            self.known.now.insert(*c, MIXED);
+        }
+        self.wrote.len()
+    }
+    /// Leave the loop, with the state from its start.
+    fn turn(&mut self, n: &Node, from: usize, before: State) {
+        let key = std::ptr::from_ref(n) as usize;
+        for (c, k) in &self.wrote[from..] {
+            let old = before.version(*c);
+            if old != MIXED && old != *k {
+                self.turned.insert((self.me, key, *c));
+                self.changed = true;
+            }
+        }
+        self.known = before;
+    }
+    /// The state after an exception somewhere since `from`.
+    fn fallen(&self, from: usize, before: &State) -> State {
+        let mut state = before.clone();
+        for (c, k) in &self.wrote[from..] {
+            if before.version(*c) != *k {
+                state.now.insert(*c, MIXED);
+            }
+        }
+        state
     }
 
     fn function(&mut self, i: usize) -> Result<()> {
@@ -913,16 +1087,45 @@ impl<'a> Plain<'a> {
         self.me = i;
         self.vars.clear();
         self.scopes = vec![HashMap::default()];
-        self.known.clear();
+        self.known = State::default();
+        self.versions.clear();
+        self.wrote.clear();
         self.loops.clear();
         self.handlers.clear();
         self.active.clear();
+        self.saved.clear();
+        self.fences.clear();
+        (self.memo, self.lost) = (None, None);
         self.out = self.b.label();
         let mut regs = Vec::new();
         if i == 0 {
             self.prologue();
         }
         let start = self.b.ops.len();
+        let grouped = self.group.get(i).copied().unwrap_or(0);
+        if i != 0 && !library {
+            for (home, words, fresh) in self.owned() {
+                let base = self.word(home.into());
+                if grouped != 0 {
+                    let mut old = Vec::new();
+                    for k in 0..words {
+                        let d = self.b.reg(U64);
+                        let i = Src::K(k.into());
+                        self.b.ops.push(Op::Load {
+                            ty: U64,
+                            d,
+                            base,
+                            i,
+                        });
+                        old.push(d);
+                    }
+                    self.saved.push((home, old));
+                }
+                if fresh {
+                    self.b.store(U64, base, Src::K(0), Src::K(0));
+                }
+            }
+        }
         for (k, p) in params.iter().enumerate() {
             let [name, ty, _] = p.list()? else { continue };
             let id = name.atom()?;
@@ -956,22 +1159,26 @@ impl<'a> Plain<'a> {
                 self.merge(ret, t, "the result", ty.span)?;
             }
         }
-        let grouped = self.group.get(i).copied().unwrap_or(0);
         self.level = (grouped != 0).then(|| self.b.reg(U64));
         regs.extend(self.level);
-        let memo = if cached { Some(self.recall(params)?) } else { None };
+        if cached {
+            self.memo = Some(self.recall(params)?);
+        }
         let falls = self.block(body)?;
         if falls {
             if i != 0 && self.of(ret) != T::Any {
                 self.join(ret, T::None);
             }
             let none = Value::none();
+            if self.of(ret) != T::Any {
+                self.remember(&none, Span::default())?;
+            }
             self.leave(&none, Span::default())?;
         }
-        let _ = memo;
         self.chill();
         let out = self.out;
         self.b.mark(out);
+        self.restore();
         let t = self.of(ret);
         let zero = if i == 0 {
             vec![Src::K(0)]
@@ -979,8 +1186,12 @@ impl<'a> Plain<'a> {
             self.zero(t).p
         };
         self.b.ops.push(Op::Ret { v: zero.into() });
-        // A variable starts without a value, and its registers must too.
+        if let Some(lost) = self.lost {
+            self.b.mark(lost);
+            self.uncaught();
+        }
         let taken: BTreeSet<Reg> = regs.iter().copied().collect();
+        // A variable starts without a value, and its registers must too.
         let mut first = Vec::new();
         for v in &self.vars {
             let own = v.regs.iter().chain(&v.flag);
@@ -1020,6 +1231,15 @@ impl<'a> Plain<'a> {
             self.b.jump(c.to);
         }
     }
+    /// Put back what the variables held before this call.
+    fn restore(&mut self) {
+        for (home, old) in self.saved.clone() {
+            let base = self.word(home.into());
+            for (k, r) in old.into_iter().enumerate() {
+                self.b.store(U64, base, Src::K(k as u64), Src::R(r));
+            }
+        }
+    }
     fn leave(&mut self, v: &Value, at: Span) -> Result<()> {
         if self.me == 0 {
             self.b.ops.push(Op::Ret {
@@ -1031,6 +1251,7 @@ impl<'a> Plain<'a> {
         let t = self.of(ret);
         let t = if t == T::Any { T::None } else { t };
         let v = self.coerce(v, t, at);
+        self.restore();
         self.b.ops.push(Op::Ret { v: v.p.into() });
         Ok(())
     }
@@ -1063,6 +1284,7 @@ impl<'a> Plain<'a> {
         };
         let span = n.span;
         match (op, args) {
+            ("=", [target, value]) if self.rename(target, value) => {}
             ("=", [targets @ .., value]) => {
                 let v = self.expr(value)?;
                 let many = targets.len() > 1 || targets[0].list().is_ok();
@@ -1073,13 +1295,12 @@ impl<'a> Plain<'a> {
             }
             ("typed", [target, ty, rest @ ..]) => {
                 let t = self.annotation(ty);
-                if let Ok(name) = target.atom() {
-                    let v = self.find(name).unwrap();
-                    let cell = self.vars[v].cell;
-                    self.merge(cell, t, &format!("'{name}'"), target.span)?;
-                }
                 if let [value] = rest {
                     let v = self.expr(value)?;
+                    let c = self.cell_at(n, "");
+                    self.merge(c, t, "the type", ty.span)?;
+                    self.merge(c, v.t, "the value", value.span)?;
+                    let v = self.coerce(&v, self.of(c), value.span);
                     self.assign(target, &v)?;
                 }
             }
@@ -1108,7 +1329,7 @@ impl<'a> Plain<'a> {
                 };
                 self.b.mark(end);
                 match (a, b) {
-                    (true, true) => self.known = &self.known & &after,
+                    (true, true) => self.known = self.known.meet(&after),
                     (true, false) => self.known = after,
                     _ => {}
                 }
@@ -1117,6 +1338,7 @@ impl<'a> Plain<'a> {
             ("while", [test, body, rest @ ..]) => {
                 let (head, stop, end) = (self.b.label(), self.b.label(), self.b.label());
                 let fixed = self.fixed(test);
+                let wrote = self.enter(n);
                 self.b.mark(head);
                 let from = self.b.ops.len();
                 if fixed != Some(true) {
@@ -1128,7 +1350,7 @@ impl<'a> Plain<'a> {
                 self.loops.pop();
                 self.b.jump(head);
                 self.b.mark(stop);
-                self.known = before;
+                self.turn(n, wrote, before);
                 let mut falls = fixed != Some(true);
                 if let [other] = rest {
                     falls &= self.body(other)?;
@@ -1139,6 +1361,7 @@ impl<'a> Plain<'a> {
             ("for", [target, source, body, rest @ ..]) => {
                 let mut it = self.open(source)?;
                 let (head, stop, end) = (self.b.label(), self.b.label(), self.b.label());
+                let wrote = self.enter(n);
                 self.b.mark(head);
                 let from = self.b.ops.len();
                 let v = self.step(&mut it, stop, source.span)?;
@@ -1149,7 +1372,7 @@ impl<'a> Plain<'a> {
                 self.loops.pop();
                 self.b.jump(head);
                 self.b.mark(stop);
-                self.known = before;
+                self.turn(n, wrote, before);
                 let mut falls = true;
                 if let [other] = rest {
                     falls = self.body(other)?;
@@ -1267,30 +1490,6 @@ impl<'a> Plain<'a> {
             Ok(("==", [a, _])) if a.is("__name__") => Some(true),
             _ => None,
         }
-    }
-    fn import(&mut self, text: &str, n: &Node) -> Result<()> {
-        let known = [
-            "sys",
-            "math",
-            "collections",
-            "heapq",
-            "functools",
-            "typing",
-            "__future__",
-            "string",
-        ];
-        let modules = match n.call()?.0 {
-            "from" => text.split(" import").next().unwrap_or_default(),
-            _ => text,
-        };
-        for m in modules.split(',') {
-            let name = m.trim();
-            if !known.contains(&name) {
-                let text = format!("no module '{name}', there are {}", known[..5].join(", "));
-                return Err(n.span.err("E_IMPORT", text));
-            }
-        }
-        Ok(())
     }
     fn assign(&mut self, target: &'a Node<'a>, v: &Value) -> Result<()> {
         let span = target.span;
@@ -1423,6 +1622,7 @@ impl<'a> Plain<'a> {
             self.fences.push(self.loops.len());
         }
         let before = self.known.clone();
+        let wrote = self.wrote.len();
         if !clauses.is_empty() {
             self.handlers.push(caught);
         }
@@ -1435,6 +1635,7 @@ impl<'a> Plain<'a> {
         {
             falls = self.body(&other.call()?.1[0])?;
         }
+        let fallen = self.fallen(wrote, &before);
         let mut states = Vec::new();
         if falls {
             self.b.jump(end);
@@ -1445,7 +1646,7 @@ impl<'a> Plain<'a> {
             let e = [0, 8, 16].map(|k| self.get_static(at::ERROR + k));
             self.active.push(e);
             for [kinds, name, body] in clauses.iter().map(|c| [&c[0], &c[1], &c[2]]) {
-                self.known.clone_from(&before);
+                self.known.clone_from(&fallen);
                 let (take, next) = (self.b.label(), self.b.label());
                 let names = match kinds.call() {
                     Ok(("tuple", names)) => names,
@@ -1485,7 +1686,7 @@ impl<'a> Plain<'a> {
             self.active.pop();
             self.forward();
         }
-        self.known = before;
+        self.known = self.fallen(wrote, &before);
         if let Some(last) = last {
             self.handlers.pop();
             self.fences.pop();
@@ -1508,8 +1709,8 @@ impl<'a> Plain<'a> {
         Ok(falls)
     }
     /// What all paths to this place have assigned.
-    fn meet(&mut self, states: Vec<BTreeSet<usize>>) {
-        if let Some(all) = states.into_iter().reduce(|a, b| &a & &b) {
+    fn meet(&mut self, states: Vec<State>) {
+        if let Some(all) = states.into_iter().reduce(|a, b| a.meet(&b)) {
             self.known = all;
         }
     }

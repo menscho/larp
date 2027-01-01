@@ -5,12 +5,13 @@
 def _alloc(n):
     p = _static(8)
     q = p + ((n + 15) & -16)
-    if n < 0 or q - _static(0) > 1 << 39: _full()
+    if n < 0 or q - _static(0) > 1 << 32: _full()
     _setstatic(8, q)
     if n > 0: _setbyte(q - 1, 0)
     return p
 
-# A list is the address of its elements, their number and the room for them.
+# A list is the address of its elements, their number, the room for them, and
+# the room in front.
 def _room(h, n, size):
     cap = _word(h + 16)
     if n > cap:
@@ -23,7 +24,31 @@ def _room(h, n, size):
             new = _alloc(more * size)
             _copy(old, _word(h + 8) * size, new)
             _setword(h, new)
+            _setword(h + 24, 0)
         _setword(h + 16, more)
+
+def _shift(xs):
+    h = _head(xs)
+    _setword(h, _word(h) + _size(xs))
+    _setword(h + 8, _word(h + 8) - 1)
+    _setword(h + 16, _word(h + 16) - 1)
+    _setword(h + 24, _word(h + 24) + 1)
+
+def _unshift(xs):
+    h = _head(xs)
+    size = _size(xs)
+    n = len(xs)
+    front = _word(h + 24)
+    if front == 0:
+        front = max(n, 4)
+        new = _alloc((front + n) * size) + front * size
+        _copy(_word(h), n * size, new)
+        _setword(h, new)
+        _setword(h + 16, n)
+    _setword(h, _word(h) - size)
+    _setword(h + 8, n + 1)
+    _setword(h + 16, _word(h + 16) + 1)
+    _setword(h + 24, front - 1)
 
 def _zeros(xs, n):
     have = len(xs)
@@ -62,6 +87,11 @@ def _concat(a, b):
         _setword(e + 8, t)
         _setword(e + 16, room)
     return _like(a, q, t)
+
+def _fill(p, n, c):
+    while n > 0:
+        n -= 1
+        _setbyte(p + n, c)
 
 def _repeat(s, k):
     n = len(s)
@@ -204,6 +234,18 @@ def _count_of(xs, x):
     for y in xs:
         if y == x: k += 1
     return k
+
+def _least(xs):
+    if len(xs) == 0: return 0
+    n = len(xs[0])
+    for x in xs: n = min(n, len(x))
+    return n
+
+def _turn(xs, i):
+    r = []
+    _reserve(r, len(xs))
+    for x in xs: r.append(x[i])
+    return r
 
 def _reverse(xs):
     i = 0
@@ -375,7 +417,6 @@ def _rehash(d):
     _cut(d, k)
     size = 8
     while size < 4 * k: size = 2 * size
-    _zeros(_index(d), 0)
     _setlen(_index(d), 0)
     _zeros(_index(d), size)
     i = 0
@@ -821,7 +862,7 @@ def _parse_float(s):
     return _number(r)
 
 def _float_text(x):
-    s = _show(x)
+    s = _show(x, 99)
     i = 0
     n = len(s)
     while i < n:
@@ -950,3 +991,151 @@ def _next_line(s):
     if p + n < end: n += 1
     _setstatic(72, p + n)
     return _like(s, p, n)
+
+
+def _chomp(s):
+    n = len(s)
+    if n > 0 and _at(s, n - 1) == 10: n -= 1
+    return s[0:n]
+
+def _chr(c):
+    p = _alloc(4)
+    if c < 128:
+        _setbyte(p, c)
+        return _text(p, 1)
+    if c < 2048:
+        _setbyte(p, 192 | c >> 6)
+        _setbyte(p + 1, 128 | c & 63)
+        return _text(p, 2)
+    if c < 65536:
+        _setbyte(p, 224 | c >> 12)
+        _setbyte(p + 1, 128 | c >> 6 & 63)
+        _setbyte(p + 2, 128 | c & 63)
+        return _text(p, 3)
+    _setbyte(p, 240 | c >> 18)
+    _setbyte(p + 1, 128 | c >> 12 & 63)
+    _setbyte(p + 2, 128 | c >> 6 & 63)
+    _setbyte(p + 3, 128 | c & 63)
+    return _text(p, 4)
+
+# The 0x of a number comes behind its sign.
+def _mark(s, mark):
+    if _at(s, 0) == 45: return "-" + mark + s[1:len(s)]
+    return mark + s
+
+def _ascii(s):
+    i = 0
+    while i < len(s):
+        if _at(s, i) > 127: return False
+        i += 1
+    return True
+
+# Address zero says that a value is no byte.
+def _bytes(xs):
+    n = len(xs)
+    p = _alloc(n)
+    i = 0
+    while i < n:
+        c = xs[i]
+        if c < 0 or c > 255: return 0, 0
+        _setbyte(p + i, c)
+        i += 1
+    return p, n
+
+def _without(s, x, last):
+    n = len(s)
+    k = len(x)
+    if last:
+        if k > 0 and _ends(s, x): return s[0:n - k]
+    elif _starts(s, x): return s[k:n]
+    return s
+
+def _partition(s, sep, last):
+    n = len(s)
+    if last:
+        i = _find_last(s, sep, 0, n)
+        if i < 0: return s[0:0], s[0:0], s
+    else:
+        i = _find(s, sep, 0, n)
+        if i < 0: return s, s[0:0], s[0:0]
+    return s[0:i], sep, s[i + len(sep):n]
+
+def _isqrt(n):
+    if n < 2: return n
+    x = 3037000499
+    y = (x + n // x) >> 1
+    while y < x:
+        x = y
+        y = (x + n // x) >> 1
+    return x
+
+def _power(x, n, m):
+    r = 1 % m
+    while n > 0:
+        if n & 1: r = r * x % m
+        x = x * x % m
+        n = n >> 1
+    if r < 0: r = r + m
+    return r
+
+def _gcd(a, b):
+    while b != 0:
+        t = a % b
+        a = b
+        b = t
+    return a
+
+def _heap_pop(h):
+    n = len(h) - 1
+    if n > 0:
+        h[0] = h[n]
+        _setlen(h, n)
+        _heap_down(h, 0)
+    _setlen(h, n)
+
+def _bisect(xs, x, right):
+    a = 0
+    b = len(xs)
+    while a < b:
+        m = (a + b) >> 1
+        if right: go = not x < xs[m]
+        else: go = xs[m] < x
+        if go: a = m + 1
+        else: b = m
+    return a
+
+def _merge_dict(a, b):
+    for k, v in b.items(): _vals(a)[_slot(a, k)] = v
+
+# Room in front of the first element makes the next ones cheap.
+def _push_front(xs, i, x):
+    _unshift(xs)
+    xs[0] = x
+
+def _rotate(xs, k):
+    n = len(xs)
+    if n < 2: return
+    k = k % n
+    if k < 0: k += n
+    if k == 0: return
+    old = xs[0:n]
+    i = 0
+    while i < n:
+        j = i + k
+        if j >= n: j -= n
+        xs[j] = old[i]
+        i += 1
+
+def _hash_row(xs):
+    h = len(xs)
+    for x in xs: h = h * -7046029254386353131 + _hash(x)
+    return (h ^ (h >> 29)) & 9223372036854775807
+
+def _repr_row(xs):
+    if len(xs) == 1: return _repr_list(xs, "(", ",)")
+    return _repr_list(xs, "(", ")")
+
+def _repr_set(xs):
+    if len(xs) == 0: return "set()"
+    return _repr_list(xs, "{", "}")
+
