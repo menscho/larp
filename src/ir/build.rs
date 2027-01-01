@@ -1777,14 +1777,8 @@ impl<'a> Builder<'a> {
             self.guard(Bin::Le, wide, r, Src::K(high), CODE, at);
             r
         } else if op != Bin::Mul {
-            // The sign of the result is wrong exactly on overflow.
-            let r = self.bin(op, ty, x, y);
-            let (p, q) = if op == Bin::Add { (r, y) } else { (y, x) };
-            let first = self.bin(Bin::Xor, ty, x, p);
-            let second = self.bin(Bin::Xor, ty, r, q);
-            let both = self.bin(Bin::And, ty, first, second);
-            self.guard(Bin::Ge, ty, both, Src::K(0), CODE, at);
-            r
+            self.guard(op.exact(), ty, x, y, CODE, at);
+            self.bin(op, ty, x, y)
         } else {
             self.product(ty, x, y, CODE, at)
         };
@@ -1800,53 +1794,26 @@ impl<'a> Builder<'a> {
             (x, y)
         };
         if let Src::K(k) = y {
-            let limit = |v: i64| Src::K((v / k as i64) as u64);
-            match (k, signed) {
-                (0, _) => (),
-                (_, false) => self.guard(Bin::Le, ty, x, Src::K(u64::MAX / k), code, at),
-                (u64::MAX, _) => {
-                    self.guard(Bin::Ne, ty, x, Src::K(i64::MIN as u64), code, at);
-                }
-                _ => {
-                    let (low, high) = if k as i64 > 0 {
-                        (i64::MIN, i64::MAX)
-                    } else {
-                        (i64::MAX, i64::MIN)
-                    };
-                    self.guard(Bin::Ge, ty, x, limit(low), code, at);
-                    self.guard(Bin::Le, ty, x, limit(high), code, at);
-                }
+            if signed {
+                self.guard(Bin::Muls, ty, x, y, code, at);
+            } else if let Some(most) = u64::MAX.checked_div(k) {
+                self.guard(Bin::Le, ty, x, Src::K(most), code, at);
             }
+            return self.bin(Bin::Mul, ty, x, y);
+        }
+        if signed {
+            self.guard(Bin::Muls, ty, x, y, code, at);
             return self.bin(Bin::Mul, ty, x, y);
         }
         let r = self.bin(Bin::Mul, ty, x, y);
         let fine = self.label();
         // Small operands are common and need no division.
-        let half = Src::K(1 << 31);
-        let (p, q) = if signed {
-            (
-                self.bin(Bin::Add, U64, x, half),
-                self.bin(Bin::Add, U64, y, half),
-            )
-        } else {
-            (x, y)
-        };
-        let both = self.bin(Bin::Or, U64, p, q);
+        let both = self.bin(Bin::Or, U64, x, y);
         let high = self.bin(Bin::Shr, U64, both, Src::K(32));
         self.branch(Bin::Eq, U64, high, Src::K(0), true, fine);
         self.branch(Bin::Eq, ty, y, Src::K(0), true, fine);
-        if signed {
-            let other = self.label();
-            self.branch(Bin::Ne, ty, y, Src::K(u64::MAX), true, other);
-            self.guard(Bin::Ne, ty, x, Src::K(i64::MIN as u64), code, at);
-            self.jump(fine);
-            self.mark(other);
-            let back = self.bin(Bin::Div, ty, r, y);
-            self.guard(Bin::Eq, ty, back, x, code, at);
-        } else {
-            let most = self.bin(Bin::Div, ty, Src::K(u64::MAX), y);
-            self.guard(Bin::Le, ty, x, most, code, at);
-        }
+        let most = self.bin(Bin::Div, ty, Src::K(u64::MAX), y);
+        self.guard(Bin::Le, ty, x, most, code, at);
         self.mark(fine);
         r
     }

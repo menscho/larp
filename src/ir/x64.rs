@@ -538,6 +538,11 @@ impl Gen<'_> {
             self.a.compare_float(f, x, y);
             return c;
         }
+        if matches!(op, Bin::Adds | Bin::Subs | Bin::Muls) {
+            self.load(RAX, self.src(a));
+            self.sum(op, RAX, b);
+            return cc::NO;
+        }
         let (a, b, op) = if matches!(a, Src::K(_)) {
             let mirrored = match op {
                 Bin::Lt => Bin::Gt,
@@ -565,6 +570,27 @@ impl Gen<'_> {
             self.a.alu(true, Alu::Cmp, x, y);
         }
         Self::condition(op, ty)
+    }
+    /// Arithmetic that leaves the overflow flag.
+    fn sum(&mut self, op: Bin, t: u8, b: Src) {
+        let alu = match op {
+            Bin::Adds => Alu::Add,
+            Bin::Subs => Alu::Sub,
+            _ => {
+                return if let Some(k) = self.small(b) {
+                    self.a.imul_imm(true, t, Rm::Reg(t), k);
+                } else {
+                    let y = self.operand(b, RCX);
+                    self.a.imul(true, t, y);
+                };
+            }
+        };
+        if let Some(k) = self.small(b) {
+            self.a.alu_imm(true, alu, Rm::Reg(t), k);
+        } else {
+            let y = self.operand(b, RCX);
+            self.a.alu(true, alu, t, y);
+        }
     }
     fn condition(op: Bin, ty: Ty) -> u8 {
         let signed = matches!(ty, Ty::I(_));
@@ -939,7 +965,7 @@ impl Gen<'_> {
     #[inline(never)]
     fn un(&mut self, op: Un, ty: Ty, d: Reg, a: Src) {
         let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
-        if op == Un::Bits {
+        if matches!(op, Un::Bits | Un::Natural) {
             let l = self.src(a);
             if ty.float() {
                 let t = self.float_out(d);
@@ -1626,6 +1652,44 @@ impl Gen<'_> {
                 Op::Bin { op, ty, d, a, b } => self.bin(*op, *ty, *d, *a, *b),
                 Op::Un { op, ty, d, a } => self.un(*op, *ty, *d, *a),
                 Op::Cast { from, to, d, a } => self.cast(*from, *to, *d, *a),
+                // The result follows its own test.
+                Op::Guard {
+                    op: test @ (Bin::Adds | Bin::Subs | Bin::Muls),
+                    a,
+                    b,
+                    trap,
+                    ..
+                } if !heads[k + 1]
+                    && !dead[k + 1]
+                    && changes_at.peek().is_none_or(|m| m.0 != k + 1)
+                    && let Op::Bin {
+                        op,
+                        ty: Ty::I(64),
+                        d,
+                        a: x,
+                        b: y,
+                    } = &ops[k + 1]
+                    && op.exact() == *test
+                    && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
+                    && (a, b) == (x, y) =>
+                {
+                    let (mut a, mut b) = (*a, *b);
+                    let out = Loc::R(self.out(*d));
+                    if *op != Bin::Sub && (matches!(a, Src::K(_)) || self.src(b) == out) {
+                        (a, b) = (b, a);
+                    }
+                    let t = if self.src(b) == out && self.src(a) != out {
+                        RAX
+                    } else {
+                        self.out(*d)
+                    };
+                    self.load(t, self.src(a));
+                    self.sum(*test, t, b);
+                    self.done(*d, t);
+                    self.traps
+                        .push((u64::from(*trap), self.a.branch(cc::O) as u64));
+                    skip = k + 2;
+                }
                 Op::Guard { op, ty, a, b, trap } => {
                     let key = (*op, *ty, *a, *b);
                     if let Some((old, c)) = previous
@@ -1669,6 +1733,32 @@ impl Gen<'_> {
                     } else if to != k + 1 {
                         jumps.push((self.a.jump(), to));
                     }
+                }
+                // The sum may only replace its target if it fits.
+                Op::Branch {
+                    op: Bin::Adds,
+                    a,
+                    b,
+                    when: false,
+                    to,
+                    ..
+                } if incoming[k + 1] == 0
+                    && !dead[k + 1]
+                    && changes_at.peek().is_none_or(|m| m.0 != k + 1)
+                    && let Op::Bin {
+                        op: Bin::Add,
+                        ty: Ty::I(64),
+                        d,
+                        a: x,
+                        b: y,
+                    } = &ops[k + 1]
+                    && (a, b) == (x, y) =>
+                {
+                    self.load(RAX, self.src(*a));
+                    self.sum(Bin::Adds, RAX, *b);
+                    jumps.push((self.a.branch(cc::O), *to as usize));
+                    self.done(*d, RAX);
+                    skip = k + 2;
                 }
                 Op::Branch {
                     op,

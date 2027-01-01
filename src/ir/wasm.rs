@@ -137,9 +137,63 @@ impl Gen {
         }
     }
 
+    /// Whether a signed result fits, as i32.
+    fn fits(&mut self, op: Bin, a: Src, b: Src) {
+        let i64 = Ty::I(64);
+        if op != Bin::Muls {
+            // The sign of the result is wrong exactly on overflow.
+            let (code, x, y) = match op {
+                Bin::Adds => (0x7c, None, b),
+                _ => (0x7d, Some(b), a),
+            };
+            let sum = |g: &mut Self| {
+                g.get(a);
+                g.get(b);
+                g.b.push(code);
+            };
+            self.get(a);
+            match x {
+                Some(x) => self.get(x),
+                None => sum(self),
+            }
+            self.b.push(0x85);
+            sum(self);
+            self.get(y);
+            self.b.extend([0x85, 0x83]);
+            self.b.imm(0x42, 0);
+            self.b.push(0x59);
+            return;
+        }
+        // Small operands are common and need no division.
+        for s in [a, b] {
+            self.get(s);
+            self.b.imm(0x42, 1 << 31);
+            self.b.push(0x7c);
+        }
+        self.b.push(0x84);
+        self.b.imm(0x42, 32);
+        self.b.extend([0x88, 0x50, 0x04, 0x7f, 0x41, 1, 0x05]);
+        self.get(b);
+        self.b.extend([0x50, 0x04, 0x7f, 0x41, 1, 0x05]);
+        self.cmp(Bin::Eq, i64, b, Src::K(u64::MAX));
+        self.b.extend([0x04, 0x7f]);
+        self.cmp(Bin::Ne, i64, a, Src::K(1 << 63));
+        self.b.push(0x05);
+        self.get(a);
+        self.get(b);
+        self.b.push(0x7e);
+        self.get(b);
+        self.b.push(0x7f);
+        self.get(a);
+        self.b.extend([0x51, 0x0b, 0x0b, 0x0b]);
+    }
+
     // Comparisons leave i32 for guards and branches.
     #[inline(never)]
     fn cmp(&mut self, op: Bin, ty: Ty, a: Src, b: Src) {
+        if matches!(op, Bin::Adds | Bin::Subs | Bin::Muls) {
+            return self.fits(op, a, b);
+        }
         self.value(a, ty);
         self.value(b, ty);
         let u = u8::from(!matches!(ty, Ty::I(_)));
@@ -230,7 +284,7 @@ impl Gen {
 
     fn unary(&mut self, op: Un, ty: Ty, a: Src) {
         use Un::*;
-        if op == Bits {
+        if matches!(op, Bits | Natural) {
             return self.get(a);
         }
         if ty.float() {
@@ -288,7 +342,7 @@ impl Gen {
                     self.b.push(0x7d);
                 }
             }
-            Sqrt | Bits => unreachable!(),
+            Sqrt | Bits | Natural => unreachable!(),
         }
     }
 

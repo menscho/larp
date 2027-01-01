@@ -183,12 +183,24 @@ impl Gen<'_> {
             self.a.op(0x1e202000 | fp(ty), 0, x, y);
         } else {
             let (x, y) = (self.int(a, 16), self.int(b, 17));
+            if op == Bin::Adds {
+                self.a.op(0xab000000, 31, x, y);
+                return 7;
+            }
+            if op == Bin::Muls {
+                // The high half repeats the sign of the low one.
+                self.a.op(0x9b407c00, 7, x, y);
+                self.a.op(0x9b007c00, 16, x, y);
+                self.a.op(0xeb80fc00, 31, 7, 16);
+                return 0;
+            }
             self.a.op(0xeb000000, 31, x, y);
         }
         // Unordered FCMP sets C and V. LO, LS, GT and GE all reject it.
         match op {
             Bin::Eq => 0,
             Bin::Ne => 1,
+            Bin::Subs => 7,
             Bin::Lt => {
                 if signed(ty) {
                     11
@@ -281,7 +293,7 @@ impl Gen<'_> {
     }
     fn unary(&mut self, op: Un, ty: Ty, a: Src) -> Loc {
         use Un::*;
-        if op == Bits {
+        if matches!(op, Bits | Natural) {
             return self.src(a);
         }
         if ty.float() {

@@ -19,6 +19,8 @@ pub enum Rm {
 /// Condition codes as the processor numbers them. Flipping the lowest bit
 /// inverts a condition.
 pub mod cc {
+    pub const O: u8 = 0;
+    pub const NO: u8 = 1;
     pub const B: u8 = 2;
     pub const AE: u8 = 3;
     pub const E: u8 = 4;

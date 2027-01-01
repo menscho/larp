@@ -320,8 +320,14 @@ impl<'a> Plain<'a> {
                 }
                 let v = self.b.reg(I64);
                 self.b.set(v, now);
+                // Past the last value the sum may not fit, and nobody needs it.
+                let last = self.b.label();
+                if left.is_some() {
+                    self.b.branch(Bin::Adds, I64, now, *by, false, last);
+                }
                 let next = self.b.bin(Bin::Add, I64, now, *by);
                 self.b.set(*i, next);
+                self.b.mark(last);
                 Ok(Value::new(T::Int, &[Src::R(v)]))
             }
             Iter::List { v, i } => {

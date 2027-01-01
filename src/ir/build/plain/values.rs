@@ -1600,22 +1600,8 @@ impl<'a> Plain<'a> {
             self.limit(Bin::Ge, ty, r, y, "R_OVERFLOW", at);
             return r;
         }
-        let r = self.b.bin(op, ty, x, y);
-        // A known operand moves the result in one direction only.
-        if let Src::K(k) = y {
-            let up = (k as i64 >= 0) == (op == Bin::Add);
-            if k != 1 << 63 {
-                let side = if up { Bin::Ge } else { Bin::Le };
-                self.limit(side, ty, r, x, "R_OVERFLOW", at);
-                return r;
-            }
-        }
-        let (p, q) = if op == Bin::Add { (r, y) } else { (y, x) };
-        let first = self.b.bin(Bin::Xor, ty, x, p);
-        let second = self.b.bin(Bin::Xor, ty, r, q);
-        let both = self.b.bin(Bin::And, ty, first, second);
-        self.limit(Bin::Ge, ty, both, Src::K(0), "R_OVERFLOW", at);
-        r
+        self.limit(op.exact(), ty, x, y, "R_OVERFLOW", at);
+        self.b.bin(op, ty, x, y)
     }
     /// Division that rounds down, and the remainder that belongs to it.
     pub fn floored(&mut self, rest: bool, ty: Ty, x: Src, y: Src, at: Span) -> Src {
@@ -1813,11 +1799,29 @@ impl<'a> Plain<'a> {
         let p = self.load_word(U64, d.p[0], Src::K(i));
         Value::new(T::List(c), &[p])
     }
+    /// A promise to the optimizer that a number is not negative.
+    fn natural(&mut self, n: Src) -> Src {
+        if self.library_code() {
+            n
+        } else {
+            let d = self.b.reg(U64);
+            let (op, ty) = (Un::Natural, U64);
+            self.b.ops.push(Op::Un { op, ty, d, a: n });
+            Src::R(d)
+        }
+    }
     pub fn length(&mut self, v: &Value) -> Src {
         match v.t {
-            T::Str | T::Bytes => v.p[1],
-            T::List(_) | T::Row(_) => self.load_word(U64, v.p[0], Src::K(1)),
-            T::Set(_) | T::Dict(..) => self.load_word(U64, v.p[0], Src::K(4)),
+            T::Str | T::Bytes => self.natural(v.p[1]),
+            T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => {
+                let at = if matches!(v.t, T::List(_) | T::Row(_)) {
+                    1
+                } else {
+                    4
+                };
+                let n = self.load_word(U64, v.p[0], Src::K(at));
+                self.natural(n)
+            }
             T::Tuple(_) => Src::K(self.elements(v.t).len() as u64),
             _ => Src::K(0),
         }

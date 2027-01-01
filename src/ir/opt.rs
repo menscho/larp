@@ -7,10 +7,13 @@ mod count;
 mod loops;
 mod reuse;
 mod select;
+mod signs;
 mod simplify;
 
 pub fn optimize(m: &mut Module) {
     inline(m);
+    check(m);
+    signs::signs(m);
     check(m);
     simplify::simplify(m);
     check(m);

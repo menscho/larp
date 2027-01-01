@@ -1,7 +1,7 @@
 use super::*;
 use Bin::*;
 
-fn inverse(op: Bin) -> Bin {
+pub(super) fn inverse(op: Bin) -> Bin {
     match op {
         Eq => Ne,
         Ne => Eq,
@@ -9,6 +9,7 @@ fn inverse(op: Bin) -> Bin {
         Le => Gt,
         Gt => Le,
         Ge => Lt,
+        // A branch never tests whether a result fits.
         _ => unreachable!(),
     }
 }

@@ -44,6 +44,11 @@ pub enum Bin {
     Le,
     Gt,
     Ge,
+    /// Whether the signed 64-bit sum, difference or product fits. Only guards
+    /// ask for it.
+    Adds,
+    Subs,
+    Muls,
 }
 impl Bin {
     pub fn parse(op: &str) -> Option<Self> {
@@ -72,6 +77,14 @@ impl Bin {
     pub fn compares(self) -> bool {
         self as u8 >= Self::Eq as u8
     }
+    /// The comparison that knows whether a signed result fits.
+    pub fn exact(self) -> Self {
+        match self {
+            Self::Add => Self::Adds,
+            Self::Sub => Self::Subs,
+            _ => Self::Muls,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +98,8 @@ pub enum Un {
     Sqrt,
     /// The same bits in a register of the other kind. The type is the new one.
     Bits,
+    /// The same number, with a promise of the builder that it is not negative.
+    Natural,
 }
 
 /// Services outside the register machine. Addresses are arena offsets in the
@@ -527,6 +542,9 @@ pub fn bin(op: Bin, ty: Ty, a: u64, b: u64) -> u64 {
                 Bin::Ge => return (!less).into(),
                 Bin::Le => return (less || a == b).into(),
                 Bin::Gt => return (!less && a != b).into(),
+                Bin::Adds => return x.checked_add(y).is_some().into(),
+                Bin::Subs => return x.checked_sub(y).is_some().into(),
+                Bin::Muls => return x.checked_mul(y).is_some().into(),
             };
             extend(ty, v)
         }
@@ -537,7 +555,7 @@ pub fn un(op: Un, ty: Ty, a: u64) -> u64 {
     let bits = u32::from(ty.bits());
     let raw = if bits == 64 { a } else { a & ((1 << bits) - 1) };
     match (op, ty) {
-        (Un::Bits, _) => a,
+        (Un::Bits | Un::Natural, _) => a,
         (Un::Neg, Ty::F(64)) => a ^ 1 << 63,
         (Un::Neg, Ty::F(_)) => a ^ 1 << 31,
         (Un::Neg, _) => extend(ty, a.wrapping_neg()),
