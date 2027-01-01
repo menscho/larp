@@ -170,6 +170,7 @@ fn library(name: &str) -> Option<&'static str> {
         | "GetCommandLineW" => "KERNEL32.dll",
         "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
         | "CloseCompressor" | "CloseDecompressor" => "cabinet.dll",
+        _ if name.starts_with("WinHttp") => "winhttp.dll",
         _ if name.starts_with("BCrypt") => "bcrypt.dll",
         _ => return None,
     })

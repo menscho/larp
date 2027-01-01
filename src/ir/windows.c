@@ -1,6 +1,7 @@
 /* Windows SDK services, linked by reachable section. */
 #define L_WINSDK
 #define L_FILES
+#define L_NET
 #define L_PACK
 #include "../runtime.c"
 /* The MinGW compression header omits dllimport. */
@@ -28,6 +29,10 @@ uint64_t win_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap
 }
 uint64_t win_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
     return l_unquote(p,n,out,cap);
+}
+
+uint64_t win_get(const WCHAR *host, unsigned port, const WCHAR *path, int tls, uint8_t *out, uint64_t cap) {
+    return l_get_url(host,port,path,tls,out,cap);
 }
 
 uint64_t win_pack(int unpack, const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {

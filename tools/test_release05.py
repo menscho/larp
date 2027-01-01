@@ -12,18 +12,20 @@ import time
 from test_ui import w, item, post, find_window, message, idle, enum, owner, callback, send
 
 ROOT=Path(__file__).resolve().parents[1]
-def test(compiler, tmp, vault):
+def test(compiler, tmp, vault, fast):
     def build(src, flags=(), name="check.exe"):
         dest=tmp/name
+        if fast: flags = ["--backend","fast"]
         p=sp.run([compiler,"build","-","--json","--fresh","-o",dest,*flags],
                  input=src.encode(),cwd=tmp,capture_output=True,timeout=60)
         assert not p.returncode,(p.stdout,p.stderr)
         assert json.loads(p.stdout)["ok"]
+        if fast: assert json.loads(p.stdout)["backend"]=="fast"
         return dest
     def output(src,flags=(),data=b""):
         return sp.check_output([build(src,flags)],cwd=tmp,input=data,timeout=12)
 
-    for flags in ([],["--opt","size"]):
+    for flags in ([[]] if fast else [[],["--opt","size"]]):
         src=r'''
         (buf b u8 256)(buf c u8 512)
         (let name "records/\u03bb.txt")
@@ -89,7 +91,7 @@ def test(compiler, tmp, vault):
         finally:
             timer.cancel()
     print("Flushed stdout before blocking stdin")
-    for mode in ("speed","size"):
+    for mode in (["fast"] if fast else ["speed","size"]):
         for stem in ("dashboard","studio"):
             app=build((ROOT/f"examples/{stem}.larp").read_text(),["--opt",mode])
             print(stem,mode,exercise(app,stem))
@@ -191,6 +193,7 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--compiler",type=Path,default=ROOT/"larp.exe")
     cli.add_argument("--vault",action="store_true",help="write and remove one random test credential")
+    cli.add_argument("--fast",action="store_true")
     args=cli.parse_args()
-    with tempfile.TemporaryDirectory() as work:
-        test(args.compiler.resolve(),Path(work),args.vault)
+    with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
+        test(args.compiler.resolve(),Path(work),args.vault,args.fast)

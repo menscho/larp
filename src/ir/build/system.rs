@@ -19,6 +19,7 @@ services! {
     JsonGet => "win_json_get",
     JsonQuote => "win_json_quote",
     JsonUnquote => "win_json_unquote",
+    Get => "win_get",
     Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
@@ -34,6 +35,16 @@ impl<'a> Builder<'a> {
     fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))
+    }
+
+    fn wide(&mut self, s: &str) -> Src {
+        let bytes: Vec<_> = s
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        self.m.data.resize(self.m.data.len().next_multiple_of(2), 0);
+        self.text(&bytes).base
     }
 
     fn bytes_or_null(&mut self, n: Option<&'a Node<'a>>) -> R<(Src, Src)> {
@@ -72,6 +83,39 @@ impl<'a> Builder<'a> {
                         a.len,
                         b.base,
                         b.len,
+                    ],
+                    U64,
+                );
+            }
+            ("http_get", [url, dst]) => {
+                let Form::Text(s) = &url.form else {
+                    return self.no(op, n);
+                };
+                let Some((scheme, rest)) = s.split_once("://") else {
+                    return self.no(op, n);
+                };
+                let tls = scheme == "https";
+                let (host, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+                let (host, port) = match host.split_once(':') {
+                    Some((name, port)) => (name, port.parse::<u16>().unwrap()),
+                    None => (host, if tls { 443 } else { 80 }),
+                };
+                let host = self.wide(host);
+                let path = if path.starts_with('/') {
+                    self.wide(path)
+                } else {
+                    self.wide(&format!("/{path}"))
+                };
+                let out = self.buffer(dst)?;
+                return self.service(
+                    Sys::Get,
+                    &[
+                        host,
+                        Src::K(port.into()),
+                        path,
+                        Src::K(tls.into()),
+                        out.base,
+                        out.len,
                     ],
                     U64,
                 );
