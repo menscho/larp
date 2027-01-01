@@ -32,6 +32,7 @@
 - `larp eval` and `larp test` name the file, line, column and source of a runtime trap after `CODE@BYTE`, with a one-line hint that says what the code means. `larp test --json` adds `code`, `start`, `line`, `column`, `text`, `hint` and, for a module or an imported file, `module` or `file` to each failure.
 - `larp test -k TEXT` runs only the tests whose name contains the text, and `larp test --list` prints their names without running them. `serve` takes the same `filter` in `run` with `"tests":true`. Tests are independent, so up to four run at once; `--jobs N` sets that from 1 to 64, and the reply keeps source order.
 - `larp test --backend fast` builds the tests and runs generated, optimized code. It stops at the first failure, but a test suite that does real work runs 2 to 4 times faster than in the evaluator, which does not optimize a closed test.
+- `larp eval`, `larp test` and an explicit `serve run` run the safe optimizer before evaluating. Results and trap positions do not change, but a closed test folds and a loop keeps a shorter form, which makes many test suites 1.4 to 12 times faster without a build. The server keeps the fast path for `open` and `apply`.
 - `serve` has `{"op":"list"}`, which returns every definition with its kind, name, position and, for a function or test, its parameters and result.
 
 ## 0.6

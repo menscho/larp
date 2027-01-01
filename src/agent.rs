@@ -383,7 +383,13 @@ fn line(source: &str, at: usize) -> String {
 
 /// Evaluate a compiled program. Each test starts from a fresh state, so one
 /// failure does not hide the next.
-fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -> Result<Value> {
+fn execute(
+    source: &str,
+    run: &Run,
+    budget: Option<u64>,
+    storage: Option<u64>,
+    fast: bool,
+) -> Result<Value> {
     let forms = syntax::parse(source)?;
     let mut out = json!({});
     if run.script {
@@ -395,7 +401,12 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
             ));
         }
         out = match p.module.unwrap() {
-            Ok(m) => {
+            Ok(mut m) => {
+                // An explicit run may spend the optimizer's time. An edit with
+                // a run keeps the fast path of the document.
+                if fast {
+                    crate::ir::opt::optimize(&mut m);
+                }
                 let o = eval::run(&m, m.entry, &run.stdin, &run.args, &run.limits);
                 let mut r = run.report(&o, source);
                 if let eval::End::Native(k) = o.end {
@@ -407,7 +418,12 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
         };
     }
     if run.tests {
-        let p = program::compile(&forms, Goal::Run(true), budget, storage)?;
+        let mut p = program::compile(&forms, Goal::Run(true), budget, storage)?;
+        // Tests do real work, so optimize them; the document itself is left
+        // alone for the next edit.
+        if let Some(Ok(m)) = &mut p.module {
+            crate::ir::opt::optimize(m);
+        }
         out["tests"] = match p.module {
             None => json!({"passed":0,"failed":[]}),
             Some(Err(u)) => json!({"status":"declined","op":u.op,"at":u.at}),
@@ -515,7 +531,7 @@ fn apply(doc: &mut Document, req: &Value) -> Result<Value> {
     (doc.budget, doc.storage) = (budget, storage);
     r["rev"] = json!(doc.rev());
     if let Some(run) = run {
-        r["run"] = execute(&doc.source, &run, budget, storage)?;
+        r["run"] = execute(&doc.source, &run, budget, storage, false)?;
     }
     doc.last = Some((key, r.clone()));
     Ok(r)
@@ -574,7 +590,7 @@ fn open(doc: &mut Document, req: &Value) -> Result<Value> {
     r["rev"] = json!(next.rev());
     *doc = next;
     if let Some(run) = run {
-        r["run"] = execute(&doc.source, &run, budget, storage)?;
+        r["run"] = execute(&doc.source, &run, budget, storage, false)?;
     }
     Ok(r)
 }
@@ -725,7 +741,7 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
             };
             let budget = limit(req, "max_bytes")?.or(doc.budget.filter(|_| !own));
             let storage = limit(req, "max_storage")?.or(doc.storage.filter(|_| !own));
-            return execute(source, &run, budget, storage);
+            return execute(source, &run, budget, storage, true);
         }
         _ => {}
     }

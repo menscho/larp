@@ -303,7 +303,11 @@ fn evaluate(
             "expected top-level statements or (fn main () i32 ...)",
         ));
     }
-    let m = p.module.unwrap().map_err(|u| u.error("E_EVAL"))?;
+    let mut m = p.module.unwrap().map_err(|u| u.error("E_EVAL"))?;
+    // The optimizer preserves results and traps; it folds a closed program and
+    // shortens its loops, so the evaluator does less work. The native-only
+    // vector rewrite lives outside ir::opt.
+    ir::opt::optimize(&mut m);
     // A program that reads nothing must not wait for the end of a terminal.
     let mut input = Vec::new();
     if m.reads() {
@@ -419,7 +423,11 @@ fn check_tests(
     sources: Option<&modules::Sources>,
 ) -> Option<i32> {
     use ir::eval::{End, Limits, run};
-    let m = p.module.as_ref()?.as_ref().ok()?;
+    // Optimize once for the whole suite. A closed test folds to its result,
+    // and a loop keeps a shorter form, so the evaluator does less work. This
+    // is still the evaluator: it reports every failure and needs no build.
+    let mut m = p.module.as_ref()?.as_ref().ok()?.clone();
+    ir::opt::optimize(&mut m);
     let limits = Limits {
         fuel: 50_000_000,
         ..Limits::default()
@@ -439,7 +447,7 @@ fn check_tests(
     let mut done: Vec<(usize, ir::eval::Outcome)> = Vec::with_capacity(pick.len());
     if jobs == 1 {
         for (k, &j) in pick.iter().enumerate() {
-            done.push((k, run(m, p.roots[j] as u32, &[], &[], &limits)));
+            done.push((k, run(&m, p.roots[j] as u32, &[], &[], &limits)));
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -447,7 +455,7 @@ fn check_tests(
         std::thread::scope(|scope| {
             for _ in 0..jobs {
                 let (next, out) = (&next, &out);
-                let (roots, pick, limits) = (&p.roots, &pick, &limits);
+                let (m, roots, pick, limits) = (&m, &p.roots, &pick, &limits);
                 scope.spawn(move || {
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
