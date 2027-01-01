@@ -307,7 +307,6 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
 
 pub const ARM_PAGE: u32 = 65536;
 pub const MAC_PAGE: u32 = 16384;
-#[cfg(test)]
 pub fn arm(code: Object, linux: bool) -> Option<Image> {
     let common = Object::parse(include_bytes!("ir/arm.obj"))?;
     let (io, entry) = if linux {

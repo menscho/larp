@@ -113,9 +113,21 @@ fn module(p: &Program, opt: &crate::Options) -> Result<crate::ir::Module> {
     Ok(m)
 }
 
+fn arm(target: &str) -> bool {
+    matches!(target, "linux-arm64" | "macos-arm64")
+        || (target == "host"
+            && cfg!(all(
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos")
+            )))
+}
 fn linux(target: &str) -> bool {
-    target == "linux-x64"
-        || (target == "host" && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+    matches!(target, "linux-x64" | "linux-arm64")
+        || (target == "host"
+            && cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))
 }
 
 fn platform(p: &Program, windows: bool) -> Result<()> {
@@ -137,8 +149,13 @@ pub fn generate(p: &Program, opt: &crate::Options, popcnt: bool) -> Result<crate
         linux: linux(&opt.target),
         popcnt,
     };
-    crate::ir::x64::compile(&m, &config)
-        .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
+    if arm(&opt.target) {
+        crate::ir::arm64::compile(&m, opt.max_output)
+            .and_then(|code| crate::link::arm(code, config.linux))
+    } else {
+        crate::ir::x64::compile(&m, &config)
+    }
+    .ok_or_else(|| failure("E_BACKEND", "fast does not support this much stack"))
 }
 
 pub fn build(
@@ -174,6 +191,7 @@ pub fn build(
     ]);
     if cross {
         let target = match opt.target.as_str() {
+            "linux-arm64" => "aarch64-linux-musl",
             "linux-x64" => "x86_64-linux-musl",
             "macos-arm64" => "aarch64-macos",
             "macos-x64" => "x86_64-macos",
@@ -262,20 +280,31 @@ pub fn build(
         ));
     }
     let linux = linux(&opt.target);
-    if fast && opt.backend == "fast" && !linux && !cfg!(all(windows, target_arch = "x86_64")) {
-        return Err(failure("E_BACKEND", "fast requires Windows or Linux x64"));
+    let arm = arm(&opt.target);
+    if fast
+        && opt.backend == "fast"
+        && !linux
+        && !arm
+        && !cfg!(all(windows, target_arch = "x86_64"))
+    {
+        return Err(failure(
+            "E_BACKEND",
+            "fast requires Windows x64, Linux x64 or ARM64, or macOS ARM64",
+        ));
     }
-    let auto = linux && opt.backend == "auto" && (cross || !opt.tuned);
+    let auto = (linux || arm) && opt.backend == "auto" && (cross || !opt.tuned);
     let fast = if opt.target == "wasm32-wasi" && opt.backend == "auto" {
         module(p, opt)
             .ok()
             .map(|m| crate::ir::wasm::compile(&m, opt.max_output))
-    } else if auto || fast && (linux || windows) && !direct {
+    } else if auto || fast && (linux || arm || windows) && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
             image => image.ok().map(|image| {
                 if linux {
-                    crate::elf::file(&image)
+                    crate::elf::file(&image, arm)
+                } else if arm {
+                    crate::macho::file(&image)
                 } else {
                     image.file(p.gui)
                 }

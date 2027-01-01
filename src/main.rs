@@ -12,6 +12,7 @@ mod ir;
 mod json;
 mod link;
 mod lower;
+mod macho;
 mod memory;
 mod modules;
 mod observe;
@@ -56,7 +57,7 @@ const HELP: &str = concat!(
 
   --backend auto|fast|direct|cc    fast generates x64 code without a C toolchain,
                    direct embeds the output of closed programs, cc optimizes
-  --target host|linux-x64|macos-arm64|macos-x64|wasm32-wasi   build target
+  --target host|linux-x64|linux-arm64|macos-arm64|macos-x64|wasm32-wasi   build target
   --timeout-ms N   stop a run or test after N milliseconds
   --max-output N   enforce a stdout byte limit on generated programs
   --max-bytes N    reject more than N bytes of declared, reachable buffers
@@ -121,7 +122,12 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
                     .filter(|v| {
                         matches!(
                             v.as_str(),
-                            "host" | "linux-x64" | "macos-arm64" | "macos-x64" | "wasm32-wasi"
+                            "host"
+                                | "linux-x64"
+                                | "linux-arm64"
+                                | "macos-arm64"
+                                | "macos-x64"
+                                | "wasm32-wasi"
                         )
                     })
                     .ok_or_else(|| invalid("unknown target"))?;

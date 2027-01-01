@@ -3,10 +3,11 @@ use crate::link::{BASE, Image, PAGE, RDATA, TEXT};
 
 pub const HEADERS: u64 = 64 + 4 * 56;
 
-pub fn file(image: &Image) -> Vec<u8> {
+pub fn file(image: &Image, arm: bool) -> Vec<u8> {
+    let page = if arm { crate::link::ARM_PAGE } else { PAGE };
     assert!(image.imports.is_empty());
     let mut out = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
-    out.extend([2, 0, 62, 0, 1, 0, 0, 0]); // ET_EXEC, EM_X86_64
+    out.extend([2, 0, if arm { 183 } else { 62 }, 0, 1, 0, 0, 0]); // ET_EXEC, EM_AARCH64 or EM_X86_64
     out.extend((BASE + u64::from(image.entry())).to_le_bytes());
     out.extend(64u64.to_le_bytes());
     out.extend([0; 12]);
@@ -35,12 +36,12 @@ pub fn file(image: &Image) -> Vec<u8> {
         out.extend(1u32.to_le_bytes()); // PT_LOAD
         out.extend(u32::to_le_bytes(mode));
         for n in [
-            u64::from(*at - i as u32 * PAGE),
+            u64::from(*at - i as u32 * page),
             addr,
             addr,
             data.len() as u64,
             u64::from(*size),
-            u64::from(PAGE),
+            u64::from(page),
         ] {
             out.extend(n.to_le_bytes());
         }

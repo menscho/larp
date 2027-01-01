@@ -91,3 +91,30 @@ fn linux_host_builds_elf_and_runs_without_a_file() {
     assert_eq!(out.stdout, b"larp\n144\n");
     assert!(out.stderr.is_empty());
 }
+
+#[test]
+fn arm64_files_without_zig() {
+    let elf = build("linux-arm64");
+    assert_eq!(&elf[..7], b"\x7fELF\x02\x01\x01");
+    assert_eq!(&elf[18..20], &183u16.to_le_bytes());
+    let mach = build("macos-arm64");
+    let word = |i: usize| u32::from_le_bytes(mach[i..i + 4].try_into().unwrap());
+    assert_eq!(word(0), 0xfeedfacf);
+    assert_eq!(word(4), 0x100000c);
+    assert!(mach.windows(17).any(|s| s == b"libSystem.B.dylib"));
+    let mut at = 32;
+    let mut sig = None;
+    for _ in 0..word(16) {
+        if word(at) == 0x1d {
+            sig = Some(word(at + 8) as usize);
+            assert_eq!(word(at + 8) + word(at + 12), mach.len() as u32);
+        }
+        at += word(at + 4) as usize;
+    }
+    assert_eq!(at, 32 + word(20) as usize);
+    let at = sig.unwrap();
+    assert_eq!(word(at).swap_bytes(), 0xfade0cc0);
+    assert_eq!(word(at + 20).swap_bytes(), 0xfade0c02);
+    assert_eq!(word(at + 52).swap_bytes() as usize, at);
+    assert_eq!(&mach[at + 56..at + 60], &[32, 2, 0, 12]);
+}

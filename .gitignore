@@ -12,3 +12,6 @@ __pycache__/
 !/src/ir/system.obj
 !/src/ir/windows.obj
 !/src/ir/linux.obj
+!/src/ir/arm.obj
+!/src/ir/arm_linux.obj
+!/src/ir/arm_mac.obj
