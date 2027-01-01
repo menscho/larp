@@ -241,6 +241,25 @@ impl<'a> Machine<'a> {
         }
     }
     #[inline(always)]
+    fn load(&self, ty: Ty, base: u64, i: u64) -> u64 {
+        macro_rules! load {
+            ($t:ty) => {{
+                let at = base + i * size_of::<$t>() as u64;
+                let bytes = self.memory.bytes(at, size_of::<$t>());
+                <$t>::from_le_bytes(bytes.try_into().unwrap())
+            }};
+        }
+        match ty {
+            Ty::U(16) => load!(u16).into(),
+            Ty::U(32) | Ty::F(32) => load!(u32).into(),
+            Ty::I(8) => load!(i8) as u64,
+            Ty::I(16) => load!(i16) as u64,
+            Ty::I(32) => load!(i32) as u64,
+            Ty::U(64) | Ty::I(64) | Ty::F(_) => load!(u64),
+            _ => self.memory.bytes(base + i, 1)[0].into(),
+        }
+    }
+    #[inline(always)]
     fn read(&self, ty: Ty, at: u64) -> u64 {
         macro_rules! load {
             ($t:ty) => {{
@@ -285,7 +304,12 @@ impl<'a> Machine<'a> {
             match op {
                 Op::Set { d, s } => self.set(*d, self.get(*s)),
                 Op::Bin { op, ty, d, a, b } => {
-                    self.set(*d, bin(*op, *ty, self.get(*a), self.get(*b)));
+                    let (a, b) = (self.get(*a), self.get(*b));
+                    let v = match fast_bin(*op, *ty, a, b) {
+                        Some(v) => v,
+                        None => bin(*op, *ty, a, b),
+                    };
+                    self.set(*d, v);
                 }
                 Op::Branch {
                     op,
@@ -295,26 +319,52 @@ impl<'a> Machine<'a> {
                     when,
                     to,
                 } => {
-                    if (bin(*op, *ty, self.get(*a), self.get(*b)) != 0) == *when {
+                    let (a, b) = (self.get(*a), self.get(*b));
+                    let truth = match cmp(*op, *ty, a, b) {
+                        Some(v) => v,
+                        None => bin(*op, *ty, a, b) != 0,
+                    };
+                    if truth == *when {
                         pc = *to as usize;
                     }
                 }
                 Op::Guard { op, ty, a, b, trap } => {
-                    if bin(*op, *ty, self.get(*a), self.get(*b)) == 0 {
+                    let (x, y) = (self.get(*a), self.get(*b));
+                    let truth = match cmp(*op, *ty, x, y) {
+                        Some(v) => v,
+                        None => bin(*op, *ty, x, y) != 0,
+                    };
+                    if !truth {
                         break self.trap(&m.traps[*trap as usize]);
                     }
                 }
                 Op::Load { ty, d, base, i } => {
-                    let at = self.get(*base) + self.get(*i) * size(*ty);
-                    self.set(*d, self.read(*ty, at));
+                    let v = self.load(*ty, self.get(*base), self.get(*i));
+                    self.set(*d, v);
                 }
                 Op::Store { ty, base, i, v } => {
                     let n = size(*ty) as usize;
                     let at = self.get(*base) + self.get(*i) * n as u64;
-                    let v = self.get(*v).to_le_bytes();
-                    self.memory.put(at, &v[..n]);
-                    if self.memory.full {
-                        break End::Storage;
+                    let v = self.get(*v);
+                    if at < HIGH {
+                        let f = &mut self.memory.fixed;
+                        let at = at as usize;
+                        match n {
+                            1 => f[at] = v as u8,
+                            2 => f[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes()),
+                            4 => f[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes()),
+                            8 => f[at..at + 8].copy_from_slice(&v.to_le_bytes()),
+                            _ => {
+                                let bytes = v.to_le_bytes();
+                                f[at..at + n].copy_from_slice(&bytes[..n]);
+                            }
+                        }
+                    } else {
+                        let bytes = v.to_le_bytes();
+                        self.memory.put(at, &bytes[..n]);
+                        if self.memory.full {
+                            break End::Storage;
+                        }
                     }
                 }
                 Op::Jump { to } => pc = *to as usize,
@@ -771,6 +821,134 @@ fn cut(text: &[u8], separator: u64, index: u64) -> (usize, usize) {
         }
         (at, left) = (at + size + 1, left - 1);
     }
+}
+
+/// The common 64-bit integer operations without the type and float checks
+/// of `bin`. Floats and narrower types go through `bin`.
+#[inline(always)]
+fn fast_bin(op: Bin, ty: Ty, a: u64, b: u64) -> Option<u64> {
+    let signed = match ty {
+        Ty::U(64) => false,
+        Ty::I(64) => true,
+        _ => return None,
+    };
+    let (x, y) = (a as i64, b as i64);
+    Some(match op {
+        Bin::Add => a.wrapping_add(b),
+        Bin::Sub => a.wrapping_sub(b),
+        Bin::Mul => a.wrapping_mul(b),
+        Bin::Div => {
+            if signed {
+                x.checked_div(y).unwrap_or(0) as u64
+            } else {
+                a.checked_div(b).unwrap_or(0)
+            }
+        }
+        Bin::Rem => {
+            if signed {
+                x.checked_rem(y).unwrap_or(0) as u64
+            } else {
+                a.checked_rem(b).unwrap_or(0)
+            }
+        }
+        Bin::And => a & b,
+        Bin::Or => a | b,
+        Bin::Xor => a ^ b,
+        Bin::Shl => a << (b & 63),
+        Bin::Shr => {
+            if signed {
+                (x >> (b & 63)) as u64
+            } else {
+                a >> (b & 63)
+            }
+        }
+        Bin::Min => {
+            if (signed && x < y) || (!signed && a < b) {
+                a
+            } else {
+                b
+            }
+        }
+        Bin::Max => {
+            if (signed && x < y) || (!signed && a < b) {
+                b
+            } else {
+                a
+            }
+        }
+        Bin::Eq => (a == b).into(),
+        Bin::Ne => (a != b).into(),
+        Bin::Lt => {
+            if signed {
+                (x < y).into()
+            } else {
+                (a < b).into()
+            }
+        }
+        Bin::Le => {
+            if signed {
+                (x <= y).into()
+            } else {
+                (a <= b).into()
+            }
+        }
+        Bin::Gt => {
+            if signed {
+                (x > y).into()
+            } else {
+                (a > b).into()
+            }
+        }
+        Bin::Ge => {
+            if signed {
+                (x >= y).into()
+            } else {
+                (a >= b).into()
+            }
+        }
+    })
+}
+
+/// Compare two integer registers. Floats need the special rules of `bin`.
+#[inline(always)]
+fn cmp(op: Bin, ty: Ty, a: u64, b: u64) -> Option<bool> {
+    if ty.float() {
+        return None;
+    }
+    let signed = matches!(ty, Ty::I(_));
+    Some(match op {
+        Bin::Eq => a == b,
+        Bin::Ne => a != b,
+        Bin::Lt => {
+            if signed {
+                (a as i64) < (b as i64)
+            } else {
+                a < b
+            }
+        }
+        Bin::Le => {
+            if signed {
+                (a as i64) <= (b as i64)
+            } else {
+                a <= b
+            }
+        }
+        Bin::Gt => {
+            if signed {
+                (a as i64) > (b as i64)
+            } else {
+                a > b
+            }
+        }
+        Bin::Ge => {
+            if signed {
+                (a as i64) >= (b as i64)
+            } else {
+                a >= b
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Every register, function, trap and jump of the module is in range, and
