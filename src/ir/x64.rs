@@ -221,6 +221,28 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+fn displacement(add: &Op, access: &mut Op, single: impl Fn(Reg) -> bool) -> Option<i32> {
+    let Op::Bin {
+        op: Bin::Add,
+        ty: Ty::U(64) | Ty::I(64),
+        d,
+        a: Src::R(x),
+        b: Src::K(k),
+    } = *add
+    else {
+        return None;
+    };
+    let (Op::Load { ty, i, .. } | Op::Store { ty, i, .. }) = access else {
+        return None;
+    };
+    if *i != Src::R(d) || !single(d) {
+        return None;
+    }
+    let offset = i32::try_from(k.wrapping_mul(size(*ty)) as i64).ok()?;
+    *i = Src::R(x);
+    Some(offset)
+}
+
 fn rotation(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<Op> {
     let (left, right, combine, sub) = match ops {
         [l, r, c] => (l, r, c, None),
@@ -1279,8 +1301,9 @@ impl Gen<'_> {
         }
     }
 
-    /// base + i * size, using at most the two given registers.
-    fn memory(&mut self, ty: Ty, base: Src, i: Src, t: u8, u: u8) -> Rm {
+    /// base + i * size + displacement.
+    fn memory(&mut self, ty: Ty, base: Src, i: Src, off: i32) -> Rm {
+        let (t, u) = (RCX, RDX);
         let n = size(ty);
         let b = self.int(base, t);
         match i {
@@ -1291,7 +1314,7 @@ impl Gen<'_> {
                     Rm::Mem(b, Some((u, 0)), 0)
                 }
             },
-            Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), 0),
+            Src::R(_) => Rm::Mem(b, Some((self.int(i, u), n.trailing_zeros() as u8)), off),
         }
     }
 
@@ -1486,6 +1509,14 @@ impl Gen<'_> {
                     rotate[k] = true;
                     break;
                 }
+            }
+        }
+        let mut offsets = vec![0; n];
+        for k in 1..n {
+            if !heads[k] && matches!(ops[k], Op::Load { .. } | Op::Store { .. }) {
+                let (prior, rest) = ops.split_at_mut(k);
+                offsets[k] = displacement(&prior[k - 1], &mut rest[0], |r| uses[local(r)] == 17)
+                    .unwrap_or(0);
             }
         }
         for k in 1..=n {
@@ -1762,6 +1793,72 @@ impl Gen<'_> {
             }
         }
 
+        // A straight-line loop has a single fall-through entry and exit.
+        // Borrow idle registers across the back edge, copying only on the
+        // outside. A jump from elsewhere must never bypass the reload.
+        let mut moves = Vec::new();
+        if !slots.is_empty() {
+            let mut count = vec![0u32; names.len()];
+            let mut hot = Vec::new();
+            for (b, &start) in starts.iter().enumerate() {
+                let stop = end(b);
+                if incoming[start] != 1
+                    || !matches!(ops[stop-1],Op::Branch{to,..} if to as usize==start)
+                    || start > 0 && loops[start - 1] && matches!(ops[start - 1], Op::Branch { .. })
+                    || ops[start..stop]
+                        .iter()
+                        .any(|op| matches!(op, Op::Call { .. } | Op::Host { .. }))
+                {
+                    continue;
+                }
+                let mut touch = |r: Reg| {
+                    let i = local(r);
+                    if matches!(locs[i], Loc::S(_)) {
+                        if count[i] == 0 {
+                            hot.push(i);
+                        }
+                        count[i] += 1;
+                    }
+                };
+                for k in start..stop {
+                    if !dead[k] {
+                        reads(&ops[k], &mut touch);
+                        writes(&ops[k], &mut touch);
+                    }
+                }
+                hot.sort_unstable_by_key(|i| !count[*i]);
+                let mut busy = 0;
+                for i in hot.drain(..) {
+                    let hits = std::mem::take(&mut count[i]);
+                    let free = |l: &Loc| {
+                        let j = bit(*l).trailing_zeros() as usize;
+                        busy & bit(*l) == 0
+                            && taken[j]
+                                .range(..=2 * stop as u32 + 1)
+                                .next_back()
+                                .is_none_or(|(_, last)| *last < 2 * start as u32 + 2)
+                    };
+                    let place = if float[i] {
+                        FLOATS.into_iter().map(Loc::X).find(free)
+                    } else {
+                        INTS.into_iter().map(Loc::R).find(free)
+                    };
+                    if let Some(l) = place
+                        && (hits > 1 || used & bit(l) != 0 || !saved(l))
+                    {
+                        busy |= bit(l);
+                        used |= bit(l);
+                        let enter = has(&live[b * words..], i);
+                        let leave = b + 1 < starts.len() && has(&live[(b + 1) * words..], i);
+                        moves.push((start, i, l, enter));
+                        moves.push((stop, i, locs[i], leave));
+                    }
+                }
+            }
+            moves.sort_by_key(|m| m.0);
+        }
+        let mut changes_at = moves.into_iter().peekable();
+
         self.keep = (0..16)
             .map(Loc::R)
             .chain((0..16).map(Loc::X))
@@ -1845,6 +1942,13 @@ impl Gen<'_> {
             if k < skip {
                 continue;
             }
+            while changes_at.peek().is_some_and(|m| m.0 == k) {
+                let (_, i, to, copy) = changes_at.next().unwrap();
+                let from = std::mem::replace(&mut self.locs[i], to);
+                if copy {
+                    self.copy(&[(to, from)]);
+                }
+            }
             // A loop whose test repeats at its end starts after that test.
             let tested = |k: usize| loops[k] && matches!(ops[k], Op::Branch { .. });
             if loops[k] && !tested(k) || k > 0 && tested(k - 1) {
@@ -1878,7 +1982,7 @@ impl Gen<'_> {
                         when,
                         to,
                     } if d == r => {
-                        let mem = self.memory(Ty::U(8), base, i, RCX, RDX);
+                        let mem = self.memory(Ty::U(8), base, i, offsets[k]);
                         self.a.cmp_byte(mem, v as u8);
                         let c = Self::condition(op, Ty::U(8)) ^ u8::from(!when);
                         jumps.push((self.a.branch(c), to as usize));
@@ -1895,7 +1999,7 @@ impl Gen<'_> {
                         && self.src(a) == self.at(out)
                         && matches!(self.at(out), Loc::R(_)) =>
                     {
-                        let mem = self.memory(Ty::U(8), base, i, RCX, RDX);
+                        let mem = self.memory(Ty::U(8), base, i, offsets[k]);
                         self.a.add_byte(self.out(out), mem);
                         skip = k + 2;
                         continue;
@@ -2092,7 +2196,7 @@ impl Gen<'_> {
                 Op::Load { ty, d, base, i } => {
                     flags =
                         previous.filter(|((_, _, a, b), _)| *a != Src::R(*d) && *b != Src::R(*d));
-                    let from = self.memory(*ty, *base, *i, RCX, RDX);
+                    let from = self.memory(*ty, *base, *i, offsets[k]);
                     if let Ty::F(n) = ty {
                         let f = if *n == 64 { 0xf2 } else { 0xf3 };
                         let t = self.float_out(*d);
@@ -2107,7 +2211,7 @@ impl Gen<'_> {
                 }
                 Op::Store { ty, base, i, v } => {
                     flags = previous;
-                    let to = self.memory(*ty, *base, *i, RCX, RDX);
+                    let to = self.memory(*ty, *base, *i, offsets[k]);
                     let bytes = size(*ty) as u8;
                     let from = self.src(*v);
                     match (from, self.small(*v)) {
@@ -2336,6 +2440,85 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_displacement_is_in_bytes() {
+        let add = Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d: 1,
+            a: Src::R(0),
+            b: Src::K(u64::MAX),
+        };
+        let mut load = Op::Load {
+            ty: Ty::U(32),
+            d: 2,
+            base: Src::R(3),
+            i: Src::R(1),
+        };
+        assert_eq!(displacement(&add, &mut load, |_| false), None);
+        assert_eq!(displacement(&add, &mut load, |_| true), Some(-4));
+        assert!(matches!(load, Op::Load { i: Src::R(0), .. }));
+    }
+
+    #[test]
+    fn spill_moves_outside_the_back_edge() {
+        let mut f = Func {
+            params: (0..13).collect(),
+            returns: vec![Ty::U(64)],
+            ..Func::default()
+        };
+        let inc = |d| Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d,
+            a: Src::R(d),
+            b: Src::K(1),
+        };
+        let repeat = |r, to| Op::Branch {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: Src::R(r),
+            b: Src::K(9),
+            when: true,
+            to,
+        };
+        // Twelve counters fill the pool before the smaller second loop.
+        for _ in 0..2 {
+            f.ops.extend((1..13).map(inc));
+        }
+        for r in 1..13 {
+            f.ops.push(Op::Guard {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(r),
+                b: Src::K(100),
+                trap: 0,
+            });
+        }
+        f.ops.push(repeat(1, 0));
+        f.ops.extend([
+            inc(0),
+            repeat(0, 37),
+            Op::Ret {
+                v: Box::new([Src::R(0)]),
+            },
+        ]);
+        let m = Module {
+            funcs: vec![f],
+            regs: vec![Ty::U(64); 13],
+            ..Module::default()
+        };
+        let mut g = generator(&m, false);
+        g.function(0).unwrap();
+        assert!(matches!(g.at(0), Loc::S(_)));
+        // add qword [rsp + disp8], 1 must not occur in the loop.
+        assert!(
+            !g.a.code
+                .windows(6)
+                .any(|w| matches!(w, [0x48, 0x83, 0x44, 0x24, _, 1]))
+        );
+    }
+
     #[test]
     fn hot_values_survive_a_cold_call_in_registers() {
         let mut f = Func::default();
