@@ -1,0 +1,33 @@
+; Read text and integers from an in-memory SQLite database on Windows.
+(extern "winsqlite3.dll"
+  (sqlite3_open ((file (text u8)) (db (rw u64))) i32)
+  (sqlite3_prepare_v2 ((db u64) (sql (ro u8)) (n (len sql))
+                      (stmt (rw u64)) (tail (rw u64))) i32)
+  (sqlite3_step ((stmt u64)) i32)
+  (sqlite3_column_text ((stmt u64) (i i32)) u64)
+  (sqlite3_column_bytes ((stmt u64) (i i32)) i32)
+  (sqlite3_column_int64 ((stmt u64) (i i32)) i64)
+  (sqlite3_finalize ((stmt u64)) i32)
+  (sqlite3_close ((db u64)) i32))
+(extern "kernel32.dll"
+  (RtlMoveMemory ((to (rw u8)) (from u64) (n (len to))) void))
+
+(buf handle u64 1)
+(assert (== (sqlite3_open ":memory:" handle) 0))
+(let db (get handle 0))
+(let sql "with recursive c(n) as (values(1) union all select n+1 from c where n<4) select 'row '||n, n*n from c")
+(assert (== (sqlite3_prepare_v2 db sql handle null) 0))
+(let stmt (get handle 0))
+(list text u8)
+(var status (sqlite3_step stmt))
+(while (== status 100)
+  ; Copy the column while SQLite still owns the current row.
+  (let ptr (sqlite3_column_text stmt 0))
+  (assert (!= ptr 0))
+  (resize text (u64 (sqlite3_column_bytes stmt 0)))
+  (RtlMoveMemory text ptr)
+  (print text " " (sqlite3_column_int64 stmt 1))
+  (set status (sqlite3_step stmt)))
+(assert (== status 101))
+(assert (== (sqlite3_finalize stmt) 0))
+(assert (== (sqlite3_close db) 0))

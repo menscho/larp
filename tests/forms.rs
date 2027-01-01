@@ -1,4 +1,4 @@
-//! Forms added in 0.6, through the evaluator, the generator and the editing protocol.
+//! Language forms through the evaluator, the generator and the editing protocol.
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -64,6 +64,248 @@ fn rejects(src: &str, code: &str) {
     let o = larp(&["check", "-", "--json"], src.as_bytes());
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["diagnostics"][0]["code"], code, "{src} {v}");
+}
+
+#[test]
+fn extern_checks_calls_and_declarations() {
+    let decl = r#"(extern "a.dll" (move_bytes ((to (rw u8)) (from (ro u8)) (n i32)) void))
+                  (buf b u8 8)"#;
+    for (call, code) in [
+        ("(move_bytes b b 8)", "E_ALIAS"),
+        ("(move_bytes (slice b 0 4) (slice b 4 8) 4)", "E_ALIAS"),
+        (r#"(move_bytes "a" b 1)"#, "E_READONLY"),
+        (r#"(move_bytes b "a" (u64 1))"#, "E_TYPE"),
+        ("(buf a i8 8) (move_bytes b a 8)", "E_TYPE"),
+        (r#"(move_bytes b "a")"#, "E_ARITY"),
+    ] {
+        rejects(&format!("{decl} {call}"), code);
+    }
+    for (src, code) in [
+        (r#"(extern "a.dll" (print () void))"#, "E_NAME"),
+        (r#"(extern "a.dll" (main () i32))"#, "E_MAIN"),
+        (r#"(extern "a.dll" (f () i32)) (fn f () i32 0)"#, "E_DUP"),
+        (r#"(extern "a.dll" (f ((x u8) (x bool)) void))"#, "E_DUP"),
+        (
+            r#"(extern "a.dll" (f ((n (len b)) (b (ro u8)) (n u32)) void))"#,
+            "E_DUP",
+        ),
+        (r#"(extern "a.dll" (f ((b (rw bool))) void))"#, "E_TYPE"),
+        (r#"(extern "a.dll" (f ((x (list u8))) void))"#, "E_PARAM"),
+        (r#"(extern "a.dll" (f ((n (len x))) void))"#, "E_PARAM"),
+        (r#"(extern "a.dll" net (f () void))"#, "E_EFFECT"),
+        (r#"(extern "../a.dll" (f () void))"#, "E_EXTERN"),
+        (
+            r#"(extern "a.dll" (f ((s (text u8))) void)) (f "a\u0000b")"#,
+            "E_TYPE",
+        ),
+        (
+            r#"(struct S (n i32)) (extern "a.dll" (f ((x S)) void))"#,
+            "E_TYPE",
+        ),
+        (r#"(struct S (n i32)) (extern "a.dll" (f () S))"#, "E_TYPE"),
+    ] {
+        rejects(src, code);
+    }
+}
+
+#[test]
+fn extern_effect_reaches_callers_and_eval_names_the_call() {
+    let src = r#"(extern "kernel32.dll" (GetTickCount64 () u64))
+                 (extern "larp_unused.dll" (unused () void))
+                 (fn tick () u64 (! native) (GetTickCount64))
+                 (fn now () u64 (tick))
+                 (print 7)
+                 (print (now))"#;
+    rejects(&src.replace("u64 (tick)", "u64 (!) (tick)"), "E_EFFECT");
+    let checked = larp(&["check", "-", "--json"], src.as_bytes());
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let replies = serve(&[
+        json!({"op":"check", "source":src}),
+        json!({"op":"run", "source":src, "run":{}}),
+    ]);
+    for v in [&report, &replies[0]["result"]] {
+        assert_eq!(
+            v["libraries"],
+            json!({"kernel32.dll":["GetTickCount64"]}),
+            "{v}"
+        );
+        for name in ["tick", "now", "main"] {
+            let f = v["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .unwrap();
+            assert!(
+                f["effects"].as_array().unwrap().contains(&json!("native")),
+                "{f}"
+            );
+        }
+    }
+    let run = &replies[1]["result"];
+    assert_eq!(run["status"], "native", "{replies:?}");
+    assert_eq!(run["call"], "GetTickCount64");
+    assert_eq!(run["stdout"], "7\n");
+    for target in ["linux-x64", "linux-arm64", "wasm32-wasi"] {
+        let out = larp(
+            &["build", "-", "--target", target, "--json"],
+            src.as_bytes(),
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["diagnostics"][0]["code"], "E_PLATFORM", "{target} {v}");
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_prints(src: &str, expected: &[u8]) {
+    let p = Program::new(src);
+    let file = p.0.path().to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("native.exe");
+    let build = larp(
+        &[
+            "build",
+            file,
+            "--backend",
+            "fast",
+            "--fresh",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert!(build.status.success(), "{build:?}");
+    for out in [
+        larp(&["run", file, "--backend", "fast"], b""),
+        Command::new(exe).output().unwrap(),
+    ] {
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, expected, "{out:?}");
+    }
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_clock_writes_a_struct() {
+    native_prints(
+        r#"
+        (struct FileTime (low u32) (high u32))
+        (extern "larp_unused.dll" (unused () void))
+        (extern "kernel32.dll"
+          (GetSystemTimeAsFileTime ((out (rw FileTime))) void)
+          (GetTickCount64 () u64))
+        (buf t FileTime 2)
+        (let start (GetTickCount64))
+        (GetSystemTimeAsFileTime (slice t 1 2))
+        (assert (>= (GetTickCount64) start))
+        (assert (== (get t 0 high) 0))
+        (print (> (get t 1 high) 0))"#,
+        b"true\n",
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_float_registers_stack_and_narrow_results() {
+    native_prints(
+        r#"
+        (extern "msvcrt.dll"
+          (pow ((x f64) (y f64)) f64)
+          (powf ((x f32) (y f32)) f32)
+          (_ecvt_s ((dst (rw u8)) (size u64) (x f64) (digits i32)
+                    (point (rw i32)) (sign (rw i32))) i32)
+          (strcmp ((a (text u8)) (b (text u8))) i32))
+        (extern "ntdll.dll" (RtlUpperChar ((c i8)) i8))
+        (buf b u8 8) (buf point i32 1) (buf sign i32 1)
+        (let x (pow 2.0 3.0))
+        (let y (powf 3.0 2.0))
+        (assert (== (_ecvt_s b (len b) -12.5 3 point sign) 0))
+        (assert (< (strcmp "a" "z") 0))
+        (assert (== (RtlUpperChar -1) -1))
+        (print x " " y " " (slice b 0 3) " " (get point 0) " " (get sign 0))"#,
+        b"8 9 125 2 1\n",
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_stack_floats_and_windows_booleans() {
+    native_prints(
+        r#"
+        (extern "gdi32.dll"
+          (CreateCompatibleDC ((source u64)) u64)
+          (AngleArc ((dc u64) (x i32) (y i32) (radius u32) (start f32) (sweep f32)) bool)
+          (GetCurrentPositionEx ((dc u64) (point (rw i32))) bool)
+          (DeleteDC ((dc u64)) bool))
+        (let dc (CreateCompatibleDC 0))
+        (assert (!= dc 0))
+        (buf p i32 2)
+        (assert (AngleArc dc 21 30 10 30.0 60.0))
+        (assert (GetCurrentPositionEx dc p))
+        (assert (DeleteDC dc))
+        (print (get p 0) " " (get p 1))"#,
+        b"21 20\n",
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_passes_lengths_and_null_pointers() {
+    native_prints(
+        r#"
+        (extern "kernel32.dll"
+          (utf8 "WideCharToMultiByte" ((page u32) (flags u32) (s (text u16)) (n (len s))
+                                      (out (rw u8)) (size (len out))
+                                      (fallback (ro u8)) (used (rw i32))) i32))
+        (buf b u8 8)
+        (assert (== (utf8 65001 0 "a\u03bb" null null null) 3))
+        (let n (utf8 65001 0 "a\u03bb" (slice b 2 5) null null))
+        (assert (== n 3))
+        (print (slice b 2 5))"#,
+        "aλ\n".as_bytes(),
+    );
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_text_requires_a_terminator() {
+    let p = Program::new(
+        r#"
+        (extern "msvcrt.dll" (strlen ((s (text u8))) u64))
+        (buf b u8 2)
+        (put b 0 97)
+        (print (strlen b))
+        (print (strlen (slice b 0 1)))"#,
+    );
+    let out = larp(
+        &["run", p.0.path().to_str().unwrap(), "--backend", "fast"],
+        b"",
+    );
+    assert_eq!(out.status.code(), Some(101), "{out:?}");
+    assert_eq!(out.stdout, b"1\n");
+    assert!(out.stderr.starts_with(b"R_BOUNDS@"), "{out:?}");
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extern_reports_missing_imports_before_execution() {
+    for (dll, name, missing) in [
+        ("larp_missing_library.dll", "f", "larp_missing_library.dll"),
+        ("kernel32.dll", "LarpMissingSymbol", "LarpMissingSymbol"),
+    ] {
+        let p = Program::new(&format!(
+            r#"(extern "{dll}" ({name} () void)) (print 1) ({name})"#
+        ));
+        let out = larp(
+            &["run", p.0.path().to_str().unwrap(), "--backend", "fast"],
+            b"",
+        );
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(missing),
+            "{out:?}"
+        );
+    }
 }
 
 /// An explicit choice of the generator must run it. Tests rely on that.
