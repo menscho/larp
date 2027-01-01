@@ -1,0 +1,7 @@
+; Windows FILETIME counts 100 ns ticks since 1601.
+(extern "kernel32.dll"
+  (GetSystemTimePreciseAsFileTime ((time (rw u64))) void))
+
+(buf time u64 1)
+(GetSystemTimePreciseAsFileTime time)
+(print "unix " (- (/ (get time 0) 10000000) 11644473600))
