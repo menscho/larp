@@ -657,26 +657,48 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         if *index != R(i) || !matches!(ty, Ty::U(8) | Ty::Bool) {
             return None;
         }
-        let (h, args, input, rest) = match rest {
+        let mut args = vec![*base, n];
+        let (h, input, rest) = match rest {
             [
                 Bin {
-                    op: Eq,
+                    op,
                     ty: t,
                     a,
                     b,
                     d: key,
                 },
                 tail @ ..,
-            ] if *t == *ty && *a == R(*d) => (Host::Count8, vec![*base, n, *b], *key, tail),
-            _ => (Host::Sum8, vec![*base, n], *d, rest),
+            ] if *t == *ty && *a == R(*d) && op.compares() => {
+                args.push(*b);
+                let h = if *op == Eq {
+                    Host::Count8
+                } else if *ty == Ty::U(8) {
+                    // Count below the threshold, optionally including it or inverting the result.
+                    args.push(K(match op {
+                        Lt => 0,
+                        Le => 1,
+                        Ge => 2,
+                        Gt => 3,
+                        Ne => 4,
+                        _ => return None,
+                    }));
+                    Host::Vector("host_compare8")
+                } else {
+                    return None;
+                };
+                (h, *key, tail)
+            }
+            _ => (Host::Sum8, *d, rest),
+        };
+        let cast = if h == Host::Sum8 { *ty } else { Ty::Bool };
+        let (wide, rest) = match rest {
+            [Cast { from, to: U, d, a }, tail @ ..] if *from == cast && *a == R(input) => {
+                (*d, tail)
+            }
+            _ if cast == Ty::Bool => (input, rest),
+            _ => return None,
         };
         let [
-            Cast {
-                from,
-                to: U,
-                d: wide,
-                a,
-            },
             Bin {
                 op: Add,
                 ty: U,
@@ -689,10 +711,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         else {
             return None;
         };
-        let cast = if h == Host::Count8 { Ty::Bool } else { *ty };
-        if *from != cast
-            || *a != R(input)
-            || *b != R(*wide)
+        if *b != R(wide)
             || !match tail {
                 [] => out == sum,
                 [Set { d, s: R(t) }] => d == sum && t == out,
@@ -701,10 +720,14 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         {
             return None;
         }
-        let (sum, wide) = (*sum, *wide);
-        if args.contains(&R(i))
-            || args.contains(&R(sum))
-            || i == sum
+        let sum = *sum;
+        if i == sum
+            || wide == sum
+            || wide == i
+            || ops[start..end]
+                .iter()
+                .filter_map(super::pure)
+                .any(|r| args.contains(&R(r)))
             || !self.closed(&ops[start..=end], &[sum, i])
         {
             return None;
@@ -854,6 +877,17 @@ mod tests {
             "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))",
             map
         ));
+    }
+
+    #[test]
+    fn comparisons() {
+        let cmp = Host::Vector("host_compare8");
+        assert!(uses(include_str!("../../bench/held/utf8.larp"), cmp));
+        assert!(uses(
+            "(buf a u8 256) (print (count x a (== x 7)))",
+            Host::Count8
+        ));
+        assert!(!uses("(buf a u8 256) (print (count x a (< x x)))", cmp));
     }
 
     #[test]

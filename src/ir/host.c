@@ -219,6 +219,22 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
 #endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
 #ifndef L_WASI
+uint64_t host_compare8(const uint8_t *p, uint64_t n, uint64_t key, uint64_t mode) {
+    if (mode == 4) return n - l_count_u8(p,n,(uint8_t)key);
+    key += mode & 1;
+    if (key == 256) return mode & 2 ? 0 : n;
+    typedef unsigned char bytes __attribute__((vector_size(16)));
+    l_lanes acc = {0};
+    uint64_t i = 0;
+    for (; i+16 <= n; i += 16) {
+        bytes v = (bytes)l_load(p+i);
+        acc += (l_lanes)L_SAD((l_bytes)(v < (uint8_t)key), (l_bytes){0});
+    }
+    uint64_t count = l_horizontal(acc) / 255;
+    for (; i < n; ++i) count += p[i] < key;
+    return mode & 2 ? n-count : count;
+}
+
 /* The low five index bits repeat every vector. At most 2*31*255
    per pair, so the signed saturating add is exact. */
 L_HOST_AVX2 static uint64_t weighted256(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {

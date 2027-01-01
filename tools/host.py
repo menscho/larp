@@ -68,6 +68,16 @@ def test_host():
     short = "(print 7) (buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)"
     ramp = "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))"
     cases = [
+        ("""(for l (lines 128)
+              (for i 0 9 (print (word l i) "/" (part l ',' i))))""",
+         b"".join(b" " * i + b"ab,,c  d\te\r  ,xx,,\n" for i in range(34))),
+        ("""(for b (chunks)
+              (for i 0 256
+                (let k (u8 i))
+                (print (count x b (< x k)) " " (count x b (<= x k)) " "
+                       (count x b (> x k)) " " (count x b (>= x k)) " "
+                       (count x b (!= x k)) " " (count x b (== x k)))))""",
+         bytes(range(256)) + b"abc"),
         ("""(buf a u8 65567) (for i 0 (len a) (put a i 255))
             (print (sum i 0 (len a) (* (& i 31) (u64 (get a i)))))""", b""),
         (search, b""), (short, b""), (ramp, b""),
