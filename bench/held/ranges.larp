@@ -1,0 +1,11 @@
+; Total volume in randomly sampled time intervals.
+(buf prefix u64 1000001)
+(for i 0 1000000
+  (put prefix (+ i 1) (+ (get prefix i) (% (* i 117) 8791))))
+(var seed 19) (var total 0)
+(for q 0 6000000
+  (set seed (+ (* seed 6364136223846793005) 1))
+  (let start (% (>> seed 32) 990000))
+  (let end (+ start (% seed 10000)))
+  (+= total (- (get prefix end) (get prefix start))))
+(print total)

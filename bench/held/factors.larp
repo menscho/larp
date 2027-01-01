@@ -1,0 +1,10 @@
+; Count integers with exactly two prime factors, including squares.
+(var count2 0)
+(for n 2 120000
+  (var v n) (var k 0) (var d 2)
+  (while (<= (* d d) v)
+    (while (== (% v d) 0) (/= v d) (+= k 1))
+    (+= d 1))
+  (if (> v 1) (+= k 1))
+  (if (== k 2) (+= count2 1)))
+(print count2)

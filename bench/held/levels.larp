@@ -1,0 +1,8 @@
+; Count warnings and errors and the longest run of errors.
+(var errors 0) (var warns 0) (var streak 0) (var longest 0)
+(for line (lines)
+  (let level (word line 1))
+  (if (text_eq level "ERROR")
+    (do (+= errors 1) (+= streak 1) (set longest (max longest streak)))
+    (do (set streak 0) (if (text_eq level "WARN") (+= warns 1)))))
+(print errors " " warns " " longest)

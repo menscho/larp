@@ -1,0 +1,7 @@
+; Transpose a rectangular grid from row to column order.
+(buf src u32 4194304) (buf dst u32 4194304)
+(for i 0 (len src) (put src i (* (u32 i) 2654435761)))
+(for y 0 1024
+  (for x 0 4096
+    (put dst (+ (* x 1024) y) (get src (+ (* y 4096) x)))))
+(print (sum i 0 (len dst) (* (u64 (get dst i)) i)))

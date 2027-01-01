@@ -1,0 +1,12 @@
+; 3 by 3 box blur on a grayscale image, omitting the border.
+(buf image u8 6291456) (buf result u8 6291456)
+(for i 0 (len image) (put image i (u8 (^ i (>> i 13)))))
+(for y 1 1535
+  (for x 1 4095
+    (let p (+ (* y 4096) x))
+    (var total 0)
+    (for row 0 3
+      (let j (+ (- p 4096) (* row 4096)))
+      (+= total (+ (u64 (get image (- j 1))) (u64 (get image j)) (u64 (get image (+ j 1))))))
+    (put result p (u8 (/ total 9)))))
+(print (sum v result (u64 v)))

@@ -1,0 +1,7 @@
+; Median and tail latency in microseconds.
+(buf times u32 2000000) (var seed 31)
+(for i 0 (len times)
+  (set seed (+ (* seed 6364136223846793005) 1))
+  (put times i (u32 (% (>> seed 32) 100000))))
+(sort times)
+(print (get times 1000000) " " (get times 1900000) " " (get times 1980000))

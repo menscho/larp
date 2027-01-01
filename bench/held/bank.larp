@@ -1,0 +1,14 @@
+; Accrue monthly interest and apply payments to outstanding loans.
+(struct Loan (balance u64) (rate u64) (payment u64))
+(fn remaining ((loan Loan)) u64
+  (var debt (field loan balance))
+  (for month 0 60
+    (+= debt (/ (* debt (field loan rate)) 120000))
+    (if (<= debt (field loan payment)) (return 0))
+    (-= debt (field loan payment)))
+  debt)
+(var total 0)
+(for i 0 350000
+  (let loan (new Loan (+ 500000 (% (* i 7717) 3000000)) (+ 250 (% i 500)) 30000))
+  (+= total (remaining loan)))
+(print total)

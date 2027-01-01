@@ -1,0 +1,13 @@
+; Peak trailing 64-sample average of a sensor signal.
+(buf samples f64 1048576)
+(var peak 0.0) (var state 1)
+(for batch 0 12
+  (for i 0 (len samples)
+    (set state (+ (* state 1664525) 1013904223))
+    (put samples i (/ (f64 (& (>> state 16) 65535)) 256.0)))
+  (var total (sum (slice samples 0 64)))
+  (set peak (max peak (/ total 64.0)))
+  (for j 64 (len samples)
+    (+= total (- (get samples j) (get samples (- j 64))))
+    (set peak (max peak (/ total 64.0)))))
+(print (fixed peak 6))
