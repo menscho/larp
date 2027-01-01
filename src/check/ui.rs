@@ -150,7 +150,12 @@ impl<'a> Check<'a> {
                 let id = FIRST + controls;
                 controls += 1;
                 let bad = |text: String| control.span.err("E_UI", text);
-                let invalid = || bad(format!("invalid {kind} control"));
+                let invalid = || {
+                    bad(match advanced {
+                        true => format!("invalid control '{kind}'"),
+                        false => "expected (label|input|output|button id text)".into(),
+                    })
+                };
                 let bare = match (kind, values) {
                     ("text", [_]) => true,
                     ("button", [first, _, ..]) => matches!(first.form, Form::Text(_)),
@@ -158,7 +163,7 @@ impl<'a> Check<'a> {
                 };
                 let (name, values) = match values {
                     _ if bare && advanced => (None, values),
-                    [name, rest @ ..] => (Some(name.name()?), rest),
+                    [name, rest @ ..] => (Some(name.name().map_err(|_| invalid())?), rest),
                     [] => return Err(invalid()),
                 };
                 let ty = self.control(kind, values, advanced, &invalid)?;
