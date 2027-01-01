@@ -55,21 +55,18 @@ pub fn optimize(nodes: &[Node], mut report: Value) -> Value {
     for n in nodes {
         shorter(n, &mut suggestions);
     }
+    let bytes = |key: &str| report[key].as_u64().unwrap_or(0);
+    let saved = bytes("buffer_bytes").saturating_sub(bytes("storage_bytes"));
     let mut advice = Vec::new();
-    if report["reused_bytes"] != 0 {
+    if saved != 0 {
         advice.push("Use --max-storage to lock in the measured buffer footprint.");
-    }
-    if report["output_buffer_bytes"] != 0 {
-        advice.push("Use (flush) at protocol boundaries on pipes.");
-    }
-    if report["byte_sum_ops"] != 0 || report["byte_find_ops"] != 0 || report["byte_count_ops"] != 0
-    {
-        advice.push("Benchmark --native when distributing only to the same CPU.");
-    }
-    if report["buffer_bytes"] != 0 && report["reused_bytes"] == 0 {
+    } else if bytes("buffer_bytes") != 0 {
         advice.push("Check whether earlier last uses can shorten overlapping buffer lifetimes.");
     }
-    report["memory_saved"] = report["reused_bytes"].clone();
+    if bytes("output_buffer_bytes") != 0 {
+        advice.push("Use (flush) at protocol boundaries on pipes.");
+    }
+    report["memory_saved"] = json!(saved);
     report["suggestions"] = json!(suggestions);
     report["advice"] = json!(advice);
     report["compact_source"] = json!(syntax::compact(nodes));

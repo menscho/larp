@@ -26,7 +26,7 @@ impl Program {
     }
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
-        let mut modes = vec![vec!["eval", path], vec!["run", path, "--backend", "cc"]];
+        let mut modes = vec![vec!["eval", path]];
         if cfg!(all(
             any(windows, target_os = "linux"),
             target_arch = "x86_64"
@@ -700,7 +700,7 @@ fn limits_persist_and_unknown_fields_fail() {
         json!({"op":"open","source":"(fn f () u64 1) (print (f))","max_storage":64}),
         json!({"op":"apply","edits":[{"put":"(fn f () u64 (buf b u8 9000) (len b))"}]}),
         json!({"op":"check","source":"(print 1)","max_byte":0}),
-        json!({"op":"apply","edits":[{"put":"(fn f () u64 (g)) (fn g () u64 (f))"}]}),
+        json!({"op":"apply","edits":[{"put":"(fn f () u64 (g)) (fn g () u64 (f 1))"}]}),
         json!({"op":"apply","edits":[{"drop":"f"}]}),
         json!({"op":"apply","edits":[{"put":"(fn f () u64 2)"},{"drop":"f"}]}),
         json!({"op":"get"}),
@@ -715,7 +715,7 @@ fn limits_persist_and_unknown_fields_fail() {
             "-",
             "E_STORAGE",
             "E_REQUEST",
-            "E_RECURSION",
+            "E_ARITY",
             "E_FN",
             "E_REQUEST"
         ]

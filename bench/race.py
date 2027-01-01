@@ -15,7 +15,7 @@ import statistics
 import subprocess as sp
 import tempfile
 import winreg
-from compare import ROOT, LARP, ZIG, sample
+from compare import ROOT, LARP, sample
 
 OUT = ROOT / "out" / "compare"
 WORK = ROOT / "target" / "compare"
@@ -222,7 +222,6 @@ def run(opt):
             doc["versions"][lang] = command([tool, "--version"])
     for lang in PINNED.keys() & set(langs):
         doc["versions"][lang] = version(lang)
-    doc["versions"]["larp_backend"] = "zig " + command([ZIG, "version"])
     if "blood" in langs:
         doc["versions"]["blood_sha256"] = hashlib.sha256(BLOOD.read_bytes()).hexdigest()
     if "blood" in langs:

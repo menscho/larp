@@ -1,10 +1,11 @@
 """Random typed Larp programs, compared with the independent model in reference.py.
 
-    python tools/fuzz.py --backend cc --count 300
+    python tools/fuzz.py --backend eval --count 300
     python tools/fuzz.py --backend eval fast --count 20000 --seed 7
 
-Backends: eval (in-process), fast (built-in code generator), cc (optimized C),
-size and native (optimized C variants). The model never sees compiler output.
+Backends: eval (in the compiler), fast (generated code), native (with all
+instructions of this CPU), auto (may store a known result), linux and wasm.
+The model never sees compiler output.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -21,14 +22,14 @@ from reference import INTS, Unsupported, limits, run
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOATS = ("f32", "f64")
+NUMBERS = (*INTS, *FLOATS)
 # Declared in every program, so any function can return a parse result.
-RESULTS = "".join(f"(result R_{t} {t})" for t in (*INTS, *FLOATS))
+RESULTS = "".join(f"(result R_{t} {t})" for t in NUMBERS)
 TEXTS = ["0", "7", "-7", "255", "256", "-128", "-129", "65535", "4294967296", "18446744073709551615", "00012",
          "18446744073709551616", "-9223372036854775808", "1.5", "-0.0", "1e3", "2.5E-3", "1e400", "0.1", "16777217",
          "1.000000059604644775390625000001", "x", "", "-", "1.", ".5", "1e", "+1", "1 ", "nan", "3.4028236e38"]
 FLAGS = {"linux": ["--target", "linux-x64"], "wasm": ["--target", "wasm32-wasi"],
-         "cc": ["--backend", "cc"], "fast": ["--backend", "fast"], "auto": [],
-         "size": ["--backend", "cc", "--opt", "size"], "native": ["--backend", "cc", "--native"]}
+         "fast": ["--backend", "fast"], "auto": [], "native": ["--backend", "fast", "--native"]}
 
 
 class Generator:
@@ -37,9 +38,13 @@ class Generator:
         self.floats, self.traps, self.serial = floats, traps, 0
         self.fns, self.bufs, self.scope, self.depth, self.streaming = [], [], [], 0, False
         self.loops, self.ret, self.roots, self.dicts = 0, None, {}, []
+        self.cycle, self.left = [], None
+        self.lists, self.structs, self.enums = [], {}, {}
+        # T is any type in a generic function and N any integer.
+        self.letters = ()
 
     def name(self, prefix):
-        self.serial += 1
+        self.serial += 1 + (f"{prefix}{self.serial + 1}" in FLOATS)
         return f"{prefix}{self.serial}"
 
     def type(self, boolean=True):
@@ -49,6 +54,78 @@ class Generator:
         if boolean:
             pool += ["bool", "bool"]
         return self.r.choice(pool)
+
+    def stored(self):
+        """A type for elements and fields."""
+        if self.letters and self.r.random() < .4:
+            return self.r.choice(self.letters)
+        named = [*self.structs, *self.enums]
+        return self.r.choice(named) if named and self.r.random() < .3 else self.type()
+
+    def records(self):
+        """Declare a few named types. Later ones can contain earlier ones."""
+        r, text = self.r, []
+        for _ in range(r.randrange(4)):
+            if r.random() < .3:
+                name = self.name("E")
+                self.enums[name] = [f"q{i}" for i in range(r.randint(1, 5))]
+                text.append(f"(enum {name} {' '.join(self.enums[name])})")
+            else:
+                name = self.name("S")
+                fields = [(f"m{i}", self.stored()) for i in range(r.randint(1, 5))]
+                self.structs[name] = fields
+                text.append(f"(struct {name} {' '.join(f'({f} {t})' for f, t in fields)})")
+        return " ".join(text)
+
+    def named(self, t, d, known=False):
+        """A value of a named type."""
+        r, names = self.r, self.variables(t)
+        if names and r.random() < .5:
+            return r.choice(names)
+        found = [x for x, u in self.fields() if u == t]
+        if found and r.random() < .4:
+            return r.choice(found)
+        if t in self.enums:
+            tag = r.choice(self.enums[t])
+            return tag if known and r.random() < .8 else f"(variant {t} {tag})"
+        lists = [n for n, u, _ in self.lists if u == t]
+        if lists and d > 0 and r.random() < .5:
+            xs = r.choice(lists)
+            return f"(if (> (len {xs}) 0) (get {xs} (% {self.expr('u64', d - 1, True)} (len {xs}))) {self.fresh(t, d)})"
+        return self.fresh(t, d)
+
+    def generic(self, t, d, known):
+        """A value of a type that only the caller knows."""
+        r, names = self.r, self.variables(t)
+        if d > 0:
+            pick = r.random()
+            views = [b for b in self.bufs if b[1] == t and b[2]]
+            if pick < .15:
+                return f"(if {self.expr('bool', d - 1, True)} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+            if pick < .3 and views:
+                b = r.choice(views)
+                return f"(get {b[0]} {self.index(b[2])})"
+            if pick < .6 and t == "N":
+                op = r.choice(["+", "-", "*", "&", "|", "^", "min", "max"])
+                return f"({op} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+            if pick < .7:
+                return self.invoke(t, d, lambda f: f[2] == t) or r.choice(names)
+        if t == "N" and r.random() < .2:
+            return f"(N {r.choice([r.randrange(128), self.variables('u64')[0] if self.variables('u64') else 7])})"
+        return r.choice(names)
+
+    def fresh(self, t, d):
+        return f"(new {t} {' '.join(self.expr(u, max(d - 1, 0), True) for _, u in self.structs[t])})"
+
+    def inside(self, place, t):
+        """Every field inside a struct at a place, with its type."""
+        for f, u in self.structs.get(t, []):
+            inner = f"{place[:-1]} {f})" if place[:5] == "(get " and self.r.random() < .6 else f"(field {place} {f})"
+            yield inner, u
+            yield from self.inside(inner, u)
+
+    def fields(self, mutable=False):
+        return [x for n, kind, t in self.scope if kind == "var" or not mutable for x in self.inside(n, t)]
 
     def raw(self, t):
         r = self.r
@@ -96,6 +173,12 @@ class Generator:
     def piece(self):
         """A word or part of a text, often of another part."""
         r, b = self.r, self.view("u8")
+        if r.random() < .2:
+            one, fixed = self.piece(), json.dumps(r.choice(TEXTS))
+            pair = r.sample([one, fixed], 2)
+            return r.choice([f"(if {self.expr('bool', 1, True)} {' '.join(pair)})",
+                             f"(cond ({self.expr('bool', 1, True)} {pair[0]}) (else {pair[1]}))",
+                             f"(match {self.expr('u64', 1, False)} ((1 2) {pair[0]}) (else {pair[1]}))"])
         text = b[0] if b and r.random() < .6 else json.dumps(r.choice(["a b  c", " x\ty\n", "1,2,,3,", ",", "", "7 8", *TEXTS]))
         if r.random() < .2:
             text = f"(part {text} ' ' {r.randrange(3)})"
@@ -138,17 +221,38 @@ class Generator:
 
     def value(self, t, d, known):
         r = self.r
+        if t in ("T", "N"):
+            return self.generic(t, d, known)
+        if t in self.structs or t in self.enums:
+            if d > 0 and r.random() < .15:
+                return self.match(t, d, known)
+            return self.named(t, d, known)
         if d <= 0 or r.random() < .12:
             names = self.variables(t)
             return r.choice(names) if names and r.random() < .7 else self.literal(t, known)
-        kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond"]
+        kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond", "match"]
+        kinds += ["field", "field"] * bool(self.structs) + ["element"] * 2 * bool(self.lists)
         if t != "bool" and r.random() < .15:
             kinds = ["parse"]
         if t == "u64":
             kinds += ["bits", "reduce", "len", "count"] + ["find", "find"] * bool(self.dicts)
         kind = r.choice(kinds)
+        if kind == "field":
+            found = [x for x, u in self.fields() if u == t]
+            if found:
+                return r.choice(found)
+        if kind == "element":
+            found = [x[0] for x in self.lists if x[1] == t]
+            if found:
+                xs, other = r.choice(found), self.expr(t, d - 1, known)
+                pick = r.choice([f"(get {xs} (% {self.expr('u64', d - 1, True)} (len {xs})))", f"(pop {xs})"])
+                return f"(if (== (len {xs}) 0) (do {other}) {pick})"
+        if kind == "match":
+            return self.match(t, d, known)
         if kind == "if":
             return f"(if {self.expr('bool', d - 1, True)} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+        if t == "bool" and r.random() < .08:
+            return f"(text_{r.choice(['lt', 'lt', 'eq'])} {self.piece()} {self.piece()})"
         if kind == "parse":
             text = r.choice(TEXTS)
             if r.random() < self.traps * 4:
@@ -165,20 +269,9 @@ class Generator:
             rest = [self.expr(t, d - 1, True) for _ in range(r.randrange(2, 4))]
             return f"({r.choice(ops)} {first} {' '.join(rest)})"
         if kind == "call":
-            found = [f for f in self.fns if f[2] == t]
-            if found:
-                name, params, _ = r.choice(found)
-                args = []
-                for u, mode in params:
-                    if mode:
-                        b = self.view(u)
-                        if not b:
-                            break
-                        args.append(b[0])
-                    else:
-                        args.append(self.expr(u, d - 1, True))
-                else:
-                    return f"({name}{''.join(' ' + a for a in args)})"
+            text = self.invoke(t, d, lambda f: f[2] == t or f[2] == "T" or f[2] == "N" and t in INTS)
+            if text:
+                return text
         if kind == "get":
             b = self.view(t)
             if b and b[1]:
@@ -257,6 +350,74 @@ class Generator:
             b = self.expr(t, d - 1, True)
         return f"({op} {a} {b})"
 
+    def match(self, t, d, known):
+        """Choose by a variant, a number or a bool."""
+        r = self.r
+        u = r.choice([*self.enums] * 3 + ["u8", "i32", "u64", "bool"])
+        value = self.expr(u, d - 1, False)
+        pool = self.enums[u] if u in self.enums else ["true", "false"] if u == "bool" else \
+            ["0", "1", "2", "3", "7", *(["'a'", "' '"] if u == "u8" else ["100"])]
+        pool, rows = r.sample(pool, len(pool)), []
+        complete = len(pool) < 6 and u not in INTS and r.random() < .6
+        while pool and (complete or len(rows) < 3):
+            n = r.randint(1, 2) if len(rows) < 4 else len(pool)
+            case, pool = pool[:n], pool[n:]
+            head = case[0] if len(case) == 1 and r.random() < .9 else f"({' '.join(case)})"
+            rows.append(f"({head} {self.expr(t, d - 1, known)})")
+            known = True
+        if not complete:
+            rows.append(f"(else {self.expr(t, d - 1, known)})")
+        return f"(match {value} {' '.join(rows)})"
+
+    def order(self, x, y, t):
+        """A condition that puts x before y."""
+        r, inner = self.r, [("", u) for u in [t] if u in NUMBERS]
+        if t in self.structs:
+            inner = [(f, u) for f, u in self.structs[t] if u in NUMBERS]
+        if not inner:
+            return self.expr("bool", 2, True)
+        f, _ = r.choice(inner)
+        a, b = (f"(field {v} {f})" if f else v for v in (x, y))
+        return f"({r.choice('<<>')} {a} {b})"
+
+    def invoke(self, t, d, fits):
+        """A call of some function with that result, if the arguments exist."""
+        r = self.r
+        found, again = list(filter(fits, self.fns)), list(filter(fits, self.cycle))
+        if again and r.random() < .6:
+            found = again
+        if not found:
+            return None
+        name, params, ret = r.choice(found)
+        binds = {"T": self.stored(), "N": r.choice([*INTS, *(["N"] * ("N" in self.letters))])}
+        if ret in binds:
+            binds[ret] = t
+        args, loans, sure = [], [], set()
+        for u, mode in params:
+            # Only the first value for a letter has to show its type.
+            letter, u = u, binds.get(u, u)
+            if mode == "n":
+                # A cycle ends after few rounds, or at the limit.
+                less = f"(- {self.left} 1)" if r.random() > self.traps / 4 else self.left
+                args.append(less if found is again else str(r.randrange(4)))
+            elif mode:
+                if mode in ("list", "dict"):
+                    pool = self.dicts if mode == "dict" else [x for x in self.lists if x[1] == u]
+                    b = r.choice(pool) if pool else None
+                else:
+                    b = self.view(u, mode == "rw")
+                root = b and self.root(b[0])
+                if not b or any(x == root and "ro" not in (mode, m) or x == root and mode != m for x, m in loans):
+                    return None
+                loans.append((root, mode))
+                args.append(b[0])
+                sure.add(letter)
+            else:
+                args.append(self.expr(u, d - 1, letter not in binds or letter in sure))
+                if args[-1][0] not in "-'0123456789":
+                    sure.add(letter)
+        return f"({name}{''.join(' ' + a for a in args)})"
+
     def bound(self, t):
         self.pending = (self.name("i"), "let", t)
         return self.pending[0]
@@ -269,11 +430,51 @@ class Generator:
         self.scope.pop()
         return text
 
+    def grow(self, xs, t):
+        """Change the length or an element of a list."""
+        r = self.r
+        pick = r.random()
+        if pick < .4:
+            v = self.name("v")
+            text = f"(push {xs} {self.expr(t, 2, True)})"
+            if r.random() < .5:
+                return text
+            self.scope.append((v, "let", "u64"))
+            return f"(let {v} {text})"
+        if pick < .5:
+            return f"(if (> (len {xs}) 0) (pop {xs}))" if r.random() > self.traps else f"(pop {xs})"
+        if pick < .6:
+            place, size = f"(get {xs} (% {self.expr('u64', 1, True)} (len {xs})))", r.randint(1, 9)
+            inner = [x for x in self.inside(place, t) if x[1] in INTS] or [(place, t)]
+            place, u = r.choice(inner)
+            change = f"(+= {place} {self.expr(u, 1, True)})" if u in INTS else f"(set {place} {self.expr(u, 1, True)})"
+            return f"(if (== (len {xs}) 0) (resize {xs} {size})) {change}"
+        if pick < .65:
+            return f"(clear {xs})"
+        if pick < .75:
+            return f"(resize {xs} {r.choice([0, 1, 5, 20, 100, self.expr('u8', 1, False).join(['(u64 ', ')'])])})"
+        if pick < .85:
+            v = self.name("v")
+            self.bufs.append((v, t, 0, True))
+            self.roots[v] = xs
+            return f"(let {v} (slice {xs} (/ (len {xs}) {r.randint(2, 5)}) (len {xs})))"
+        items = []
+        for _ in range(r.randint(1, 3)):
+            b = self.view(t)
+            if b and self.root(b[0]) != xs:
+                items.append(b[0])
+            elif t == "u8":
+                items.append(r.choice([json.dumps(r.choice(TEXTS)), self.expr(self.type(), 2, False),
+                                       f"(fixed {self.expr('f64', 1, True)} {r.randrange(18)})"]))
+        if items:
+            return f"(append {xs} {' '.join(items)})"
+        return f"(print (len {xs}))"
+
     def block(self, count, d):
         """Statements in a fresh scope, as source text."""
-        mark, bufs, dicts = len(self.scope), len(self.bufs), len(self.dicts)
+        mark, bufs, dicts, lists = len(self.scope), len(self.bufs), len(self.dicts), len(self.lists)
         text = " ".join(self.statement(d) for _ in range(count))
-        del self.scope[mark:], self.bufs[bufs:], self.dicts[dicts:]
+        del self.scope[mark:], self.bufs[bufs:], self.dicts[dicts:], self.lists[lists:]
         return text
 
     def statement(self, d):
@@ -281,21 +482,51 @@ class Generator:
         kind = r.choice(["let", "let", "var", "var", "set", "set", "add", "print", "print", "if", "for", "while",
                          "put", "put", "buf", "map", "filter", "each", "assert", "sort", "copy", "write",
                          "items", "line", "view", "update", "leave", "total", "stop",
-                         "dict", "slot", "slot", "slot", "element", "element"])
+                         "dict", "slot", "slot", "slot", "element", "element",
+                         "list", "push", "push", "push", "push", "push", "field", "field", "record"])
+        if kind == "record" and (self.structs or self.enums):
+            v, t = self.name("v"), r.choice([*self.structs, *self.enums])
+            text = f"(var {v} {self.named(t, 2)})"
+            self.scope.append((v, "var", t))
+            return text
+        if kind == "field":
+            found = self.fields(True)
+            for n, t, size, writable in self.bufs:
+                if t in self.structs and writable and size:
+                    found += self.inside(f"(get {n} {self.index(size)})", t)
+            if found:
+                place, t = r.choice(found)
+                if t in (*self.structs, *self.enums, "bool") or r.random() < .5:
+                    if place[:5] == "(get " and r.random() < .5:
+                        return f"(put {place[5:-1]} {self.expr(t, 2, True)})"
+                    return f"(set {place} {self.expr(t, 2, True)})"
+                return f"({r.choice('+-*')}= {place} {self.expr(t, 2, True)})"
+        if kind == "push" and not self.lists:
+            kind = "list"
+        if kind == "list":
+            v, t = self.name("l"), "u8" if r.random() < .25 else self.stored()
+            self.lists.append((v, t, 0))
+            self.bufs.append((v, t, 0, True))
+            text = f"(list {v} {t}{r.choice(['', '', ' 2000', ' 2000', f' {r.randint(1, 20)}'])})"
+            return " ".join([text, *(self.grow(v, t) for _ in range(r.randrange(4)))])
+        if kind == "push":
+            return self.grow(*r.choice(self.lists)[:2])
         if kind in ("if", "for", "while", "each", "items") and (d <= 0 or self.loops > 2):
             kind = "set"
+        if kind == "let" and r.random() < .1:
+            return f"(let _ {self.expr(self.type(), 2, False)})"
         if kind in ("let", "var"):
             t, v = self.type(), self.name("v")
             text = f"({kind} {v} {self.expr(t, 3, False)})"
             self.scope.append((v, kind, t))
             return text
         if kind in ("set", "add"):
-            found = [(n, t) for n, k, t in self.scope if k == "var" and (kind == "set" or t != "bool")]
+            found = [(n, t) for n, k, t in self.scope if k == "var" and (kind == "set" or t in NUMBERS)]
             if found:
                 n, t = r.choice(found)
                 return f"({'set' if kind == 'set' else '+='} {n} {self.expr(t, 3, True)})"
         if kind == "update":
-            found = [(n, t) for n, k, t in self.scope if k == "var" and t != "bool"]
+            found = [(n, t) for n, k, t in self.scope if k == "var" and t in NUMBERS]
             if found:
                 n, t = r.choice(found)
                 if t in INTS and r.random() < .5:
@@ -315,7 +546,7 @@ class Generator:
                 elif pick < .6 and self.floats:
                     parts.append(f"(fixed {self.expr(r.choice(FLOATS), 2, False)} {r.randrange(18)})")
                 else:
-                    parts.append(self.expr(self.type(), 2, False))
+                    parts.append(self.expr(r.choice([*self.enums, self.type()]), 2, False))
             return f"({r.choice(['print', 'print', 'print', 'eprint'])} {' '.join(parts)})"
         if kind == "view" and r.random() < .3:
             v, text = self.name("v"), self.piece()
@@ -340,15 +571,23 @@ class Generator:
                 x = self.bound(t)
                 return f"(print (sum {x} {b[0]} {self.scoped(self.type(False), 2, False)}) (sum {b[0]}))"
         if kind == "buf":
-            t, v, n = self.type(), self.name("b"), r.choice([1, 2, 7, 8, 9, 16, 33, 64, 65])
+            t, v, n = self.stored(), self.name("b"), r.choice([1, 2, 7, 8, 9, 16, 33, 64, 65])
             self.bufs.append((v, t, n, True))
             return f"(buf {v} {t} {n})"
         if kind in ("put", "map", "filter", "each", "sort", "items"):
-            t = self.type()
+            t = self.type() if kind in ("items", "each") else self.stored()
             b = self.view(t, write=kind not in ("each", "items"))
             if b:
-                if kind == "sort":
+                if kind == "sort" and t in (*NUMBERS, "bool") and r.random() < .5:
                     return f"(sort {b[0]})"
+                if kind == "sort":
+                    x, y = self.name("x"), self.name("y")
+                    self.scope += [(x, "let", t), (y, "let", t)]
+                    self.loops, loops = 9, self.loops
+                    less = self.order(x, y, t) if r.random() < .8 else self.expr("bool", 2, True)
+                    self.loops = loops
+                    del self.scope[-2:]
+                    return f"(sort {b[0]} {x} {y} {less})"
                 if kind == "items":
                     x = self.name("x")
                     self.scope.append((x, "let", t))
@@ -379,7 +618,7 @@ class Generator:
             b = self.view(t, True)
             if b and b[1]:
                 place = f"(get {b[0]} {self.index(b[1])})"
-                if t == "bool" or r.random() < .3:
+                if t not in NUMBERS or r.random() < .3:
                     return f"(set {place} {self.expr(t, 2, True)})"
                 if t in INTS and r.random() < .4:
                     op, top = r.choice([("&", 99), ("|", 99), ("^", 99), ("<<", 8), (">>", 8), ("/", 99), ("%", 99)])
@@ -390,6 +629,8 @@ class Generator:
         if kind == "dict":
             v, cap = self.name("d"), r.choice([400, 400, 400, 400, 1, 2, 3, 40])
             self.dicts.append((v, cap))
+            if cap == 400 and not self.cyclic and r.random() < .5:
+                return f"(dict {v})"
             return f"(dict {v} {cap}{r.choice(['', ' 20', ' 300']) if cap < 400 else ' 9000'})"
         if kind == "slot":
             table, cap = r.choice(self.dicts)
@@ -426,6 +667,9 @@ class Generator:
             tail = f" (do {self.block(1, d - 1)})" if r.random() < .5 else ""
             if r.random() < .1:
                 return self.split(*r.sample([f"(do {self.block(2, d - 1)})", str(r.randrange(3))], 2))
+            if r.random() < .15:
+                rows = [f"({k} {self.block(r.randrange(1, 3), d - 1)})" for k in range(r.randrange(1, 3))]
+                return f"(match (% {self.expr('u64', 2, False)} 3) {' '.join(rows)} (else {self.block(1, d - 1)}))"
             return f"(if {self.expr('bool', 2, True)} (do {self.block(2, d - 1)}){tail})"
         if kind == "for":
             i, lo = self.name("i"), r.randrange(4)
@@ -453,28 +697,70 @@ class Generator:
         return self.roots.get(name, name)
 
     def function(self):
-        r, name = self.r, self.name("f")
-        params, text = [], []
-        self.scope, self.bufs, self.dicts = [], [], []
+        if self.r.random() > .35:
+            return self.define(*self.signature([]))
+        # One or two functions that call each other and count down.
+        both = [self.signature([("u64", "n")]) for _ in range(self.r.choice([1, 1, 2]))]
+        cycle = [s[0] for s in both]
+        return " ".join(self.define(*s, cycle) for s in both)
+
+    def signature(self, params):
+        r, name, ret = self.r, self.name("f"), self.type()
+        text = [f"({self.name('p')} u64)" for _ in params]
+        self.scope, self.bufs = [(t[1:-5], "let", "u64") for t in text], []
+        self.lists, self.dicts = [], []
+        # One value of each letter, so that the body can always name one.
+        self.letters = r.choice(["T", "N", "TN"]) if r.random() < .3 else ()
+        for t in self.letters:
+            p = self.name("p")
+            params.append((t, ""))
+            self.scope.append((p, "let", t))
+            text.append(f"({p} {t})")
+        if self.letters and r.random() < .5:
+            ret = r.choice(self.letters)
         for _ in range(r.randrange(4)):
-            t, p = self.type(), self.name("p")
-            if r.random() < .25:
-                params.append((t, "ro"))
-                self.bufs.append((p, t, 0, False))
-                text.append(f"({p} (ro {t}))")
+            t, p = self.stored(), self.name("p")
+            pick = r.random()
+            if pick < .25:
+                mode = r.choice(["ro", "rw"])
+                params.append((t, mode))
+                self.bufs.append((p, t, 0, mode == "rw"))
+                text.append(f"({p} ({mode} {t}))")
+            elif pick < .4:
+                params.append((t, "list"))
+                self.lists.append((p, t, 0))
+                self.bufs.append((p, t, 0, True))
+                text.append(f"({p} (list {t}))")
+            elif pick < .5:
+                # A caller can pass a dict that is nearly full.
+                params.append(("", "dict"))
+                self.dicts.append((p, 1))
+                text.append(f"({p} dict)")
             else:
                 params.append((t, ""))
                 self.scope.append((p, "let", t))
                 text.append(f"({p} {t})")
-        ret = self.ret = self.type()
+        known = self.scope, self.bufs, self.lists, self.dicts, self.letters
+        return (name, params, ret), text, known
+
+    def define(self, f, text, known, cycle=()):
+        r, (name, params, ret) = self.r, f
+        self.scope, self.bufs, self.lists, self.dicts, self.letters = known
+        first, self.cyclic = self.scope[0][0] if cycle else None, bool(cycle)
+        self.ret = ret
         body = self.block(r.randrange(3), 1)
         self.ret = None
         self.scope = [s for s in self.scope if s[0].startswith("p")]
         self.ret = ret
         last = self.expr(ret, 3, True) if r.random() < .9 else self.gone()
+        if cycle:
+            self.cycle, self.left = cycle, first
+            last = f"(if (== {self.left} 0) {last} (do {self.block(r.randrange(3), 1)} {self.expr(ret, 3, True)}))"
+            self.cycle = []
         self.ret = None
         source = f"(fn {name} ({' '.join(text)}) {ret} {body} {last})"
-        self.fns.append((name, params, ret))
+        self.fns.append(f)
+        self.letters = ()
         return source
 
     def stream(self):
@@ -517,9 +803,10 @@ class Generator:
 
     def program(self):
         r = self.r
+        records = self.records()
         functions = [self.function() for _ in range(r.randrange(4))]
         parts = []
-        self.scope, self.bufs, self.dicts = [], [], []
+        self.scope, self.bufs, self.dicts, self.lists, self.cyclic = [], [], [], [], False
         parts.append(self.block_open(r.randrange(3, 9)))
         while r.random() < .5:
             parts.append(self.stream())
@@ -528,7 +815,7 @@ class Generator:
         for f in functions:
             parts.insert(r.randrange(len(parts) + 1) if r.random() < .3 else 0, f)
         parts.insert(r.randrange(len(parts) + 1) if r.random() < .1 else 0, RESULTS)
-        return "\n".join(parts)
+        return f"{records}\n" * bool(records) + "\n".join(parts)
 
     def args(self):
         pool = ["", "a", "two words", 'say "hi"', "back\\slash", 'end\\"', "\\\\", "é€😀", "tab\there", "--x=1"]
@@ -602,7 +889,7 @@ class Backends:
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("--backend", nargs="+", default=["cc"], choices=["eval", *FLAGS])
+    cli.add_argument("--backend", nargs="+", default=["eval", "fast"], choices=["eval", *FLAGS])
     cli.add_argument("--count", type=int, default=200)
     cli.add_argument("--seed", type=int, default=1)
     cli.add_argument("--jobs", type=int, default=os.cpu_count() // 2)

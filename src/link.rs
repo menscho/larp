@@ -227,7 +227,10 @@ fn library(name: &str) -> Option<&'static str> {
         | "FindFirstFileW"
         | "FindNextFileW"
         | "FindClose"
-        | "GetCommandLineW" => "KERNEL32.dll",
+        | "GetCommandLineW"
+        | "VirtualAlloc"
+        | "VirtualQuery"
+        | "AddVectoredExceptionHandler" => "KERNEL32.dll",
         "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
         | "CloseCompressor" | "CloseDecompressor" => "cabinet.dll",
         _ if name.starts_with("WinHttp") => "winhttp.dll",
@@ -299,6 +302,8 @@ pub struct Image {
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
+    /// Address space for the stack. Windows commits it page by page.
+    pub stack: u64,
 }
 
 pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
@@ -503,6 +508,7 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         names,
         size: end,
+        stack: 1 << 20,
     })
 }
 pub const BASE: u64 = 0x1_4000_0000;
@@ -671,7 +677,8 @@ impl Image {
             (36, 512),
             (56, self.size),
             (60, HEADERS as u32),
-            (72, 1 << 20),
+            (72, self.stack as u32),
+            (76, (self.stack >> 32) as u32),
             (80, 4096),
             (88, 1 << 20),
             (96, 4096),

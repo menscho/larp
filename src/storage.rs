@@ -1,38 +1,19 @@
-//! Plan static storage in units of the actual C element type. At each
-//! return depth, at most one function can be active in the acyclic graph.
-//! Each parent has strictly greater depth than every function it calls.
+//! Reuse the bytes of buffers whose last use has passed.
 use crate::memory::HashMap;
-use crate::{
-    syntax::{Form, Node},
-    types::Ty,
-};
+use crate::syntax::{Form, Node};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
-const TYPES: [Ty; 10] = [
-    Ty::U(8),
-    Ty::U(16),
-    Ty::U(32),
-    Ty::U(64),
-    Ty::I(8),
-    Ty::I(16),
-    Ty::I(32),
-    Ty::I(64),
-    Ty::F(32),
-    Ty::F(64),
-];
+/// Every buffer starts at a multiple of this.
+pub const ALIGN: u32 = 16;
 
-#[derive(Clone, Copy, Default)]
-pub struct Layout([u32; TYPES.len()]);
-
-/// Free intervals per C element type. References are conservative: an entire
-/// statement (including all loop iterations, branches, slices and argument
-/// evaluation) is live if the name occurs anywhere in it. The language
-/// cannot store a borrowed view or return one to an enclosing scope.
+/// Free parts of the storage below the top. References are conservative: an
+/// entire statement with all its loops, branches and arguments is live if the
+/// name occurs anywhere in it. The language cannot store a borrowed view or
+/// return one to an enclosing scope.
 pub struct Lifetimes<'a> {
     last: HashMap<&'a str, usize>,
-    ends: HashMap<usize, Vec<(usize, u32, u32)>>,
-    holes: [BTreeMap<u32, u32>; TYPES.len()],
+    ends: HashMap<usize, Vec<(u32, u32)>>,
+    holes: BTreeMap<u32, u32>,
 }
 
 /// The buffer or dict name below any number of slices.
@@ -60,7 +41,7 @@ impl<'a> Lifetimes<'a> {
         Self {
             last,
             ends: HashMap::default(),
-            holes: Default::default(),
+            holes: BTreeMap::new(),
         }
     }
 
@@ -76,9 +57,13 @@ impl<'a> Lifetimes<'a> {
             Form::List(items) => {
                 if let [head, id, init] = items.as_ref()
                     && head.is("let")
-                    && let (Ok(name), Some(root)) = (id.atom(), viewed(init))
+                    && let Ok(name) = id.atom()
                 {
-                    views.entry(name).or_default().push(root);
+                    let roots = match crate::types::choices(init) {
+                        Some(choices) => choices.into_iter().filter_map(viewed).collect(),
+                        None => Vec::from_iter(viewed(init)),
+                    };
+                    views.entry(name).or_default().extend(roots);
                 }
                 for item in items.iter() {
                     Self::note(last, views, item, i);
@@ -108,100 +93,44 @@ impl<'a> Lifetimes<'a> {
         }
     }
 
-    pub fn last_at(&self, name: &str, index: usize) -> bool {
-        self.last.get(name) == Some(&index)
-    }
-
-    // First fit within this sequence. Nested sequences use their own
-    // high-water mark, so no reference can borrow a live parent's space.
-    pub fn allocate(
-        &mut self,
-        name: &str,
-        ty: Ty,
-        size: u32,
-        active: &mut Layout,
-        peak: &mut Layout,
-    ) -> (u32, bool) {
-        let k = TYPES.iter().position(|t| *t == ty).unwrap();
-        let free = &mut self.holes[k];
-        let (start, reused) =
-            if let Some((&start, &end)) = free.iter().find(|&(&a, &z)| z - a >= size) {
-                free.remove(&start);
+    /// First fit for `size` bytes, or the space above everything in use.
+    /// Nested sequences only ever add above, so nothing live is hit.
+    pub fn allocate(&mut self, name: &str, size: u32, top: u32) -> u32 {
+        let size = size.next_multiple_of(ALIGN);
+        let fits = |&(a, z): &(&u32, &u32)| z - a >= size;
+        let start = match self.holes.iter().find(fits) {
+            Some((&start, &end)) => {
+                self.holes.remove(&start);
                 if start + size < end {
-                    free.insert(start + size, end);
+                    self.holes.insert(start + size, end);
                 }
-                (start, true)
-            } else {
-                active.reserve(peak, ty, size)
-            };
-        self.ends
-            .entry(self.last[name])
-            .or_default()
-            .push((k, start, start + size));
-        (start, reused)
+                start
+            }
+            None => top.next_multiple_of(ALIGN),
+        };
+        let block = (start, start + size);
+        self.ends.entry(self.last[name]).or_default().push(block);
+        start
     }
 
-    pub fn expire(&mut self, i: usize, active: &mut Layout) {
-        let Some(blocks) = self.ends.remove(&i) else {
-            return;
-        };
-        for (k, mut start, mut end) in blocks {
-            let free = &mut self.holes[k];
-            if let Some((&prev, &limit)) = free.range(..start).next_back()
+    /// Free what statement `i` used last. Returns the new top.
+    pub fn expire(&mut self, i: usize, mut top: u32) -> u32 {
+        for (mut start, mut end) in self.ends.remove(&i).unwrap_or_default() {
+            if let Some((&prev, &limit)) = self.holes.range(..start).next_back()
                 && limit == start
             {
-                free.remove(&prev);
+                self.holes.remove(&prev);
                 start = prev;
             }
-            if let Some(limit) = free.remove(&end) {
+            if let Some(limit) = self.holes.remove(&end) {
                 end = limit;
             }
-            if end == active.0[k] {
-                active.0[k] = start;
+            if end >= top {
+                top = start;
             } else {
-                free.insert(start, end);
+                self.holes.insert(start, end);
             }
         }
-    }
-}
-
-impl Layout {
-    // Called after the per-function 2 GiB limit has been checked.
-    // Packed booleans use unsigned byte storage.
-    pub fn reserve(&mut self, peak: &mut Self, ty: Ty, elements: u32) -> (u32, bool) {
-        let k = TYPES.iter().position(|t| *t == ty).unwrap();
-        let start = self.0[k];
-        let reused = start < peak.0[k];
-        self.0[k] += elements;
-        peak.0[k] = peak.0[k].max(self.0[k]);
-        (start, reused)
-    }
-
-    pub fn include(&mut self, other: &Self) {
-        for (n, &needed) in self.0.iter_mut().zip(&other.0) {
-            *n = (*n).max(needed);
-        }
-    }
-
-    pub fn bytes(&self) -> u64 {
-        self.used()
-            .map(|(ty, n)| u64::from(n) * u64::from(ty.bits() / 8))
-            .sum()
-    }
-
-    fn used(&self) -> impl Iterator<Item = (Ty, u32)> {
-        TYPES.into_iter().zip(self.0).filter(|(_, n)| *n != 0)
-    }
-
-    pub fn declare(&self, out: &mut String, depth: usize) {
-        for (ty, n) in self.used() {
-            writeln!(out, "static {} pool{depth}_{ty}[{n}];", ty.c()).unwrap();
-        }
-    }
-
-    pub fn aliases(&self, out: &mut String, index: usize, depth: usize) {
-        for (ty, _) in self.used() {
-            writeln!(out, "#define store{index}_{ty} pool{depth}_{ty}").unwrap();
-        }
+        top
     }
 }

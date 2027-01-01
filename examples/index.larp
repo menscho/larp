@@ -1,0 +1,53 @@
+; List the words of a text in alphabetical order, each with the lines it is on.
+; An argument selects the words that start with it, in small letters.
+(struct Use (word u64) (line u64))
+
+(fn lower ((c u8)) u8 (if (and (>= c 'A') (<= c 'Z')) (+ c 32) c))
+(fn letter ((c u8)) bool (and (>= (lower c) 'a') (<= (lower c) 'z')))
+
+; Call for every character, and with a space at the end of a line.
+(fn feed ((c u8) (line u64) (word (list u8)) (words dict) (uses (list Use))) void
+  (cond
+    ((letter c) (push word (lower c)))
+    ((> (len word) 0)
+      (push uses (new Use (slot words word) line))
+      (clear word))))
+
+(fn starts ((word (ro u8)) (with (ro u8))) bool
+  (and (>= (len word) (len with)) (text_eq (slice word 0 (min (len word) (len with))) with)))
+
+(let wanted (if (> (arg_count) 0) (arg 0) ""))
+(dict words)
+(list uses Use)
+(list word u8)
+(var number 0)
+(for line (lines)
+  (+= number 1)
+  (for c line (feed c number word words uses))
+  (feed ' ' number word words uses))
+
+(sort uses a b (if (== (field a word) (field b word))
+  (< (field a line) (field b line))
+  (text_lt (key words (field a word)) (key words (field b word)))))
+
+(list out u8)
+(var i 0)
+(while (< i (len uses))
+  (let first (get uses i))
+  (clear out)
+  (append out (key words (field first word)) " " (field first line))
+  (+= i 1)
+  (while (and (< i (len uses)) (== (get uses i word) (field first word)))
+    (if (!= (get uses i line) (get uses (- i 1) line)) (append out ", " (get uses i line)))
+    (+= i 1))
+  (if (starts out wanted) (print out)))
+
+; The words with the most uses, the first one of the text wins a tie.
+(list total u64)
+(resize total (len words))
+(for u uses (+= (get total (field u word)) 1))
+(list order u64)
+(for w 0 (len words) (push order w))
+(sort order a b (> (get total a) (get total b)))
+(for w (slice order 0 (min 3 (len order))) (print (key words w) " is used " (get total w) " times"))
+(print (len words) " words, " (len uses) " uses, " number " lines")

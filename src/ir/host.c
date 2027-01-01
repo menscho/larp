@@ -412,6 +412,11 @@ void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     l_dict(d, keys, bytes, mask);
 }
 uint64_t host_slot(uint64_t *d, const uint8_t *key, uint64_t n, uint64_t add) { return l_slot(d, key, n, add != 0); }
+uint64_t host_less(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) {
+    for (uint64_t i = 0; i < n && i < m; ++i)
+        if (a[i] != b[i]) return a[i] < b[i];
+    return n < m;
+}
 uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
     return (uint64_t)l_cut(p, n, (unsigned)sep, i, host_more);
 }
@@ -459,6 +464,9 @@ uint64_t host_utf8(const uint8_t *p, uint64_t n) {
     return n >= 32 && avx2() ? utf256(p,n) : l_utf8(p,n);
 }
 
+#endif
+#ifndef L_WASI
+#include "grow.c"
 #endif
 /* Pure workers can parse and split literals concurrently. Keep their second
    result on the caller's stack instead of sharing host_more. */

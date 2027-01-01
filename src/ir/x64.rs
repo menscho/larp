@@ -1,8 +1,9 @@
 //! Turn a register program into x64 machine code without an external compiler.
 //!
 //! Callees normally precede callers so we know which registers a call
-//! changes. Allocate disjoint live segments together, with saves around
-//! cold calls when that keeps a hot value out of the frame.
+//! changes. Only calls inside a cycle assume the worst. Allocate disjoint
+//! live segments together, with saves around cold calls when that keeps a
+//! hot value out of the frame.
 use super::asm::*;
 use super::build::system::Sys;
 use super::*;
@@ -61,7 +62,9 @@ struct Gen<'a> {
     /// Start of each function, and what a call to it changes.
     starts: Vec<usize>,
     changes: Vec<u32>,
-    stack: Vec<u32>,
+    stack: Vec<u64>,
+    /// The largest frame and the deepest outside call of each group.
+    groups: HashMap<u32, (u64, u64)>,
     calls: Vec<(usize, u32)>,
     /// Jumps to the trap with this number.
     traps: Vec<(u64, u64)>,
@@ -128,18 +131,6 @@ fn reads(op: &Op, mut f: impl FnMut(Reg)) {
         Op::Ret { v } => v.iter().for_each(one),
         Op::Exit { v } => one(v),
         Op::Jump { .. } | Op::Addr { .. } | Op::Trap { .. } => {}
-    }
-}
-fn writes(op: &Op, mut f: impl FnMut(Reg)) {
-    match op {
-        Op::Set { d, .. }
-        | Op::Un { d, .. }
-        | Op::Cast { d, .. }
-        | Op::Bin { d, .. }
-        | Op::Load { d, .. }
-        | Op::Addr { d, .. } => f(*d),
-        Op::Call { d, .. } | Op::Host { d, .. } => d.iter().copied().for_each(f),
-        _ => {}
     }
 }
 /// Operations that matter only through their single result.
@@ -1451,9 +1442,17 @@ impl Host {
             Host::Zero => "host_zero",
             Host::Copy => "host_copy",
             Host::Equal => "host_equal",
+            Host::Less => "host_less",
             Host::Dict => "host_dict",
             Host::Slot => "host_slot",
             Host::Key => "host_key",
+            Host::Table => "host_table",
+            Host::SlotAny => "host_slot_any",
+            Host::KeyAny => "host_key_any",
+            Host::Show(Ty::F(32)) => "host_show_f32",
+            Host::Show(Ty::Bool) => "host_show_b",
+            Host::Show(ty) => ["host_show_u", "host_show_i", "host_show_f64"][kind(ty) as usize],
+            Host::ShowFixed => "host_show_fixed",
             Host::Cut => "host_cut",
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
@@ -1572,6 +1571,12 @@ impl Gen<'_> {
                 .alu_imm(true, Alu::Add, Rm::Reg(RSP), self.frame as i32);
         }
         self.a.code.push(0xc3);
+    }
+
+    /// Stack below a call, once everything that it reaches is compiled.
+    fn depth(&self, f: usize) -> u64 {
+        let group = self.groups.get(&self.m.funcs[f].group);
+        group.map_or(self.stack[f], |g| NEST * g.0 + g.1)
     }
 
     fn function(&mut self, index: usize) -> Option<()> {
@@ -2054,12 +2059,20 @@ impl Gen<'_> {
             changes |= m;
         }
         for op in &ops {
-            if let Op::Call { f, .. } = op {
-                below = below.max(self.stack[*f as usize]);
+            if let Op::Call { f: to, .. } = op
+                && (f.group == 0 || self.m.funcs[*to as usize].group != f.group)
+            {
+                below = below.max(self.depth(*to as usize));
             }
         }
         self.changes[index] = changes;
-        self.stack[index] = below + self.frame + 8;
+        let frame = u64::from(self.frame) + 8;
+        if f.group == 0 {
+            self.stack[index] = below + frame;
+        } else {
+            let g = self.groups.entry(f.group).or_default();
+            *g = (g.0.max(frame), g.1.max(below));
+        }
         self.locs = locs;
 
         // Prologue.
@@ -2566,6 +2579,7 @@ fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
         starts: vec![usize::MAX; m.funcs.len()],
         changes: vec![HOST_CHANGES; m.funcs.len()],
         stack: vec![0; m.funcs.len()],
+        groups: HashMap::default(),
         calls: Vec::new(),
         traps: Vec::new(),
         consts: Vec::new(),
@@ -2586,8 +2600,7 @@ fn generator(m: &Module, popcnt: bool) -> Gen<'_> {
     }
 }
 
-/// None when the program needs more stack than a default thread offers, or
-/// when the linker declines.
+/// None when one frame is too large, or when the linker declines.
 pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut g = generator(m, config.popcnt);
     // The entry point comes first and never returns.
@@ -2621,6 +2634,23 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.imm(RCX, config.max_output.unwrap_or(u64::MAX));
         g.a.imm(RDX, args.into());
         let f = g.symbol("host_start");
+        g.a.call_symbol(f);
+    }
+    // Linux gives eight megabytes, so a recursive program brings its stack.
+    let deep = config.linux && m.funcs.iter().any(|f| f.group != 0);
+    let pages = deep.then(|| {
+        g.a.imm(RCX, 1);
+        g.a.code.len() - 4
+    });
+    if deep {
+        let f = g.symbol("host_stack");
+        g.a.call_symbol(f);
+        g.a.load(RSP, Rm::Reg(RAX));
+    }
+    if m.arena() != 0 {
+        g.a.lea(true, RCX, Rm::Sym(STORAGE, 0));
+        g.a.imm(RDX, m.arena());
+        let f = g.symbol("host_arena");
         g.a.call_symbol(f);
     }
     let at = g.a.call();
@@ -2661,8 +2691,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     for i in order {
         g.function(i)?;
     }
-    if g.stack.iter().any(|&size| size > 700 << 10) {
-        return None;
+    // Services need a part of the stack too, and a worker can need the most.
+    let most = (0..m.funcs.len()).map(|f| g.depth(f)).max()?;
+    let stack = (most + (256 << 10)).next_multiple_of(1 << 16);
+    if let Some(at) = pages {
+        g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
     }
     for (at, f) in std::mem::take(&mut g.calls) {
         g.a.point(at, g.starts[f as usize]);
@@ -2757,7 +2790,9 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     if windows {
         objects.push(Object::parse(include_bytes!("windows.obj"))?);
     }
-    link::link(&objects, entry, config.linux)
+    let mut image = link::link(&objects, entry, config.linux)?;
+    image.stack = stack.max(image.stack);
+    Some(image)
 }
 
 #[cfg(test)]

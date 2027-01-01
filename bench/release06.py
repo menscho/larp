@@ -49,7 +49,6 @@ def summary(rows, base="old"):
 def processes(compilers, folder, rounds, cpu):
     """Fresh processes: milliseconds from launch to exit."""
     env = dict(os.environ, LARP_CACHE_DIR=str(folder / "index"))
-    env.pop("LARP_ZIG", None)
     check = ROOT / "examples/sieve.larp"
 
     def timed(cmd, text=None, want=None):

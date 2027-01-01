@@ -1,0 +1,128 @@
+; A small interpreter. Each line of stdin is one expression in prefix form.
+; (def name value) keeps a value, (fn (a b) body) makes a function.
+; Functions see their own parameters and the names of def.
+(enum Kind num sym list)
+(struct Node (kind Kind) (value i64) (child u64) (next u64))
+(enum Sort none int code)
+(struct Value (sort Sort) (n i64))
+(struct Pair (name u64) (v Value))
+
+(fn fail ((why (ro u8)) (what (ro u8))) void
+  (eprint why what)
+  (exit 2))
+
+; Read one form at `at` and return the position behind it. Node 0 is no node.
+(fn form ((text (ro u8)) (start u64) (names dict) (nodes (list Node))) u64
+  (var at (skip text start))
+  (if (== at (len text)) (fail "unfinished expression" ""))
+  (let me (push nodes (new Node num 0 0 0)))
+  (if (== (get text at) '(')
+    (do
+      (set at (skip text (+ at 1)))
+      (put nodes me kind list)
+      (var last 0)
+      (while (and (< at (len text)) (!= (get text at) ')'))
+        (let child (len nodes))
+        (set at (skip text (form text at names nodes)))
+        (if (== last 0) (put nodes me child child) (put nodes last next child))
+        (set last child))
+      (if (== at (len text)) (fail "missing parenthesis in " text))
+      (return (+ at 1))))
+  (let from at)
+  (while (and (< at (len text)) (not (ends (get text at)))) (+= at 1))
+  (let word (slice text from at))
+  (let r (parse Number word))
+  (if (is_ok r)
+    (put nodes me value (unwrap r))
+    (do (put nodes me kind sym) (put nodes me value (i64 (slot names word)))))
+  at)
+(result Number i64)
+(fn ends ((c u8)) bool (or (== c ' ') (== c '(') (== c ')')))
+(fn skip ((text (ro u8)) (start u64)) u64
+  (var at start)
+  (while (and (< at (len text)) (== (get text at) ' ')) (+= at 1))
+  at)
+
+; The newest binding of a name wins, but only in this call or among the globals.
+(fn find_name ((env (ro Pair)) (globals u64) (frame u64) (name u64)) Value
+  (var i (len env))
+  (while (> i 0)
+    (-= i 1)
+    (if (and (== (get env i name) name) (or (>= i frame) (< i globals)))
+      (return (get env i v))))
+  (new Value none 0))
+
+(fn int ((v Value)) i64
+  (if (!= (field v sort) int) (fail "expected a number" ""))
+  (field v n))
+
+(fn eval ((at u64) (nodes (ro Node)) (names dict) (env (list Pair)) (globals u64) (frame u64)) Value
+  (let n (get nodes at))
+  (match (field n kind)
+    (num (new Value int (field n value)))
+    (sym
+      (let v (find_name env globals frame (u64 (field n value))))
+      (if (== (field v sort) none) (fail "unknown name " (key names (u64 (field n value)))))
+      v)
+    (list
+      (let head (field n child))
+      (if (== head 0) (return (new Value none 0)))
+      (let op (if (== (get nodes head kind) sym) (key names (u64 (get nodes head value))) ""))
+      (let a (get nodes head next))
+      (let b (get nodes a next))
+      (if (text_eq op "fn") (return (new Value code (i64 a))))
+      (if (text_eq op "if")
+        (do
+          (let yes (!= (int (eval a nodes names env globals frame)) 0))
+          (return (eval (if yes b (get nodes b next)) nodes names env globals frame))))
+      (if (and (== (len op) 1) (!= (find_eq "+-*/<=" (get op 0)) 6))
+        (return (new Value int (apply (get op 0)
+          (int (eval a nodes names env globals frame))
+          (int (eval b nodes names env globals frame))))))
+      (let f (eval head nodes names env globals frame))
+      (if (!= (field f sort) code) (fail "only functions can be called" ""))
+      (let params (u64 (field f n)))
+      (let base (len env))
+      ; Arguments have no name until all of them are known.
+      (var x a)
+      (while (!= x 0)
+        (push env (new Pair (bitnot 0) (eval x nodes names env globals frame)))
+        (set x (get nodes x next)))
+      (var p (get nodes params child))
+      (for i base (len env)
+        (if (== p 0) (fail "too many arguments" ""))
+        (put env i name (u64 (get nodes p value)))
+        (set p (get nodes p next)))
+      (if (!= p 0) (fail "too few arguments" ""))
+      (let v (eval (get nodes params next) nodes names env globals base))
+      (resize env base)
+      v)))
+
+(fn apply ((op u8) (a i64) (b i64)) i64
+  (match op
+    ('+' (+! a b))
+    ('-' (-! a b))
+    ('*' (*! a b))
+    ('/' (/ a b))
+    ('<' (if (< a b) 1 0))
+    (else (if (== a b) 1 0))))
+
+(dict names)
+(list nodes Node)
+(list env Pair)
+(push nodes (new Node num 0 0 0))
+(for line (lines)
+  (if (== (skip line 0) (len line)) (continue))
+  (let root (len nodes))
+  (let end (form line 0 names nodes))
+  (if (!= (skip line end) (len line)) (fail "text behind the expression: " line))
+  (let first (get nodes root child))
+  (if (and (!= first 0) (== (get nodes first kind) sym)
+      (text_eq (key names (u64 (get nodes first value))) "def"))
+    (do
+      (let name (get nodes first next))
+      (let v (eval (get nodes name next) nodes names env (len env) (len env)))
+      (push env (new Pair (u64 (get nodes name value)) v)))
+    (do
+      (let v (eval root nodes names env (len env) (len env)))
+      (if (== (field v sort) int) (print (field v n)) (print (field v sort))))))

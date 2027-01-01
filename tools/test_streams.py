@@ -1,5 +1,4 @@
 """Differential checks for Larp's byte and decimal scanners on Windows x64."""
-import os
 from pathlib import Path
 import random
 import subprocess as sp
@@ -16,17 +15,7 @@ ALPHABET = b"0123456789\t \n\r"
 def build(mode, name, directory):
     source = ROOT / "examples" / f"{name}.larp"
     exe = directory / f"{name}-{mode}.exe"
-    if mode == "avx2":
-        # Exercise the AVX2 fallback on hosts whose native builds use AVX-512.
-        c = directory / f"{name}.c"
-        c.write_bytes(sp.check_output([LARP, "emit", source]))
-        sp.run([os.environ.get("LARP_ZIG", "zig"), "cc", "-mcpu=x86_64_v3",
-                "-std=c11", "-O3", "-nostdlib", "-ffreestanding", "-fno-stack-protector",
-                "-s", "-Wl,--subsystem,console", "-Wl,--entry,mainCRTStartup", "-lkernel32",
-                c, "-o", exe], check=True, env=dict(os.environ, ZIG_LOCAL_CACHE_DIR=str(directory / "zig")))
-    else:
-        flags = {"native": ["--native"], "size": ["--opt", "size"], "baseline": []}
-        sp.check_output([LARP, "build", source, "-o", exe, *flags[mode]])
+    sp.check_output([LARP, "build", source, "-o", exe, *(["--native"] if mode == "native" else [])])
     return exe
 
 
@@ -65,13 +54,6 @@ def verify(mode, directory):
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--avx2", action="store_true", help="also test x86-64-v3 on a compatible CPU")
-    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        for mode in ("baseline", "size", "native"):
+        for mode in ("baseline", "native"):
             verify(mode, Path(tmp))
-        if args.avx2:
-            verify("avx2", Path(tmp))
