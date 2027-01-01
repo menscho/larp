@@ -281,6 +281,9 @@ impl Gen<'_> {
     }
     fn unary(&mut self, op: Un, ty: Ty, a: Src) -> Loc {
         use Un::*;
+        if op == Bits {
+            return self.src(a);
+        }
         if ty.float() {
             let x = self.float(a, 0);
             let ins = match op {

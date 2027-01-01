@@ -1,0 +1,1412 @@
+# The library of the plain form. Each function is compiled when a program
+# needs it, once per combination of types. Here + - * wrap, // and % truncate,
+# and nothing checks an index. Addresses are integers.
+
+def _alloc(n):
+    p = _static(8)
+    q = p + ((n + 15) & -16)
+    if n < 0 or q - _static(0) > 1 << 32: _full()
+    _setstatic(8, q)
+    if n > 0: _setbyte(q - 1, 0)
+    return p
+
+# A list is the address of its elements, their number, the room for them, and
+# the room in front.
+def _room(h, n, size):
+    cap = _word(h + 16)
+    if n > cap:
+        more = max(2 * cap, n, 4)
+        old = _word(h)
+        here = (cap * size + 15) & -16
+        if cap > 0 and old + here == _static(8):
+            _alloc(((more * size + 15) & -16) - here)
+        else:
+            new = _alloc(more * size)
+            _copy(old, _word(h + 8) * size, new)
+            _setword(h, new)
+            _setword(h + 24, 0)
+        _setword(h + 16, more)
+
+def _shift(xs):
+    h = _head(xs)
+    _setword(h, _word(h) + _size(xs))
+    _setword(h + 8, _word(h + 8) - 1)
+    _setword(h + 16, _word(h + 16) - 1)
+    _setword(h + 24, _word(h + 24) + 1)
+
+def _unshift(xs):
+    h = _head(xs)
+    size = _size(xs)
+    n = len(xs)
+    front = _word(h + 24)
+    if front == 0:
+        front = max(n, 4)
+        new = _alloc((front + n) * size) + front * size
+        _copy(_word(h), n * size, new)
+        _setword(h, new)
+        _setword(h + 16, n)
+    _setword(h, _word(h) - size)
+    _setword(h + 8, n + 1)
+    _setword(h + 16, _word(h + 16) + 1)
+    _setword(h + 24, front - 1)
+
+def _zeros(xs, n):
+    have = len(xs)
+    _reserve(xs, n)
+    _setlen(xs, n)
+    _wipe(xs, have, n)
+    return xs
+
+# A long text that grew last can grow again without a copy.
+def _concat(a, b):
+    n = len(a)
+    m = len(b)
+    if m == 0: return a
+    if n == 0: return b
+    p = _ptr(a)
+    t = n + m
+    g = _place(80)
+    if n >= 64:
+        i = 0
+        while i < 8:
+            e = g + 8 + 24 * i
+            if _word(e) == p and _word(e + 8) == n and t <= _word(e + 16):
+                _copy(_ptr(b), m, p + n)
+                _setword(e + 8, t)
+                return _like(a, p, t)
+            i += 1
+    room = t
+    if t >= 64: room = 2 * t
+    q = _alloc(room)
+    _copy(p, n, q)
+    _copy(_ptr(b), m, q + n)
+    if t >= 64:
+        e = g + 8 + 24 * (_word(g) & 7)
+        _setword(g, _word(g) + 1)
+        _setword(e, q)
+        _setword(e + 8, t)
+        _setword(e + 16, room)
+    return _like(a, q, t)
+
+def _fill(p, n, c):
+    while n > 0:
+        n -= 1
+        _setbyte(p + n, c)
+
+def _repeat(s, k):
+    n = len(s)
+    if k <= 0 or n == 0: return s[0:0]
+    _small(n, k)
+    p = _alloc(n * k)
+    if n == 1:
+        _fill(p, k, _at(s, 0))
+    else:
+        i = 0
+        while i < k:
+            _copy(_ptr(s), n, p + i * n)
+            i += 1
+    return _like(s, p, n * k)
+
+def _repeat_list(xs, k):
+    r = xs[0:0]
+    n = len(xs)
+    if k <= 0 or n == 0: return r
+    _small(n, k)
+    _reserve(r, n * k)
+    i = 0
+    while i < k:
+        j = 0
+        while j < n:
+            r.append(xs[j])
+            j += 1
+        i += 1
+    return r
+
+def _joined(a, b):
+    r = a[0:len(a)]
+    _extend(r, b)
+    return r
+
+def _extend(a, b):
+    n = len(b)
+    _reserve(a, len(a) + n)
+    i = 0
+    while i < n:
+        a.append(b[i])
+        i += 1
+
+def _part(xs, a, b):
+    r = _new(xs)
+    if a < b:
+        _reserve(r, b - a)
+        while a < b:
+            r.append(xs[a])
+            a += 1
+    return r
+
+# The first index and the number of elements of a slice with a step.
+def _stride(n, low, a, high, b, step):
+    if step > 0:
+        if not low: a = 0
+        elif a < 0: a = max(a + n, 0)
+        if not high: b = n
+        elif b < 0: b = b + n
+        b = min(b, n)
+        if a >= b: return 0, 0
+        return a, (b - a - 1) // step + 1
+    if not low: a = n - 1
+    elif a < 0: a = a + n
+    a = min(a, n - 1)
+    if not high: b = -1
+    elif b < 0: b = max(b + n, -1)
+    if a <= b: return 0, 0
+    return a, (a - b - 1) // -step + 1
+
+def _take(xs, a, step, k):
+    r = _new(xs)
+    while k > 0:
+        r.append(xs[a])
+        a += step
+        k -= 1
+    return r
+
+def _take_text(s, a, step, k):
+    p = _alloc(k)
+    i = 0
+    while i < k:
+        _setbyte(p + i, _at(s, a))
+        a += step
+        i += 1
+    return _like(s, p, k)
+
+def _store(xs, a, step, ys):
+    for y in ys:
+        xs[a] = y
+        a += step
+
+def _splice(xs, a, b, ys):
+    b = max(a, b)
+    tail = xs[b:len(xs)]
+    ys = ys[0:len(ys)]
+    _setlen(xs, a)
+    _extend(xs, ys)
+    _extend(xs, tail)
+
+def _insert(xs, i, x):
+    n = len(xs)
+    if i < 0: i = max(i + n, 0)
+    i = min(i, n)
+    xs.append(x)
+    while n > i:
+        xs[n] = xs[n - 1]
+        n -= 1
+    xs[i] = x
+
+# The first element leaves in constant time, the address moves on.
+def _drop(xs, i):
+    n = len(xs) - 1
+    if i == 0:
+        _shift(xs)
+        return
+    while i < n:
+        xs[i] = xs[i + 1]
+        i += 1
+    _setlen(xs, n)
+
+def _drop_range(xs, a, b):
+    if a < b:
+        n = len(xs)
+        while b < n:
+            xs[a] = xs[b]
+            a += 1
+            b += 1
+        _setlen(xs, a)
+
+def _index_of(xs, x, i):
+    n = len(xs)
+    while i < n:
+        if xs[i] == x: return i
+        i += 1
+    return -1
+
+def _count_of(xs, x):
+    k = 0
+    for y in xs:
+        if y == x: k += 1
+    return k
+
+def _least(xs):
+    if len(xs) == 0: return 0
+    n = len(xs[0])
+    for x in xs: n = min(n, len(x))
+    return n
+
+def _turn(xs, i):
+    r = []
+    _reserve(r, len(xs))
+    for x in xs: r.append(x[i])
+    return r
+
+def _reverse(xs):
+    i = 0
+    j = len(xs) - 1
+    while i < j:
+        t = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+        i += 1
+        j -= 1
+
+def _chars(s):
+    r = []
+    i = 0
+    n = len(s)
+    _reserve(r, n)
+    while i < n:
+        r.append(s[i])
+        i += 1
+    return r
+
+# A stable merge sort of positions.
+def _order(xs, down):
+    n = len(xs)
+    a = []
+    _reserve(a, n)
+    i = 0
+    while i < n:
+        a.append(i)
+        i += 1
+    b = a[0:n]
+    w = 1
+    while w < n:
+        lo = 0
+        while lo < n:
+            mid = min(lo + w, n)
+            hi = min(lo + 2 * w, n)
+            i = lo
+            j = mid
+            k = lo
+            while i < mid and j < hi:
+                if down: right = xs[a[i]] < xs[a[j]]
+                else: right = xs[a[j]] < xs[a[i]]
+                if right:
+                    b[k] = a[j]
+                    j += 1
+                else:
+                    b[k] = a[i]
+                    i += 1
+                k += 1
+            while i < mid:
+                b[k] = a[i]
+                i += 1
+                k += 1
+            while j < hi:
+                b[k] = a[j]
+                j += 1
+                k += 1
+            lo = hi
+        t = a
+        a = b
+        b = t
+        w = 2 * w
+    return a
+
+def _arrange(xs, order):
+    old = xs[0:len(xs)]
+    i = 0
+    for k in order:
+        xs[i] = old[k]
+        i += 1
+
+def _heap_up(h, i):
+    x = h[i]
+    while i > 0:
+        up = (i - 1) >> 1
+        if not x < h[up]: break
+        h[i] = h[up]
+        i = up
+    h[i] = x
+
+def _heap_down(h, i):
+    n = len(h)
+    start = i
+    x = h[i]
+    k = 2 * i + 1
+    while k < n:
+        if k + 1 < n and not h[k] < h[k + 1]: k += 1
+        h[i] = h[k]
+        i = k
+        k = 2 * i + 1
+    while i > start:
+        up = (i - 1) >> 1
+        if not x < h[up]: break
+        h[i] = h[up]
+        i = up
+    h[i] = x
+
+def _heapify(h):
+    i = (len(h) >> 1) - 1
+    while i >= 0:
+        _heap_down(h, i)
+        i -= 1
+
+# A dict keeps its entries in order: keys, values and hashes, where -1 marks a
+# removed entry. Its index holds positions from one and has free places.
+def _hash_text(s):
+    p = _ptr(s)
+    n = len(s)
+    h = n * -7046029254386353131
+    while n >= 8:
+        h = (h ^ _word(p)) * -4658895280553007687
+        h = h ^ (h >> 29)
+        p += 8
+        n -= 8
+    while n > 0:
+        h = (h ^ _byte(p)) * 1099511628211
+        p += 1
+        n -= 1
+    h = h * -4658895280553007687
+    return (h ^ (h >> 32)) & 9223372036854775807
+
+def _hash_int(k):
+    h = k * -7046029254386353131
+    return (h ^ (h >> 32)) & 9223372036854775807
+
+def _hash_float(x):
+    t = _trunc(x)
+    if x > -9.2e18 and x < 9.2e18 and float(t) == x: return _hash_int(t)
+    return _hash_int(_signed(_bits(x + 0.0)))
+
+def _find_key(d, k):
+    ix = _index(d)
+    m = len(ix) - 1
+    if m < 0: return -1
+    h = _hash(k)
+    i = h & m
+    while True:
+        e = ix[i] - 1
+        if e < 0: return -1
+        if _hashes(d)[e] == h and _keys(d)[e] == k: return e
+        i = (i + 1) & m
+
+def _slot(d, k):
+    e = _find_key(d, k)
+    if e >= 0: return e
+    if (len(_hashes(d)) + 1) * 3 > len(_index(d)) * 2: _rehash(d)
+    h = _hash(k)
+    _keys(d).append(k)
+    _hashes(d).append(h)
+    _blank(d)
+    _setlive(d, _live(d) + 1)
+    _enter(d, h, len(_hashes(d)))
+    return len(_hashes(d)) - 1
+
+def _enter(d, h, e):
+    ix = _index(d)
+    m = len(ix) - 1
+    i = h & m
+    while ix[i] != 0: i = (i + 1) & m
+    ix[i] = e
+
+def _rehash(d):
+    hs = _hashes(d)
+    n = len(hs)
+    k = 0
+    i = 0
+    while i < n:
+        if hs[i] >= 0:
+            _move(d, i, k)
+            hs[k] = hs[i]
+            k += 1
+        i += 1
+    _cut(d, k)
+    size = 8
+    while size < 4 * k: size = 2 * size
+    _setlen(_index(d), 0)
+    _zeros(_index(d), size)
+    i = 0
+    while i < k:
+        _enter(d, hs[i], i + 1)
+        i += 1
+
+def _forget(d, e):
+    _hashes(d)[e] = -1
+    _setlive(d, _live(d) - 1)
+
+def _clear(d):
+    _cut(d, 0)
+    _setlen(_index(d), 0)
+    _setlive(d, 0)
+
+def _last_entry(d):
+    e = len(_hashes(d)) - 1
+    while e >= 0 and _hashes(d)[e] < 0: e -= 1
+    return e
+
+def _live_keys(d):
+    r = []
+    for k in d: r.append(k)
+    return r
+
+def _equal_lists(a, b):
+    n = len(a)
+    if n != len(b): return False
+    i = 0
+    while i < n:
+        if not a[i] == b[i]: return False
+        i += 1
+    return True
+
+def _within(a, b):
+    for k in a:
+        if _seek(b, k) < 0: return False
+    return True
+
+def _equal_dicts(a, b):
+    if len(a) != len(b): return False
+    for k, v in a.items():
+        e = _seek(b, k)
+        if e < 0: return False
+        if not _vals(b)[e] == v: return False
+    return True
+
+def _merge_set(a, b):
+    for k in b: _slot(a, k)
+
+def _keep_set(r, a, b, inside):
+    for k in a:
+        if (_seek(b, k) >= 0) == inside: _slot(r, k)
+
+def _both_sets(r, a, b):
+    # Equal values can differ in kind, CPython takes them from the smaller set.
+    if len(b) > len(a): _keep_set(r, a, b, True)
+    else: _keep_set(r, b, a, True)
+
+# Texts.
+def _compare(a, b):
+    n = len(a)
+    m = len(b)
+    k = min(n, m)
+    p = _ptr(a)
+    q = _ptr(b)
+    i = 0
+    while i < k:
+        x = _byte(p + i)
+        y = _byte(q + i)
+        if x != y:
+            if x < y: return -1
+            return 1
+        i += 1
+    if n < m: return -1
+    if n > m: return 1
+    return 0
+
+def _compare_lists(a, b):
+    n = len(a)
+    m = len(b)
+    k = min(n, m)
+    i = 0
+    while i < k:
+        c = _cmp(a[i], b[i])
+        if c != 0: return c
+        i += 1
+    if n < m: return -1
+    if n > m: return 1
+    return 0
+
+def _space(c):
+    return c == 32 or c >= 9 and c <= 13
+
+def _find(s, sub, i, end):
+    k = len(sub)
+    if k == 0:
+        if i <= end: return i
+        return -1
+    c = _at(sub, 0)
+    p = _ptr(s)
+    end = end - k
+    while i <= end:
+        i += _scan(p + i, end - i + 1, c)
+        if i > end: return -1
+        if _same(p + i, _ptr(sub), k): return i
+        i += 1
+    return -1
+
+def _find_last(s, sub, i, end):
+    k = len(sub)
+    end = end - k
+    while end >= i:
+        if _same(_ptr(s) + end, _ptr(sub), k): return end
+        end -= 1
+    return -1
+
+def _count(s, sub):
+    k = len(sub)
+    n = len(s)
+    if k == 0: return max(n + 1, 0)
+    i = 0
+    c = 0
+    while True:
+        i = _find(s, sub, i, n)
+        if i < 0: return c
+        c += 1
+        i += k
+
+def _starts(s, t):
+    return len(s) >= len(t) and _same(_ptr(s), _ptr(t), len(t))
+
+def _ends(s, t):
+    return len(s) >= len(t) and _same(_ptr(s) + len(s) - len(t), _ptr(t), len(t))
+
+def _split(s, most):
+    r = []
+    n = len(s)
+    i = 0
+    while True:
+        while i < n and _space(_at(s, i)): i += 1
+        if i == n: return r
+        j = i
+        if most == 0:
+            j = n
+            while _space(_at(s, j - 1)): j -= 1
+            j = n
+        else:
+            while j < n and not _space(_at(s, j)): j += 1
+        most -= 1
+        r.append(s[i:j])
+        i = j
+
+def _split_on(s, sep, most):
+    r = []
+    n = len(s)
+    i = 0
+    while most != 0:
+        j = _find(s, sep, i, n)
+        if j < 0: break
+        r.append(s[i:j])
+        i = j + len(sep)
+        most -= 1
+    r.append(s[i:n])
+    return r
+
+def _split_last(s, sep, most):
+    r = []
+    n = len(s)
+    while most != 0:
+        j = _find_last(s, sep, 0, n)
+        if j < 0: break
+        r.append(s[j + len(sep):n])
+        n = j
+        most -= 1
+    r.append(s[0:n])
+    _reverse(r)
+    return r
+
+def _split_lines(s, keep):
+    r = []
+    n = len(s)
+    i = 0
+    while i < n:
+        j = i
+        while j < n and _at(s, j) != 10 and _at(s, j) != 13: j += 1
+        e = j
+        if j < n:
+            if _at(s, j) == 13 and j + 1 < n and _at(s, j + 1) == 10: j += 1
+            j += 1
+        if keep: e = j
+        r.append(s[i:e])
+        i = j
+    return r
+
+def _strip(s, left, right):
+    i = 0
+    n = len(s)
+    if left:
+        while i < n and _space(_at(s, i)): i += 1
+    if right:
+        while n > i and _space(_at(s, n - 1)): n -= 1
+    return s[i:n]
+
+def _among(c, set):
+    return _scan(_ptr(set), len(set), c) < len(set)
+
+def _strip_set(s, set, left, right):
+    i = 0
+    n = len(s)
+    if left:
+        while i < n and _among(_at(s, i), set): i += 1
+    if right:
+        while n > i and _among(_at(s, n - 1), set): n -= 1
+    return s[i:n]
+
+def _join(sep, xs):
+    n = len(xs)
+    if n == 0: return sep[0:0]
+    t = len(sep) * (n - 1)
+    for x in xs: t += len(x)
+    p = _alloc(t)
+    at = p
+    i = 0
+    while i < n:
+        if i > 0:
+            _copy(_ptr(sep), len(sep), at)
+            at += len(sep)
+        x = xs[i]
+        _copy(_ptr(x), len(x), at)
+        at += len(x)
+        i += 1
+    return _like(sep, p, t)
+
+def _replace(s, a, b, most):
+    if len(a) == 0:
+        r = [b]
+        i = 0
+        while i < len(s):
+            r.append(s[i:i + 1])
+            if most < 0 or i + 1 < most: r.append(b)
+            i += 1
+        return _join(s[0:0], r)
+    return _join(b, _split_on(s, a, most))
+
+def _upper(c):
+    return c >= 65 and c <= 90
+
+def _lower(c):
+    return c >= 97 and c <= 122
+
+def _digit(c):
+    return c >= 48 and c <= 57
+
+# 0 lower, 1 upper, 2 swapped, 3 title, 4 capital
+def _case(s, how):
+    n = len(s)
+    p = _alloc(n)
+    inside = False
+    i = 0
+    while i < n:
+        c = _at(s, i)
+        letter = _upper(c) or _lower(c)
+        up = how == 1 or how == 2 and _lower(c) or how == 3 and not inside or how == 4 and i == 0
+        if letter:
+            if up: c = c & 223
+            else: c = c | 32
+        inside = letter
+        _setbyte(p + i, c)
+        i += 1
+    return _like(s, p, n)
+
+# 0 digits, 1 letters, 2 both, 3 spaces
+def _consists(s, what):
+    n = len(s)
+    i = 0
+    while i < n:
+        c = _at(s, i)
+        if what == 3: good = _space(c)
+        else: good = what != 1 and _digit(c) or what != 0 and (_upper(c) or _lower(c))
+        if not good: return False
+        i += 1
+    return n > 0
+
+# Whether all letters have one case and there is a letter.
+def _cased(s, upper):
+    found = False
+    i = 0
+    while i < len(s):
+        c = _at(s, i)
+        if _upper(c) != _lower(c):
+            if _upper(c) != upper: return False
+            found = True
+        i += 1
+    return found
+
+def _pad(s, width, fill, how):
+    n = len(s)
+    if width <= n: return s
+    left = 0
+    if how == 62 or how == 61: left = width - n
+    if how == 94: left = (width - n) >> 1
+    sign = 0
+    if how == 61 and n > 0 and (_at(s, 0) == 45 or _at(s, 0) == 43): sign = 1
+    p = _alloc(width)
+    _fill(p, width, _at(fill, 0))
+    if sign: _setbyte(p, _at(s, 0))
+    _copy(_ptr(s) + sign, n - sign, p + left + sign)
+    return _like(s, p, width)
+
+# The center method puts an odd space elsewhere than a format does.
+def _center(s, width, fill):
+    n = len(s)
+    if width <= n: return s
+    more = width - n
+    left = (more >> 1) + (more & width & 1)
+    return _pad(_pad(s, n + left, fill, 62), width, fill, 60)
+
+def _commas(s, mark):
+    start = 0
+    if len(s) > 0 and (_at(s, 0) == 45 or _at(s, 0) == 43): start = 1
+    end = start
+    while end < len(s) and _digit(_at(s, end)): end += 1
+    r = s[0:start]
+    i = start
+    while i < end:
+        if i > start and (end - i) % 3 == 0: r = r + mark
+        r = r + s[i:i + 1]
+        i += 1
+    return r + s[end:len(s)]
+
+def _int_text(v):
+    p = _alloc(24)
+    i = 24
+    minus = v < 0
+    if minus:
+        while v <= -10:
+            i -= 1
+            _setbyte(p + i, 48 - v % 10)
+            v = v // 10
+        i -= 1
+        _setbyte(p + i, 48 - v)
+        i -= 1
+        _setbyte(p + i, 45)
+    else:
+        while True:
+            i -= 1
+            _setbyte(p + i, 48 + v % 10)
+            v = v // 10
+            if v == 0: break
+    return _text(p + i, 24 - i)
+
+def _base_text(v, base, upper):
+    p = _alloc(72)
+    i = 72
+    minus = v < 0
+    if minus: v = 0 - v
+    while True:
+        i -= 1
+        c = v % base
+        if c < 10: c = c + 48
+        elif upper: c = c + 55
+        else: c = c + 87
+        _setbyte(p + i, c)
+        v = v // base
+        if v == 0: break
+    if minus:
+        i -= 1
+        _setbyte(p + i, 45)
+    return _text(p + i, 72 - i)
+
+# Code 1 stands for bad text and 2 for a number that does not fit.
+def _parse_int(s, base):
+    s = _strip(s, True, True)
+    n = len(s)
+    i = 0
+    minus = False
+    if n > 0 and (_at(s, 0) == 45 or _at(s, 0) == 43):
+        minus = _at(s, 0) == 45
+        i = 1
+    if n > i + 1 and _at(s, i) == 48:
+        c = _at(s, i + 1) | 32
+        if c == 120 and (base == 16 or base == 0) or c == 98 and (base == 2 or base == 0) or c == 111 and (base == 8 or base == 0):
+            if base == 0:
+                if c == 120: base = 16
+                elif c == 98: base = 2
+                else: base = 8
+            i += 2
+    if base == 0: base = 10
+    if i == n: return 1, 0
+    v = 0
+    digit = False
+    large = False
+    most = -9223372036854775807 - 1
+    while i < n:
+        c = _at(s, i)
+        if c == 95 and digit and i + 1 < n:
+            digit = False
+        else:
+            if _digit(c): c -= 48
+            elif _lower(c): c -= 87
+            elif _upper(c): c -= 55
+            else: return 1, 0
+            if c >= base: return 1, 0
+            if not large:
+                if v < most // base: large = True
+                else:
+                    v = v * base
+                    if v < most + c: large = True
+                    else: v -= c
+            digit = True
+        i += 1
+    if large: return 2, 0
+    if minus: return 0, v
+    if v == most: return 2, 0
+    return 0, 0 - v
+
+# What the number parser accepts: digits on both sides of a point.
+def _parse_float(s):
+    s = _strip(s, True, True)
+    low = _case(s, 0)
+    sign = s[0:0]
+    if len(s) > 0 and (_at(s, 0) == 45 or _at(s, 0) == 43):
+        if _at(s, 0) == 45: sign = s[0:1]
+        s = s[1:len(s)]
+        low = low[1:len(low)]
+    if low == "inf" or low == "infinity":
+        if len(sign): return 0, 0.0 - _inf()
+        return 0, _inf()
+    if low == "nan": return 0, _inf() - _inf()
+    r = sign
+    n = len(s)
+    i = 0
+    while i < n:
+        c = _at(s, i)
+        if c == 46:
+            if i == 0 or not _digit(_at(s, i - 1)): r = r + "0"
+            r = r + "."
+            if i + 1 == n or not _digit(_at(s, i + 1)):
+                if i == 0: return 1, 0.0
+                r = r + "0"
+        elif c == 95:
+            if i == 0 or i + 1 == n or not _digit(_at(s, i - 1)) or not _digit(_at(s, i + 1)): return 1, 0.0
+        else:
+            r = r + s[i:i + 1]
+        i += 1
+    return _number(r)
+
+def _float_text(x):
+    s = _show(x)
+    i = 0
+    n = len(s)
+    while i < n:
+        c = _at(s, i)
+        if not _digit(c) and c != 45: return s
+        i += 1
+    start = 0
+    if _at(s, 0) == 45: start = 1
+    if n - start < 17: return s + ".0"
+    while n > start + 1 and _at(s, n - 1) == 48: n -= 1
+    r = s[0:start + 1]
+    if n > start + 1: r = r + "." + s[start + 1:n]
+    return r + "e+16"
+
+def _floor(x):
+    if not (x > -4503599627370496.0 and x < 4503599627370496.0): return x
+    t = float(_trunc(x))
+    if t > x: t = t - 1.0
+    return t
+
+def _float_rest(x, y):
+    a = x
+    b = y
+    if a < 0.0: a = -a
+    if b < 0.0: b = -b
+    if a - a != 0.0 or b != b: return x * 0.0 + y * 0.0
+    if a >= b:
+        t = b
+        while t <= a * 0.5: t = t + t
+        while t >= b:
+            if a >= t: a = a - t
+            t = t * 0.5
+    if a == 0.0:
+        if y < 0.0: return -0.0
+        return 0.0
+    if x < 0.0: a = -a
+    if (a < 0.0) != (y < 0.0): return a + y
+    return a
+
+def _float_floor(x, y):
+    m = _float_rest(x, y)
+    d = (x - m) / y
+    if d == 0.0: return x / y * 0.0
+    f = _floor(d)
+    if d - f > 0.5: return f + 1.0
+    return f
+
+def _round(x):
+    f = _floor(x)
+    d = x - f
+    if d > 0.5: return f + 1.0
+    if d < 0.5: return f
+    if f - 2.0 * _floor(f * 0.5) == 1.0: return f + 1.0
+    return f
+
+def _quote(s, b):
+    q = 39
+    if _among(39, s) and not _among(34, s): q = 34
+    p = _alloc(4 * len(s) + 3)
+    n = 0
+    if b:
+        _setbyte(p, 98)
+        n = 1
+    _setbyte(p + n, q)
+    n += 1
+    i = 0
+    while i < len(s):
+        c = _at(s, i)
+        short = 0
+        if c == 10: short = 110
+        elif c == 13: short = 114
+        elif c == 9: short = 116
+        elif c == 92 or c == q: short = c
+        if short != 0:
+            _setbyte(p + n, 92)
+            _setbyte(p + n + 1, short)
+            n += 2
+        elif c < 32 or c == 127 or b and c > 127:
+            _setbyte(p + n, 92)
+            _setbyte(p + n + 1, 120)
+            hex = "0123456789abcdef"
+            _setbyte(p + n + 2, _at(hex, c >> 4))
+            _setbyte(p + n + 3, _at(hex, c & 15))
+            n += 4
+        else:
+            _setbyte(p + n, c)
+            n += 1
+        i += 1
+    _setbyte(p + n, q)
+    return _text(p, n + 1)
+
+def _repr_list(xs, a, b):
+    r = a
+    i = 0
+    while i < len(xs):
+        if i > 0: r = r + ", "
+        r = r + repr(xs[i])
+        i += 1
+    return r + b
+
+def _repr_dict(d):
+    r = "{"
+    for k, v in d.items():
+        if len(r) > 1: r = r + ", "
+        r = r + repr(k) + ": " + repr(v)
+    return r + "}"
+
+# Input. The whole stream is read at the first use.
+def _load():
+    if _static(56) != 0: return
+    buf = _buffer()
+    p = _alloc(16)
+    n = 0
+    while True:
+        k = _read(buf, 65536)
+        if k == 0: break
+        _alloc((n + k + 15 & -16) - (n + 15 & -16))
+        _copy(buf, k, p + n)
+        n += k
+    _setstatic(56, p)
+    _setstatic(64, p + n)
+    _setstatic(72, p)
+
+# Line ends of a text stream become single line feeds.
+def _load_text():
+    if _static(56) != 0: return
+    _load()
+    p = _static(56)
+    end = _static(64)
+    i = p + _scan(p, end - p, 13)
+    to = i
+    while i < end:
+        c = _byte(i)
+        if c == 13:
+            c = 10
+            if i + 1 < end and _byte(i + 1) == 10: i += 1
+        _setbyte(to, c)
+        to += 1
+        i += 1
+    if to < end: _setstatic(64, to)
+
+def _rest(s, n):
+    p = _static(72)
+    end = _static(64)
+    if n >= 0: end = min(end, p + n)
+    _setstatic(72, end)
+    return _like(s, p, end - p)
+
+def _next_line(s):
+    p = _static(72)
+    end = _static(64)
+    n = _scan(p, end - p, 10)
+    if p + n < end: n += 1
+    _setstatic(72, p + n)
+    return _like(s, p, n)
+
+
+def _chomp(s):
+    n = len(s)
+    if n > 0 and _at(s, n - 1) == 10: n -= 1
+    return s[0:n]
+
+def _chr(c):
+    p = _alloc(4)
+    if c < 128:
+        _setbyte(p, c)
+        return _text(p, 1)
+    if c < 2048:
+        _setbyte(p, 192 | c >> 6)
+        _setbyte(p + 1, 128 | c & 63)
+        return _text(p, 2)
+    if c < 65536:
+        _setbyte(p, 224 | c >> 12)
+        _setbyte(p + 1, 128 | c >> 6 & 63)
+        _setbyte(p + 2, 128 | c & 63)
+        return _text(p, 3)
+    _setbyte(p, 240 | c >> 18)
+    _setbyte(p + 1, 128 | c >> 12 & 63)
+    _setbyte(p + 2, 128 | c >> 6 & 63)
+    _setbyte(p + 3, 128 | c & 63)
+    return _text(p, 4)
+
+# The 0x of a number comes behind its sign.
+def _mark(s, mark):
+    if _at(s, 0) == 45: return "-" + mark + s[1:len(s)]
+    return mark + s
+
+def _ascii(s):
+    i = 0
+    while i < len(s):
+        if _at(s, i) > 127: return False
+        i += 1
+    return True
+
+# Address zero says that a value is no byte.
+def _bytes(xs):
+    n = len(xs)
+    p = _alloc(n)
+    i = 0
+    while i < n:
+        c = xs[i]
+        if c < 0 or c > 255: return 0, 0
+        _setbyte(p + i, c)
+        i += 1
+    return p, n
+
+def _without(s, x, last):
+    n = len(s)
+    k = len(x)
+    if last:
+        if k > 0 and _ends(s, x): return s[0:n - k]
+    elif _starts(s, x): return s[k:n]
+    return s
+
+def _partition(s, sep, last):
+    n = len(s)
+    if last:
+        i = _find_last(s, sep, 0, n)
+        if i < 0: return s[0:0], s[0:0], s
+    else:
+        i = _find(s, sep, 0, n)
+        if i < 0: return s, s[0:0], s[0:0]
+    return s[0:i], sep, s[i + len(sep):n]
+
+def _isqrt(n):
+    if n < 2: return n
+    x = 3037000499
+    y = (x + n // x) >> 1
+    while y < x:
+        x = y
+        y = (x + n // x) >> 1
+    return x
+
+# A quotient with one rounding. The last bit of q says that more follows.
+def _divide(a, b):
+    low = -9223372036854775807 - 1
+    if a == low or b == low: return float(a) * (1.0 / float(b))
+    x = a if a > 0 else -a
+    y = b if b > 0 else -b
+    q = x // y
+    r = x % y
+    scale = 1.0
+    if a == 0: return 0.0 / float(b)
+    while q < 1152921504606846976:
+        q = q + q
+        scale = scale * 0.5
+        if r >= y - r:
+            r = r - (y - r)
+            q = q + 1
+        else: r = r + r
+    if r > 0: q = q | 1
+    v = float(q) * scale
+    if (a < 0) != (b < 0): return -v
+    return v
+
+def _power(x, n, m):
+    r = 1 % m
+    while n > 0:
+        if n & 1: r = r * x % m
+        x = x * x % m
+        n = n >> 1
+    if r < 0: r = r + m
+    return r
+
+def _gcd(a, b):
+    while b != 0:
+        t = a % b
+        a = b
+        b = t
+    return a
+
+def _heap_pop(h):
+    n = len(h) - 1
+    if n > 0:
+        h[0] = h[n]
+        _setlen(h, n)
+        _heap_down(h, 0)
+    _setlen(h, n)
+
+def _bisect(xs, x, right):
+    a = 0
+    b = len(xs)
+    while a < b:
+        m = (a + b) >> 1
+        if right: go = not x < xs[m]
+        else: go = xs[m] < x
+        if go: a = m + 1
+        else: b = m
+    return a
+
+def _merge_dict(a, b):
+    for k, v in b.items(): _vals(a)[_slot(a, k)] = v
+
+# Room in front of the first element makes the next ones cheap.
+def _push_front(xs, i, x):
+    _unshift(xs)
+    xs[0] = x
+
+def _rotate(xs, k):
+    n = len(xs)
+    if n < 2: return
+    k = k % n
+    if k < 0: k += n
+    if k == 0: return
+    old = xs[0:n]
+    i = 0
+    while i < n:
+        j = i + k
+        if j >= n: j -= n
+        xs[j] = old[i]
+        i += 1
+
+def _hash_row(xs):
+    h = len(xs)
+    for x in xs: h = h * -7046029254386353131 + _hash(x)
+    return (h ^ (h >> 29)) & 9223372036854775807
+
+def _repr_row(xs):
+    if len(xs) == 1: return _repr_list(xs, "(", ",)")
+    return _repr_list(xs, "(", ")")
+
+def _repr_set(xs):
+    if len(xs) == 0: return "set()"
+    return _repr_list(xs, "{", "}")
+
+# Integers of 128 bits, as an unsigned low and a signed high half.
+def _wide_minus(low, high):
+    high = -1 - high
+    if low == 0: high += 1
+    return _bits(0) - low, high
+
+def _high(a, b):
+    mask = 4294967295
+    low = a & mask
+    a = a >> 32
+    c = b & mask
+    b = b >> 32
+    t = a * c + ((low * c) >> 32)
+    u = low * b + (t & mask)
+    return a * b + (t >> 32) + (u >> 32)
+
+def _wide_times(a, x, b, y):
+    minus = (x < 0) != (y < 0)
+    if x < 0: a, x = _wide_minus(a, x)
+    if y < 0: b, y = _wide_minus(b, y)
+    none = _bits(0)
+    if x < 0 or y < 0 or x != 0 and y != 0: return False, none, 0
+    if _high(_bits(x), b) != 0 or _high(_bits(y), a) != 0: return False, none, 0
+    more = _signed(_bits(x) * b + _bits(y) * a)
+    high = _signed(_high(a, b))
+    if more < 0 or high < 0 or high + more < 0: return False, none, 0
+    low = a * b
+    high = high + more
+    if minus: low, high = _wide_minus(low, high)
+    return True, low, high
+
+def _wide_divide(a, x, b, y):
+    minus = x < 0
+    other = y < 0
+    if minus: a, x = _wide_minus(a, x)
+    if other: b, y = _wide_minus(b, y)
+    u = _bits(x)
+    v = _bits(y)
+    q = _bits(0)
+    p = _bits(0)
+    r = _bits(0)
+    s = _bits(0)
+    if u == 0 and v == 0:
+        q = a // b
+        r = a % b
+    elif v == 0 and b >> 32 == 0:
+        p = u // b
+        t = ((u % b) << 32) | (a >> 32)
+        q = (t // b) << 32
+        t = ((t % b) << 32) | (a & 4294967295)
+        q = q | (t // b)
+        r = t % b
+    else:
+        for i in range(128):
+            s = (s << 1) | (r >> 63)
+            r = (r << 1) | (u >> 63)
+            u = (u << 1) | (a >> 63)
+            a = a << 1
+            p = (p << 1) | (q >> 63)
+            q = q << 1
+            if s > v or s == v and r >= b:
+                if r < b: s = s - 1
+                r = r - b
+                s = s - v
+                q = q | 1
+    low = q
+    high = _signed(p)
+    rest = r
+    top = _signed(s)
+    if minus != other:
+        if r != 0 or s != 0:
+            low = low + 1
+            if low == 0: high += 1
+            rest = b - r
+            top = _signed(v - s)
+            if b < r: top -= 1
+        low, high = _wide_minus(low, high)
+    if other: rest, top = _wide_minus(rest, top)
+    return low, high, rest, top
+
+def _wide_left(a, x, k):
+    none = _bits(0)
+    sign = x >> 63
+    if k == 0 or a == 0 and x == 0: return True, a, x
+    if k < 64:
+        high = _signed((_bits(x) << k) | (a >> (64 - k)))
+        return high >> k == x, a << k, high
+    if k > 127 or x != _signed(a) >> 63: return False, none, 0
+    high = _signed(a << (k - 64))
+    return high >> (k - 64) == _signed(a), none, high
+
+def _wide_right(a, x, k):
+    sign = x >> 63
+    if k == 0: return a, x
+    if k < 64: return (a >> k) | (_bits(x) << (64 - k)), x >> k
+    if k > 127: return _bits(sign), sign
+    return _bits(x >> (k - 64)), sign
+
+def _wide_power(a, x, n):
+    low = _bits(1)
+    high = 0
+    while True:
+        if n & 1:
+            ok, low, high = _wide_times(low, high, a, x)
+            if not ok: return False, low, high
+        n = n >> 1
+        if n == 0: return True, low, high
+        ok, a, x = _wide_times(a, x, a, x)
+        if not ok: return False, a, x
+
+def _wide_length(a, x):
+    if x < 0: a, x = _wide_minus(a, x)
+    n = 0
+    if x != 0:
+        n = 64
+        a = _bits(x)
+    while a != 0:
+        a = a >> 1
+        n += 1
+    return n
+
+def _wide_float(a, x):
+    minus = x < 0
+    if minus: a, x = _wide_minus(a, x)
+    u = _bits(x)
+    scale = 1.0
+    while u != 0:
+        # The last bit says that more follows, so the result is rounded once.
+        a = (a >> 1) | (a & 1) | (u << 63)
+        u = u >> 1
+        scale = scale * 2.0
+    v = float(a) * scale
+    if minus: return -v
+    return v
+
+def _wide_text(a, x):
+    minus = x < 0
+    if minus: a, x = _wide_minus(a, x)
+    if x < 0: return "-170141183460469231731687303715884105728"
+    p = _alloc(48)
+    i = 48
+    while x != 0:
+        a, x, r, top = _wide_divide(a, x, _bits(1000000000), 0)
+        d = _signed(r)
+        for k in range(9):
+            i -= 1
+            _setbyte(p + i, 48 + d % 10)
+            d = d // 10
+    while True:
+        i -= 1
+        _setbyte(p + i, 48 + _signed(a % 10))
+        a = a // 10
+        if a == 0: break
+    if minus:
+        i -= 1
+        _setbyte(p + i, 45)
+    return _text(p + i, 48 - i)
+
+def _parse_wide(s):
+    code, v = _parse_int(s, 10)
+    a = _bits(v)
+    x = v >> 63
+    if code != 2: return code, a, x
+    a = _bits(0)
+    x = 0
+    for i in range(len(s)):
+        c = _at(s, i)
+        if _digit(c):
+            if x > 922337203685477580: return 2, a, x
+            x = x * 10 + _signed(_high(a, _bits(10)))
+            a = a * 10
+            d = a + (c - 48)
+            if d < a: x += 1
+            a = d
+    if _at(_strip(s, True, True), 0) == 45: a, x = _wide_minus(a, x)
+    return 0, a, x
+
+# Shewchuk: the parts never lose a bit, so only the result is rounded.
+def _exact_sum(xs):
+    ps = [0.0]
+    total = 0.0
+    for x in xs:
+        total = total + x
+        n = 0
+        i = 0
+        while i < len(ps):
+            y = ps[i]
+            if (x if x > 0.0 else -x) < (y if y > 0.0 else -y): x, y = y, x
+            high = x + y
+            low = y - (high - x)
+            if low != 0.0:
+                ps[n] = low
+                n += 1
+            x = high
+            i += 1
+        _setlen(ps, n)
+        ps.append(x)
+    if not (total - total == 0.0): return total
+    n = len(ps) - 1
+    high = ps[n]
+    low = 0.0
+    while n > 0 and low == 0.0:
+        n -= 1
+        x = high
+        y = ps[n]
+        high = x + y
+        low = y - (high - x)
+    if n > 0 and (low < 0.0 and ps[n - 1] < 0.0 or low > 0.0 and ps[n - 1] > 0.0):
+        y = low * 2.0
+        x = high + y
+        if x - high == y: return x
+    return high

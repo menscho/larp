@@ -83,6 +83,8 @@ pub enum Un {
     Ctz,
     Abs,
     Sqrt,
+    /// The same bits in a register of the other kind. The type is the new one.
+    Bits,
 }
 
 /// Services outside the register machine. Addresses are arena offsets in the
@@ -382,19 +384,18 @@ impl Module {
     pub fn arena(&self) -> u64 {
         self.areas.last().map_or(0, Area::end)
     }
+    fn calls(&self, any: impl Fn(Host) -> bool) -> bool {
+        let mut ops = self.funcs.iter().flat_map(|f| f.ops.iter());
+        ops.any(|op| matches!(op, Op::Host { h, .. } if any(*h)))
+    }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {
         use Host::{Digits, Line, Read, Word};
-        let mut ops = self.funcs.iter().flat_map(|f| f.ops.iter());
-        ops.any(|op| {
-            matches!(
-                op,
-                Op::Host {
-                    h: Read | Digits(_) | Line | Word,
-                    ..
-                }
-            )
-        })
+        self.calls(|h| matches!(h, Read | Digits(_) | Line | Word))
+    }
+    /// Whether any function reads the arguments.
+    pub fn takes(&self) -> bool {
+        self.calls(|h| matches!(h, Host::Arg | Host::ArgCount))
     }
 }
 
@@ -536,6 +537,7 @@ pub fn un(op: Un, ty: Ty, a: u64) -> u64 {
     let bits = u32::from(ty.bits());
     let raw = if bits == 64 { a } else { a & ((1 << bits) - 1) };
     match (op, ty) {
+        (Un::Bits, _) => a,
         (Un::Neg, Ty::F(64)) => a ^ 1 << 63,
         (Un::Neg, Ty::F(_)) => a ^ 1 << 31,
         (Un::Neg, _) => extend(ty, a.wrapping_neg()),

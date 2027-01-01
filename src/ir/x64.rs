@@ -939,6 +939,17 @@ impl Gen<'_> {
     #[inline(never)]
     fn un(&mut self, op: Un, ty: Ty, d: Reg, a: Src) {
         let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
+        if op == Un::Bits {
+            let l = self.src(a);
+            if ty.float() {
+                let t = self.float_out(d);
+                self.load_float(0xf2, t, l);
+                return self.float_done(0xf2, d, t);
+            }
+            let t = self.out(d);
+            self.load(t, l);
+            return self.done(d, t);
+        }
         if let Ty::F(n) = ty {
             let f = if n == 64 { 0xf2 } else { 0xf3 };
             let x = self.float(f, a, 0);

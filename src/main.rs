@@ -13,6 +13,7 @@ mod macho;
 mod memory;
 mod modules;
 mod observe;
+mod plain;
 mod program;
 mod records;
 mod storage;
@@ -381,6 +382,10 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
             print!("{}", include_str!("../docs/card.md"));
             return Ok(0);
         }
+        "doc" if opt.file == "prefix" => {
+            print!("{}", include_str!("../docs/prefix.md"));
+            return Ok(0);
+        }
         "doc" => {
             println!("{}", advisor::doc(&opt.file)?);
             return Ok(0);
@@ -398,6 +403,18 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
             return Ok(0);
         }
         _ => {}
+    }
+    if plain::is(src) {
+        if !matches!(opt.cmd.as_str(), "check" | "eval" | "run" | "build") {
+            let text = format!("{} needs a program in the prefix form", opt.cmd);
+            return Err(failure("E_PLAIN", text));
+        }
+        let p = program::plain(src)?;
+        return if opt.cmd == "eval" {
+            evaluate(p, &opt.args)
+        } else {
+            finish(opt, p, program::Goal::Build)
+        };
     }
     let nodes = syntax::parse(src)?;
     if opt.cmd == "diff" {
@@ -437,6 +454,11 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     if opt.cmd == "eval" {
         return evaluate(p, &opt.args);
     }
+    finish(opt, p, goal)
+}
+
+/// Report, build or run a checked program.
+fn finish(opt: &Options, p: program::Program, goal: program::Goal) -> Result<i32> {
     #[cfg(all(windows, larp_jit))]
     if opt.target == "host"
         && let Some(Ok(m)) = &p.module
@@ -600,7 +622,9 @@ pub fn run() -> i32 {
         file.clone_from(&opt.file);
         if !file.is_empty() && opt.cmd != "doc" {
             src = read_source(&file)?;
-            sources = modules::expand(&file, &mut src)?;
+            if !plain::is(&src) {
+                sources = modules::expand(&file, &mut src)?;
+            }
         }
         execute(&opt, &src)
     });

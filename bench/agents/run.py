@@ -23,6 +23,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
 from race import BLOOD, ZIG_PEER, blood_env, rust_env  # noqa: E402
+from heldout import HELDOUT  # noqa: E402
 from tasks import TASKS  # noqa: E402
 
 GUIDE = Path.home() / ".claude/skills/blood/SKILL.md"
@@ -92,10 +93,22 @@ class Blood:
         return p.returncode == 0, p.stdout + p.stderr, exe
 
 
-def languages(names, old):
-    make = {"larp": lambda: Larp(ROOT / "larp.exe", (ROOT / "docs/card.md").read_text(encoding="utf-8")),
+class Python:
+    """No rival, but the floor: a language that needs no card and no types."""
+    name, block = "Python", "python"
+    card = "Python 3, standard library only, one file."
+
+    def build(self, folder, source):
+        file = folder / "main.py"
+        file.write_text(source, encoding="utf-8")
+        p = sp.run([sys.executable, "-m", "py_compile", file], capture_output=True, timeout=60)
+        return p.returncode == 0, p.stderr, [sys.executable, "-X", "utf8", file]
+
+
+def languages(names, old, card):
+    make = {"larp": lambda: Larp(ROOT / "larp.exe", card.read_text(encoding="utf-8")),
             "larp05": lambda: Larp(old, sp.check_output([old, "spec"], text=True, encoding="utf-8")),
-            "rust": Rust, "zig": Zig, "blood": Blood}
+            "rust": Rust, "zig": Zig, "blood": Blood, "python": Python}
     return {n: make[n]() for n in names}
 
 
@@ -103,7 +116,7 @@ def trial(exe, data, want):
     """None if the program behaves like the model, else a short complaint."""
     for wait in (.1, .4, 2, 0):
         try:
-            p = sp.run([exe], input=data, capture_output=True, timeout=10)
+            p = sp.run(exe if isinstance(exe, list) else [exe], input=data, capture_output=True, timeout=10)
             break
         except sp.TimeoutExpired:
             return "no result within 10 seconds"
@@ -134,7 +147,8 @@ class Model:
                 if not r["is_error"]:
                     u = r["usage"]
                     tokens = {"input": u["input_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"],
-                              "output": u["output_tokens"]}
+                              "output": u["output_tokens"],
+                              "thinking": u.get("output_tokens_details", {}).get("thinking_tokens", 0)}
                     return r["result"], tokens, r["total_cost_usd"], next(iter(r["modelUsage"]))
             except (ValueError, KeyError):
                 pass
@@ -163,7 +177,7 @@ def solve(model, lang, task, folder, repairs):
         ask = f"Task:\n{brief}\n\nExamples:\n" + "\n".join(example(e, oracle) for e in examples)
         if stage:
             ask = f"This program works:\n```\n{source}\n```\n\n{ask}"
-        row = {"task": task.name, "kind": task.kind, "stage": stage, "input": 0, "output": 0, "usd": 0.0,
+        row = {"task": task.name, "kind": task.kind, "stage": stage, "input": 0, "output": 0, "thinking": 0, "usd": 0.0,
                "attempts": 0, "first_builds": False, "first_correct": False, "accepted": False, "log": []}
         prompt = ask
         for attempt in range(repairs + 1):
@@ -208,20 +222,27 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--model", default="haiku")
     cli.add_argument("--langs", nargs="+", default=["larp", "rust", "zig", "blood"],
-                     choices=["larp", "larp05", "rust", "zig", "blood"])
-    cli.add_argument("--tasks", nargs="+", choices=[t.name for t in TASKS], default=[t.name for t in TASKS])
+                     choices=["larp", "larp05", "rust", "zig", "blood", "python"])
+    cli.add_argument("--heldout", action="store_true", help="the tasks that nobody tunes for")
+    cli.add_argument("--tasks", nargs="+", help="names, default all")
     cli.add_argument("--samples", type=int, default=1)
     cli.add_argument("--repairs", type=int, default=4)
     cli.add_argument("--jobs", type=int, default=6)
     cli.add_argument("--old", type=Path, help="compiler for larp05")
+    cli.add_argument("--card", type=Path, default=ROOT / "docs/card.md", help="what the model reads about Larp")
     cli.add_argument("--output", type=Path, required=True)
     opt = cli.parse_args()
-    langs = languages(opt.langs, opt.old)
+    langs = languages(opt.langs, opt.old, opt.card)
+    tasks = [t for t in (HELDOUT if opt.heldout else TASKS) if not opt.tasks or t.name in opt.tasks]
+    if opt.tasks and len(tasks) != len(opt.tasks):
+        cli.error("unknown task")
     lock, rows = threading.Lock(), []
     with tempfile.TemporaryDirectory() as work:
         empty = Path(work) / "model"
         empty.mkdir()
         model = Model(opt.model, empty)
+        # What the command itself adds to every request, whatever the language.
+        _, probe, usd, _ = model.ask("x", "x")
 
         def one(job):
             n, name, task = job
@@ -236,24 +257,28 @@ def main():
                     rows.append({"lang": name, "sample": n, **r})
                     print(name, task.name, r["stage"], r.get("error") or
                           f"accepted={r['accepted']} attempts={r['attempts']} in={r['input']} out={r['output']}", flush=True)
-        jobs = [(n, name, task) for n in range(opt.samples) for task in TASKS if task.name in opt.tasks for name in langs]
+        jobs = [(n, name, task) for n in range(opt.samples) for task in tasks for name in langs]
         with ThreadPoolExecutor(opt.jobs) as pool:
             list(pool.map(one, jobs))
     table = {}
     for name in langs:
         mine = [r for r in rows if r["lang"] == name and "error" not in r]
-        stages = sum(1 + bool(t.then) for t in TASKS if t.name in opt.tasks) * opt.samples
+        stages = sum(1 + bool(t.then) for t in tasks) * opt.samples
         done = sum(r["accepted"] for r in mine)
         total = sum(r["input"] + r["output"] for r in mine)
         table[name] = {"stages": stages, "accepted": done, "first_correct": sum(r["first_correct"] for r in mine),
                        "first_builds": sum(r["first_builds"] for r in mine), "attempts": sum(r["attempts"] for r in mine),
                        "input_tokens": sum(r["input"] for r in mine), "output_tokens": sum(r["output"] for r in mine),
+                       "thinking_tokens": sum(r["thinking"] for r in mine),
                        "tokens_per_accepted": round(total / done) if done else None,
+                       "without_harness": round((total - probe["input"] * sum(r["attempts"] for r in mine)) / done)
+                       if done else None,
                        "usd": round(sum(r["usd"] for r in mine), 4),
                        "errors": sum(r["lang"] == name and "error" in r for r in rows)}
         print(name, json.dumps(table[name]))
     opt.output.write_text(json.dumps({"model": opt.model, "date": time.strftime("%Y-%m-%d"), "samples": opt.samples,
-                                      "repairs": opt.repairs, "summary": table, "runs": rows}, indent=1) + "\n",
+                                      "repairs": opt.repairs, "heldout": opt.heldout, "harness": probe["input"],
+                                      "probe_usd": usd, "summary": table, "runs": rows}, indent=1) + "\n",
                           encoding="utf-8")
 
 

@@ -12,6 +12,8 @@ use crate::{
     syntax::{Form, Node},
 };
 
+pub mod plain;
+
 pub struct Unsupported {
     pub op: String,
     pub at: u32,
@@ -131,7 +133,6 @@ pub struct Builder<'a> {
     frame: Option<Reg>,
     framed: bool,
     frames: Vec<(usize, u32, u64)>,
-    /// Recursive functions that a thread enters at the first level.
     /// Functions that the program does not name, behind all others.
     outlined: Vec<Func>,
     level: Src,
@@ -253,7 +254,7 @@ impl<'a> Builder<'a> {
         self.labels[l as usize] = self.ops.len() as u32;
     }
     fn trap(&mut self, code: &str, at: u32) -> u32 {
-        let text = match self.functions[self.index].module {
+        let text = match self.functions.get(self.index).and_then(|f| f.module) {
             Some(m) => format!("{code}@{m}:{at}"),
             None => format!("{code}@{at}"),
         };

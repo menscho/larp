@@ -1235,13 +1235,22 @@ class Machine:
             raise Return(f(e))
         return "void", go
 
-    def do_and(self, a, want, s, at):
+    def until(self, stop, a, s):
         fs = [self.typed(x, "bool", s) for x in a]
-        return "bool", lambda e: all(f(e) for f in fs)
+
+        # Not any(...): CPython limits recursion through its own C code.
+        def go(e):
+            for f in fs:
+                if f(e) == stop:
+                    return stop
+            return not stop
+        return go
+
+    def do_and(self, a, want, s, at):
+        return "bool", self.until(False, a, s)
 
     def do_or(self, a, want, s, at):
-        fs = [self.typed(x, "bool", s) for x in a]
-        return "bool", lambda e: any(f(e) for f in fs)
+        return "bool", self.until(True, a, s)
 
     def do_not(self, a, want, s, at):
         f = self.typed(a[0], "bool", s)
