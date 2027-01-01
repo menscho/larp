@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use crate::json::{self, Value, json};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Span {
@@ -109,7 +109,7 @@ impl<'src> Node<'src> {
     pub fn compact(&self, out: &mut String) {
         match &self.form {
             Form::Atom(s) => out.push_str(s),
-            Form::Text(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+            Form::Text(s) => json::quote(s, out),
             Form::List(items) => {
                 out.push('(');
                 for (i, n) in items.iter().enumerate() {
@@ -248,8 +248,9 @@ impl<'s> Parser<'s> {
                     }
                 }
                 Form::Text(
-                    serde_json::from_str(&self.src[start..self.pos])
-                        .map_err(|e| here.err("E_STRING", e.to_string()))?,
+                    json::string(&self.src[start..self.pos])
+                        .map_err(|e| here.err("E_STRING", e.to_string()))?
+                        .into(),
                 )
             }
             Some(b'\'') => {

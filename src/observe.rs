@@ -2,11 +2,11 @@
 //! whether an edit changed it. Agreement on samples is never a proof.
 use crate::{
     ir::{self, Func, Module, Op, Src, eval},
+    json::{Map, Value, json},
     program::{self, Goal, Program},
     syntax::{Node, Result},
     types::{Ty, effects},
 };
-use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const CASES: usize = 512;

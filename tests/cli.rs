@@ -1211,3 +1211,69 @@ fn the_compiler_needs_only_system_libraries() {
         assert!(!found, "larp.exe asks for {name}");
     }
 }
+/// The request id comes back unchanged, so it shows what the own JSON code
+/// reads and writes. serde_json is the independent opinion.
+#[test]
+fn json_agrees_with_an_independent_reader() {
+    let good = [
+        r#"null"#,
+        r#"[true,false,0,-0,-1,18446744073709551615,-9223372036854775808]"#,
+        r#"[18446744073709551616,1.5,-2.25e3,1E5,0.1]"#,
+        r#""\"\\\/\b\f\n\r\t\u0000\u001f\u007f \u00e4\u20ac\ud83d\ude00 ä€😀""#,
+        "{\"b\" : [ ] ,\t\"a\":{ },\"b\":{\"z\":1,\"y\":[[],[{}]]}}",
+        r#"{"":"","ä":1,"Z":2,"a":3}"#,
+    ];
+    let bad = [
+        "",
+        "nul",
+        "01",
+        "1.",
+        ".5",
+        "+1",
+        "1e",
+        "-",
+        "[1,]",
+        "[1 2]",
+        "{\"a\":1,}",
+        "{\"a\" 1}",
+        "{a:1}",
+        "\"a",
+        "\"\\x\"",
+        "\"\\u12g4\"",
+        "\"\\ud800\"",
+        "\"\\ud800\\u0041\"",
+        "\"\\udc00\"",
+        "\"\t\"",
+        "{} {}",
+        "\"\\",
+        "[",
+    ];
+    let mut lines = String::new();
+    for id in good.iter().chain(&bad) {
+        lines += &format!("{{\"op\":\"close\",\"id\":{id}}}\n");
+    }
+    let deep = |n: usize| "[".repeat(n) + &"]".repeat(n);
+    lines += &format!(
+        "{{\"op\":\"close\",\"id\":{}}}\n{}\n",
+        deep(90),
+        deep(50_000)
+    );
+    let o = invoke(&["serve"], lines.as_bytes());
+    let replies = String::from_utf8(o.stdout).unwrap();
+    let replies: Vec<&str> = replies.lines().collect();
+    assert_eq!(replies.len(), good.len() + bad.len() + 2);
+    for (text, reply) in good.iter().zip(&replies) {
+        let want: Value = serde_json::from_str(text).unwrap();
+        let got: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(got["id"], want, "{reply}");
+        assert_eq!(got["ok"], true);
+    }
+    for (text, reply) in bad.iter().zip(&replies[good.len()..]) {
+        assert!(serde_json::from_str::<Value>(text).is_err(), "{text}");
+        let got: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(got["diagnostics"][0]["code"], "E_REQUEST", "{text}");
+    }
+    let n = replies.len();
+    assert!(replies[n - 2].contains(&deep(90)));
+    assert!(replies[n - 1].contains("E_REQUEST"));
+}

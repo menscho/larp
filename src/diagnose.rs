@@ -1,11 +1,11 @@
 //! Turn a checker error into advice: usage, a likely name, a verified repair.
 use crate::{
-    advisor::SPEC,
+    advisor::spec,
+    json::{Value, json},
     program,
     syntax::{self, Error, Form, Node},
     types::*,
 };
-use serde_json::{Value, json};
 
 /// Common names from other languages and what they are called here.
 const ALIASES: &[(&str, &str)] = &[
@@ -141,10 +141,6 @@ fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str
     found.filter(|c| *c != name)
 }
 
-fn spec() -> Value {
-    serde_json::from_str(SPEC).unwrap()
-}
-
 /// The innermost form around a position, with an operator name.
 fn around<'a>(nodes: &'a [Node<'a>], start: u32, end: u32) -> Option<&'a Node<'a>> {
     for n in nodes {
@@ -233,7 +229,7 @@ fn similar(nodes: &[Node], e: &Error, name: &str) -> Option<String> {
         }
         let alias = ALIASES.iter().find(|a| a.0 == name).map(|a| a.1);
         let spec = spec();
-        let forms = spec["forms"].as_object()?.keys().map(String::as_str);
+        let forms = spec["forms"].as_object()?.keys();
         let types = [
             "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
         ];

@@ -9,6 +9,7 @@ mod diagnose;
 mod direct;
 mod driver;
 mod ir;
+mod json;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod link;
 mod lower;
@@ -24,7 +25,7 @@ mod syntax;
 mod temp;
 mod types;
 
-use serde_json::{Value, json};
+use crate::json::{Map, Value, json};
 use std::{
     env, fs,
     io::{self, Read},
@@ -308,7 +309,7 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
         let text = format!("{} does not compile: {} {}", opt.other, e.code, e.message);
         failure("E_DIFF", text)
     })?;
-    let list = found.as_object().into_iter().flatten();
+    let list = found.as_object().into_iter().flat_map(Map::iter);
     let changed = list.clone().any(|(_, r)| r.get("old").is_some());
     if opt.json {
         report(opt, json!({"functions":found}), "");
@@ -472,7 +473,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         if opt.json {
             report(opt, r, "");
         } else {
-            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            println!("{}", r.pretty());
         }
         return Ok(0);
     }
@@ -554,7 +555,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         data["target"] = json!(opt.target);
         data["backend"] = json!(backend);
         data["up_to_date"] = json!(reused);
-        data["output"] = json!(dest);
+        data["output"] = json!(dest.to_string_lossy());
         data["binary_bytes"] = json!(bytes);
         let status = if reused { "up to date  " } else { "" };
         report(
