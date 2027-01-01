@@ -1,0 +1,18 @@
+; Iterative depth-first enumeration of non-attacking placements.
+(buf columns u64 13) (buf left u64 13) (buf right u64 13) (buf open u64 13)
+(let mask 8191) (put open 0 mask)
+(var row 0) (var solutions 0)
+(while true
+  (let free (get open row))
+  (if (== free 0)
+    (do (if (== row 0) (break)) (-= row 1) (continue)))
+  (let bit (& free (- 0 free)))
+  (put open row (^ free bit))
+  (if (== row 12) (do (+= solutions 1) (continue)))
+  (let c (| (get columns row) bit))
+  (let l (<< (| (get left row) bit) 1))
+  (let r (>> (| (get right row) bit) 1))
+  (+= row 1)
+  (put columns row c) (put left row l) (put right row r)
+  (put open row (& mask (^ mask (| c (| l r))))))
+(print solutions)

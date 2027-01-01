@@ -1,0 +1,9 @@
+; Encoded size of byte runs with a one-byte length and one-byte symbol.
+(var size 0) (var prev (u8 0)) (var n 0)
+(for block (chunks)
+  (for v block
+    (if (or (!= v prev) (== n 255))
+      (do (if (> n 0) (+= size 2)) (set n 0) (set prev v)))
+    (+= n 1)))
+(if (> n 0) (+= size 2))
+(print size)

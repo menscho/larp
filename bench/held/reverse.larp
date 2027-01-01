@@ -1,0 +1,7 @@
+; Reverse ASCII lines and compute a rolling checksum of the result.
+(buf out u8 256) (var hash 0)
+(for line (lines 256)
+  (let n (len line))
+  (for i 0 n (put out i (get line (- (- n 1) i))))
+  (for v (slice out 0 n) (set hash (+ (* hash 31) (u64 v)))))
+(print hash)

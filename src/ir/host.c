@@ -249,7 +249,79 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
 }
 #endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
+<<<<<<< HEAD
 #if defined(__x86_64__) && !defined(L_MAC_X64)
+=======
+#ifndef L_WASI
+static inline __attribute__((always_inline))
+uint64_t popcounts(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < n; ++i)
+        total += (unsigned)__builtin_popcountll(a[i] ^ (b ? b[i] : 0));
+    return total;
+}
+L_HOST_AVX2 static uint64_t popcounts256(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    return popcounts(a,b,n);
+}
+uint64_t host_popcounts(const uint64_t *a, const uint64_t *b, uint64_t n, uint64_t lag) {
+    return avx2() ? popcounts256(a+lag,b,n-lag) : popcounts(a+lag,b,n-lag);
+}
+
+/* One view, naturally aligned. Find compares a block before visiting
+   the tail. A floating sum starts at the caller's value and stays ordered. */
+#define LANES(name, T, Sum) \
+uint64_t name(T *p, uint64_t n, uint64_t bits, uint64_t mode) { \
+    T key; \
+    __builtin_memcpy(&key,&bits,sizeof(key)); \
+    uint64_t count = 0, i = 0; \
+    switch (mode) { \
+    case 0: for (; i < n; ++i) p[i] = key; break; \
+    case 1: for (; i < n; ++i) p[i] += key; break; \
+    case 2: for (; i < n; ++i) p[i] -= key; break; \
+    case 3: for (; i < n; ++i) p[i] *= key; break; \
+    case 4: for (; i < n; ++i) count += p[i] == key; break; \
+    case 5: \
+        for (; i+16/sizeof(T) <= n; i += 16/sizeof(T)) { \
+            T v __attribute__((vector_size(16))); \
+            __builtin_memcpy(&v,p+i,16); \
+            unsigned hits = (unsigned)__builtin_ia32_pmovmskb128((l_bytes)(v == key)); \
+            if (hits) return i + (unsigned)__builtin_ctz(hits)/sizeof(T); \
+        } \
+        while (i < n && p[i] != key) ++i; \
+        return i; \
+    case 6: { \
+        Sum sum; \
+        __builtin_memcpy(&sum,&bits,8); \
+        for (; i < n; ++i) sum += p[i]; \
+        __builtin_memcpy(&count,&sum,8); \
+        break; \
+    } \
+    } \
+    return count; \
+}
+LANES(host_u32, uint32_t, uint64_t)
+LANES(host_u64, uint64_t, uint64_t)
+LANES(host_f32, float, double)
+LANES(host_f64, double, double)
+#undef LANES
+
+uint64_t host_compare8(const uint8_t *p, uint64_t n, uint64_t key, uint64_t mode) {
+    if (mode == 4) return n - l_count_u8(p,n,(uint8_t)key);
+    key += mode & 1;
+    if (key == 256) return mode & 2 ? 0 : n;
+    typedef unsigned char bytes __attribute__((vector_size(16)));
+    l_lanes acc = {0};
+    uint64_t i = 0;
+    for (; i+16 <= n; i += 16) {
+        bytes v = (bytes)l_load(p+i);
+        acc += (l_lanes)L_SAD((l_bytes)(v < (uint8_t)key), (l_bytes){0});
+    }
+    uint64_t count = l_horizontal(acc) / 255;
+    for (; i < n; ++i) count += p[i] < key;
+    return mode & 2 ? n-count : count;
+}
+
+>>>>>>> origin/w/vector
 /* The low five index bits repeat every vector. At most 2*31*255
    per pair, so the signed saturating add is exact. */
 L_HOST_AVX2 static uint64_t weighted256(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {
