@@ -61,6 +61,30 @@ fn rejects(src: &str, code: &str) {
     assert_eq!(v["diagnostics"][0]["code"], code, "{src} {v}");
 }
 
+/// An explicit choice of the generator must run it. Tests rely on that.
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn only_automatic_builds_store_a_known_result() {
+    let p = Program::new("(print 42)");
+    let dir = tempfile::tempdir().unwrap();
+    let build = |backend| {
+        let exe = dir.path().join(format!("{backend}.exe"));
+        let args = [
+            "build",
+            p.0.path().to_str().unwrap(),
+            "--backend",
+            backend,
+            "-o",
+            exe.to_str().unwrap(),
+        ];
+        assert!(larp(&args, b"").status.success());
+        std::fs::read(exe).unwrap()
+    };
+    let known = build("direct");
+    assert_eq!(known, build("auto"));
+    assert_ne!(known, build("fast"));
+}
+
 #[test]
 fn literals_round_once_and_reject_signed_hex() {
     prints(

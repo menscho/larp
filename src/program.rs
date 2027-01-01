@@ -16,6 +16,7 @@ pub struct Program {
     pub ui: bool,
     pub features: u32,
     pub gui: bool,
+    pub buffered: bool,
     pub has_main: bool,
     pub constant: Option<(Vec<u8>, i32)>,
     /// What keeps this program from the C route, if anything.
@@ -521,6 +522,7 @@ pub fn compile_inner(
         copies += bodies[i].copies_removed;
         checks += bodies[i].checks_removed;
         repeat |= bodies[i].repeat_output
+            || state[i].group != 0 && state[i].effects & OUTPUT != 0
             || bodies[i]
                 .calls
                 .iter()
@@ -667,6 +669,7 @@ pub fn compile_inner(
             crypto,
             ui,
             gui,
+            buffered: out_bytes != 0,
             has_main,
             constant,
             modern,
@@ -823,6 +826,7 @@ pub fn compile_inner(
         crypto,
         ui,
         gui,
+        buffered: out_bytes != 0,
         features,
         has_main,
         constant,

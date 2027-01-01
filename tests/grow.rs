@@ -460,6 +460,13 @@ fn a_condition_sorts_anything_and_keeps_ties() {
         "pear fig pea apple pear",
         "apple\nfig\npea\npear\n",
     );
+    // The struct ends with padding that nobody writes.
+    prints(
+        "(struct P (a u32) (b u8)) (list ps P) (for i 0 2 (push ps (new P (- 9 (u32 i)) (u8 i))))
+         (sort ps x y (< (field x a) (field y a))) (for p ps (print (field p a) (field p b)))",
+        "",
+        "81\n90\n",
+    );
     rejects("(buf b u8 3) (sort b x y (do (break) true))", "E_LOOP");
     rejects(&format!("{KINDS}(sort ns)"), "E_TYPE");
 }

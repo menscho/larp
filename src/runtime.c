@@ -139,16 +139,17 @@ static void l_flush(void) {
 #define l_flush() ((void)0)
 #endif
 #ifdef L_MAX_OUTPUT
-static uint64_t l_remaining=L_MAX_OUTPUT;
+/* Bias the count so the unlimited runtime starts in zero-filled storage. */
+static uint64_t l_spent=UINT64_MAX-L_MAX_OUTPUT;
 #endif
 /* Write one piece of a longer line. Only l_write shows it on a console. */
 static void l_put(int fd, const void *buf, uint64_t len) {
     if (fd!=1) {l_flush(); l_raw(fd,buf,len); return;}
 #ifdef L_MAX_OUTPUT
-    if (len>l_remaining) {
+    if (len>~l_spent) {
         l_flush(); l_raw(2,"R_OUTPUT\n",9); l_exit(101);
     }
-    l_remaining-=len;
+    l_spent+=len;
 #endif
 #ifdef L_BUFFER
     if (!l_redirected) {
@@ -177,6 +178,9 @@ static void l_write(int fd, const void *buf, uint64_t len) {
     if (l_redirected<0) l_flush();
 #endif
 }
+#ifdef L_HOST_IO
+#include "ir/io.h"
+#endif
 #define L_TRAP(msg) do { l_write(2, msg "\n", sizeof(msg)); l_exit(101); } while (0)
 
 static uint64_t l_read(uint8_t *buf, uint64_t len) {

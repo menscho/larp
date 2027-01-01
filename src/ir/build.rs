@@ -202,7 +202,11 @@ pub fn build<'a>(
         let f = b.first(j);
         b.m.funcs.push(f);
     }
-    if goal != Goal::Probe {
+    if goal == Goal::Build
+        && let [main] = roots
+    {
+        b.m.entry = *main as u32;
+    } else if goal != Goal::Probe {
         b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
     }
     b.settle()?;

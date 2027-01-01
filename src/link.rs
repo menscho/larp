@@ -65,6 +65,54 @@ impl<'a> Section<'a> {
 }
 
 impl<'a> Object<'a> {
+    /// Resolve the host's I/O calls before marking reachable sections.
+    pub fn io(&mut self, buffered: bool) {
+        // Short runtime functions have no alignment requirement on x64.
+        // Leave the loop alignment of the larger kernels intact.
+        for section in &mut self.sections {
+            if section.flags & CODE != 0 && section.size < 192 {
+                section.align = 1;
+            }
+        }
+        for s in &mut self.symbols {
+            s.name = match (s.name, buffered) {
+                ("io_flush", true) => "io_drain",
+                ("io_flush", false) => "io_idle",
+                ("io_write", true) => "io_line",
+                ("io_put", true) => "io_piece",
+                ("io_write" | "io_put", false) => "io_raw",
+                _ => continue,
+            };
+        }
+    }
+
+    /// The generated entry starts with sub rsp, imm8 and never returns.
+    pub fn entry(&mut self, end: u32, frame: u8) {
+        let start = self.symbols.len() as u32;
+        for (name, section) in [("start", 0), ("", self.sections.len() as u32)] {
+            self.symbols.push(Symbol {
+                name,
+                section: Some(section),
+                value: 0,
+                public: name == "start",
+            });
+        }
+        let info = vec![1, 4, 1, 0, 4, (frame / 8 - 1) << 4 | 2, 0, 0];
+        self.sections.push(Section::new(RDATA, info, 4));
+        let mut row = vec![0; 12];
+        put(&mut row, 4, end);
+        let mut table = Section::new(RDATA, row, 4);
+        table.pdata = true;
+        for (at, symbol) in [(0, start), (4, start), (8, start + 1)] {
+            table.relocs.push(Reloc {
+                at,
+                symbol,
+                kind: 3,
+            });
+        }
+        self.sections.push(table);
+    }
+
     pub fn parse(b: &'a [u8]) -> Option<Self> {
         if u16_at(b, 0)? != 0x8664 {
             return None;

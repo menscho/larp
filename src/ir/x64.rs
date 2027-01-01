@@ -9,6 +9,9 @@ use super::*;
 use crate::link::{self, Object, Section, Symbol};
 use crate::memory::HashMap;
 
+#[path = "vector.rs"]
+mod vector;
+
 static HOST: &[u8] = include_bytes!("host.obj");
 
 /// A closed interval of instruction halves: 2k + 2 reads and 2k + 3 writes.
@@ -1009,6 +1012,9 @@ impl Host {
                 extra.push(ty.bits().into());
                 ["host_parse_u", "host_parse_i", "host_parse_f"][kind(ty) as usize]
             }
+            Host::Sort(Ty::U(16)) => "host_sort_u16",
+            Host::Sort(Ty::U(32)) => "host_sort_u32",
+            Host::Sort(Ty::U(64)) => "host_sort_u64",
             Host::Sort(ty) => {
                 extra.extend([u64::from(ty.bits()), kind(ty)]);
                 "host_sort"
@@ -1036,6 +1042,7 @@ impl Host {
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
+            Host::Vector(name) => name,
             Host::Sys(s) => s.symbol(),
         };
         (name, extra)
@@ -1166,6 +1173,7 @@ impl Gen<'_> {
             writes(op, &mut name);
         }
         let local = |r: Reg| self.local[r as usize] as usize;
+        vector::rewrite(&mut ops, names.len(), local, self.threaded);
         join(&mut ops, names.len(), local);
         let float: Vec<bool> = names
             .iter()
@@ -1469,6 +1477,10 @@ impl Gen<'_> {
             .chain((0..16).map(Loc::X))
             .filter(|l| saved(*l) && used & bit(*l) != 0)
             .collect();
+        // Only startup calls the entry, and it never returns to its caller.
+        if index == self.m.entry as usize {
+            self.keep.clear();
+        }
         self.slots = (slots.len() as u32).next_multiple_of(2);
         let calling = ops
             .iter()
@@ -1715,6 +1727,7 @@ impl Gen<'_> {
 /// Options that the generated startup code carries.
 pub struct Config {
     pub max_output: Option<u64>,
+    pub buffered: bool,
     /// Use the population count instruction.
     pub popcnt: bool,
     pub linux: bool,
@@ -1758,6 +1771,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
+    if std::env::var_os("LARP_NO_AVX2").is_some() {
+        let f = g.symbol("host_baseline");
+        g.a.call_symbol(f);
+    }
     if m.funcs.iter().flat_map(|f| &f.ops).any(|op| {
         matches!(
             op,
@@ -1795,9 +1812,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
     let at = g.a.call();
     g.calls.push((at, m.entry));
-    g.a.load(RCX, Rm::Reg(RAX));
+    g.a.extend(RCX, Rm::Reg(RAX), 32, false);
     let f = g.symbol("host_exit");
     g.a.call_symbol(f);
+
+    let entry_end = g.a.code.len() as u32;
 
     // Callees before callers.
     let mut order = Vec::new();
@@ -1849,8 +1868,8 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         if last.is_none_or(|(seen, _)| seen != id) {
             last = Some((id, g.a.code.len()));
             let text = &m.traps[id as usize];
+            texts.push(u8::try_from(text.len() + 1).ok()?);
             g.a.lea(true, RCX, Rm::Sym(TEXTS, texts.len() as i32));
-            g.a.imm(RDX, text.len() as u64 + 1);
             ends.push(g.a.jump());
             texts.extend_from_slice(text.as_bytes());
             texts.push(b'\n');
@@ -1861,17 +1880,19 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.here(*at);
     }
     if !ends.is_empty() {
+        g.a.extend(RDX, Rm::Mem(RCX, None, -1), 8, false);
         g.a.alu_imm(true, Alu::And, Rm::Reg(RSP), -16);
         g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 32);
         let f = g.symbol("host_trap");
         g.a.call_symbol(f);
     }
 
+    g.a.finish(CODE);
     let mut object = Object::default();
     let mut code = Section::new(link::TEXT, g.a.code, 16);
     code.relocs = g.a.relocs;
     let zero = |size: u32| {
-        let mut s = Section::new(link::BSS, Vec::new(), 16);
+        let mut s = Section::new(link::BSS, Vec::new(), 32);
         s.size = size;
         s
     };
@@ -1907,12 +1928,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             public: true,
         });
     }
-    object.symbols.push(Symbol {
-        name: "start",
-        section: Some(0),
-        value: 0,
-        public: true,
-    });
+    object.entry(entry_end, 40);
     let (host, entry) = if config.linux {
         (&include_bytes!("linux.obj")[..], "linux_start")
     } else {
@@ -1920,7 +1936,11 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
-    let mut objects = vec![object, Object::parse(host)?];
+    let mut host = Object::parse(host)?;
+    if !config.linux {
+        host.io(config.buffered || config.max_output.is_some());
+    }
+    let mut objects = vec![object, host];
     if system {
         objects.push(Object::parse(include_bytes!("system.obj"))?);
     }

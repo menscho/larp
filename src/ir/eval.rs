@@ -114,13 +114,15 @@ impl Memory {
         }
         let data = &mut list[i];
         if data.len() < from + n {
-            let more = (from + n - data.len()) as u64;
+            // The end of a struct can be padding, which copies read.
+            let end = (from + n).next_multiple_of(8);
+            let more = (end - data.len()) as u64;
             if more > self.left {
                 self.full = true;
                 return &mut [];
             }
             self.left -= more;
-            data.resize(from + n, 0);
+            data.resize(end, 0);
         }
         &mut data[from..from + n]
     }
@@ -560,6 +562,7 @@ impl<'a> Machine<'a> {
             }
             Host::Sys(_) => unreachable!(),
             Host::Flush => {}
+            Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)
     }

@@ -42,9 +42,14 @@ static inline uint64_t l_horizontal(l_lanes v) {
 
 /* Windows enables the AVX2 instruction set only with OS state support.
    Small views avoid dispatch overhead. Size builds retain one scalar path. */
-#if defined(_WIN64) && defined(__x86_64__) && defined(__clang__) && L_WIDTH == 16 && !defined(LARP_SMALL)
+#if (defined(_WIN64) || defined(L_HOST_AVX2)) && defined(__x86_64__) && defined(__clang__) && L_WIDTH == 16 && !defined(LARP_SMALL)
 #define L_DISPATCH
-#ifndef L_WINSDK
+#ifdef L_HOST_AVX2
+#define L_HAS_AVX2 avx2
+#else
+#define L_HAS_AVX2() IsProcessorFeaturePresent(40)
+#endif
+#if !defined(L_WINSDK) && !defined(L_HOST_AVX2)
 OS int __stdcall IsProcessorFeaturePresent(unsigned);
 #endif
 __attribute__((target("avx2"))) static uint64_t l_scan256(const uint8_t *p,uint64_t n,uint8_t key,int count){
@@ -67,7 +72,7 @@ __attribute__((target("avx2"))) static uint64_t l_scan256(const uint8_t *p,uint6
 #endif
 static uint64_t l_sum_u8(const uint8_t *p, uint64_t n) {
 #ifdef L_DISPATCH
-    if(n>=1024 && IsProcessorFeaturePresent(40))return l_scan256(p,n,0,0);
+    if(n>=1024 && L_HAS_AVX2())return l_scan256(p,n,0,0);
 #endif
     uint64_t result = 0;
 #ifdef L_WIDTH
@@ -83,8 +88,45 @@ static uint64_t l_sum_u8(const uint8_t *p, uint64_t n) {
     return result;
 }
 
+#ifdef L_HOST_AVX2
+/* Keep up to 128 matches per byte before widening. Each block is loaded
+   once and the four dependency chains can run in parallel. */
+L_HOST_AVX2 static uint64_t l_count256(const uint8_t *p, uint64_t n, uint8_t key) {
+    typedef unsigned char counts __attribute__((vector_size(32)));
+    typedef uint64_t sums __attribute__((vector_size(32)));
+    sums total = {0};
+    while (n >= 128) {
+        counts a[4] = {0};
+        unsigned groups = n >= 16384 ? 128 : (unsigned)n / 128;
+        n -= 128 * groups;
+        do {
+#pragma clang loop unroll(full)
+            for (unsigned j = 0; j < 4; ++j) {
+                block32 v;
+                __builtin_memcpy(&v,p+32*j,32);
+                a[j] -= (counts)(v == (char)key);
+            }
+            p += 128;
+        } while (--groups);
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < 4; ++j)
+            total += (sums)__builtin_ia32_psadbw256((block32)a[j], (block32){0});
+    }
+    for (; n >= 32; p += 32, n -= 32) {
+        block32 v;
+        __builtin_memcpy(&v,p,32);
+        total += (sums)__builtin_ia32_psadbw256((block32)((counts)(v == (char)key) & 1), (block32){0});
+    }
+    uint64_t result = total[0]+total[1]+total[2]+total[3];
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+    for (uint64_t i = 0; i < n; ++i) result += p[i] == key;
+    return result;
+}
+#endif
 static uint64_t l_count_u8(const uint8_t *p, uint64_t n, uint8_t key) {
-#ifdef L_DISPATCH
+#ifdef L_HOST_AVX2
+    if (n >= 128 && avx2()) return l_count256(p,n,key);
+#elif defined(L_DISPATCH)
     if(n>=1024 && IsProcessorFeaturePresent(40))return l_scan256(p,n,key,1);
 #endif
     uint64_t result = 0;
@@ -107,7 +149,26 @@ static uint64_t l_count_u8(const uint8_t *p, uint64_t n, uint8_t key) {
     return result;
 }
 
+#ifdef L_HOST_AVX2
+L_HOST_AVX2 static uint64_t find256(const uint8_t *p, uint64_t n, uint8_t key, _Bool word) {
+    uint64_t i = 0;
+    for (; n-i >= 32; i += 32) {
+        block32 v;
+        __builtin_memcpy(&v,p+i,32);
+        block32 match = (block32)(v == (char)key);
+        if (word) match |= (block32)((v == 9) | (v == 10) | (v == 13));
+        unsigned m = (unsigned)__builtin_ia32_pmovmskb256(match);
+        if (m) return i + (unsigned)__builtin_ctz(m);
+    }
+    for (; i < n; ++i)
+        if (p[i] == key || (word && (p[i] == 9 || p[i] == 10 || p[i] == 13))) break;
+    return i;
+}
+#endif
 static uint64_t l_find_u8(const uint8_t *p, uint64_t n, uint8_t key) {
+#ifdef L_HOST_AVX2
+    if (n >= 32 && avx2()) return find256(p,n,key,0);
+#endif
     uint64_t i = 0;
 #ifdef L_WIDTH
 #if L_WIDTH == 16
