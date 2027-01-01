@@ -1,5 +1,6 @@
 //! Windows services. The checker has established effects and buffer ownership.
 use super::*;
+use crate::storage::{Layout, Lifetimes};
 
 macro_rules! services {
     ($($name:ident => $symbol:literal),* $(,)?) => {
@@ -67,6 +68,31 @@ services! {
 }
 
 impl<'a> Builder<'a> {
+    // The checker budgets bytes after the last use of each view. Treat
+    // other live storage as a prefix that this sequence cannot reclaim.
+    fn byte_layout(&self) -> Layout {
+        let mut layout = Layout::default();
+        layout.reserve(&mut Layout::default(), Ty::U(8), self.active);
+        layout
+    }
+
+    pub(super) fn byte_buffer(&mut self, id: &Node, n: u64, plan: &mut Lifetimes) -> R<Src> {
+        let (at, _) = plan.allocate(
+            id.name().unwrap(),
+            Ty::U(8),
+            n as u32,
+            &mut self.byte_layout(),
+            &mut Layout::default(),
+        );
+        self.storage_at(at, n, true, id)
+    }
+
+    pub(super) fn expire_bytes(&mut self, plan: &mut Lifetimes, i: usize) {
+        let mut layout = self.byte_layout();
+        plan.expire(i, &mut layout);
+        self.active = layout.bytes() as u32;
+    }
+
     pub(super) fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))
@@ -242,7 +268,11 @@ impl<'a> Builder<'a> {
                         [k] if let Some(cap) = self.constant(k) => cap,
                         _ => return self.no(op, n),
                     };
-                    (Sys::HashInput, self.storage(cap, false, data)?, Src::K(cap))
+                    (
+                        Sys::HashInput,
+                        self.storage_at(self.active, cap, false, data)?,
+                        Src::K(cap),
+                    )
                 } else {
                     let data = self.buffer(data)?;
                     (Sys::Hash, data.base, data.len)

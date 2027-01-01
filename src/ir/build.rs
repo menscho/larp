@@ -88,6 +88,7 @@ pub struct Builder<'a> {
     active: u32,
     peak: u32,
     panel: Option<ui::Panel<'a>>,
+    compact: bool,
     native: bool,
     once: bool,
     index: usize,
@@ -106,6 +107,11 @@ fn short(n: &Node, left: &mut u32) -> bool {
     *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
 }
 
+pub struct Target {
+    pub goal: Goal,
+    pub compact: bool,
+}
+
 pub fn build<'a>(
     functions: &'a [Function<'a>],
     symbols: &'a HashMap<&'a str, usize>,
@@ -113,7 +119,7 @@ pub fn build<'a>(
     live: &[bool],
     depth: impl Fn(usize) -> usize,
     roots: &[usize],
-    goal: Goal,
+    Target { goal, compact }: Target,
 ) -> R<Module> {
     let mut b = Builder {
         functions,
@@ -130,6 +136,7 @@ pub fn build<'a>(
         active: 0,
         peak: 0,
         panel: None,
+        compact,
         native: matches!(goal, Goal::Build | Goal::Test),
         once: false,
         index: 0,
@@ -262,13 +269,15 @@ impl<'a> Builder<'a> {
         self.host(Host::Write, &[Src::K(fd), t.base, t.len], []);
     }
     fn storage(&mut self, bytes: u64, zero: bool, n: &Node) -> R<Src> {
-        let at = self.active.next_multiple_of(16);
+        self.storage_at(self.active.next_multiple_of(16), bytes, zero, n)
+    }
+    fn storage_at(&mut self, at: u32, bytes: u64, zero: bool, n: &Node) -> R<Src> {
         let end = u64::from(at) + bytes;
         if end > 1 << 30 {
             return self.no("storage above 1 GiB", n);
         }
         let fresh = self.once && self.loops.is_empty() && at >= self.peak;
-        self.active = end as u32;
+        self.active = self.active.max(end as u32);
         self.peak = self.peak.max(self.active);
         let d = self.reg(U64);
         self.ops.push(Op::Addr { d, at, data: false });
@@ -473,8 +482,14 @@ impl<'a> Builder<'a> {
     fn place(&mut self) {
         let mut base = Vec::new();
         for n in &self.pools {
-            base.push(self.m.storage);
-            self.m.storage = (self.m.storage + n).next_multiple_of(16);
+            let start = self.m.storage.next_multiple_of(16);
+            base.push(start);
+            if *n != 0 {
+                self.m.storage = start + n;
+            }
+        }
+        if !self.compact {
+            self.m.storage = self.m.storage.next_multiple_of(16);
         }
         for (i, f) in self.m.funcs.iter_mut().enumerate() {
             let shift = self.depth.get(i).and_then(|d| base.get(*d as usize));
@@ -496,6 +511,7 @@ impl<'a> Builder<'a> {
     fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
         self.scopes.push(HashMap::default());
         let saved = self.active;
+        let mut bytes = None;
         let mut last = Val::unit();
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
@@ -533,7 +549,13 @@ impl<'a> Builder<'a> {
                     let (Ok(ty), Some(n)) = (Ty::scalar(t), self.constant(count)) else {
                         return self.no("buf", n);
                     };
-                    let base = self.storage(n * size(ty), true, id)?;
+                    let base = if self.compact && ty == Ty::U(8) {
+                        let plan =
+                            bytes.get_or_insert_with(|| crate::storage::Lifetimes::new(nodes, i));
+                        self.byte_buffer(id, n, plan)?
+                    } else {
+                        self.storage(n * size(ty), true, id)?
+                    };
                     self.bind(
                         id,
                         Local::Buf(View {
@@ -562,6 +584,9 @@ impl<'a> Builder<'a> {
                 }
                 _ => self.expr(n, if end { want } else { statement(n) })?,
             };
+            if let Some(plan) = &mut bytes {
+                self.expire_bytes(plan, i);
+            }
         }
         if last.live {
             last = self.copy(&last);

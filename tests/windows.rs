@@ -143,3 +143,32 @@ fn explicit_fast_run_ignores_zig() {
     );
     assert_eq!(output.stdout, b"abc");
 }
+
+#[test]
+fn service_byte_budget() {
+    for (limit, expected) in [("66", true), ("65", false)] {
+        let o = Command::new(env!("CARGO_BIN_EXE_larp"))
+            .args([
+                "run",
+                "examples/sealed.larp",
+                "--backend",
+                "fast",
+                "--max-storage",
+                limit,
+            ])
+            .env("LARP_ZIG", "target/missing.exe")
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.success(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        if expected {
+            assert_eq!(o.stdout, b"abc");
+        } else {
+            assert!(String::from_utf8_lossy(&o.stderr).contains("E_STORAGE"));
+        }
+    }
+}

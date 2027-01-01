@@ -392,7 +392,11 @@ pub fn compile_inner(
     let wanted = !matches!(goal, Goal::Check | Goal::Validate | Goal::Facts);
     let module = (wanted && !roots.is_empty()).then(|| {
         let depth = |i: usize| state[i].depth;
-        ir::build::build(&functions, &symbols, &records, &live, depth, &roots, goal)
+        let target = ir::build::Target {
+            goal,
+            compact: storage_limit.is_some() && (crypto || ui || features & (WINDOWS | JSON) != 0),
+        };
+        ir::build::build(&functions, &symbols, &records, &live, depth, &roots, target)
     });
     if brief {
         return Ok(Program {
