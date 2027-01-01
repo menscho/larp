@@ -580,10 +580,18 @@ class Machine:
             i = self.typed(n.args[-1], "u64", s)
             def piece(e):
                 b, c, k = text(e), mark(e), i(e)
-                b = b.bytes()
-                parts = re.split(rb"[ \t\r\n]+", b.strip(b" \t\r\n")) if c is None else b.split(bytes([c]))
-                found = parts[k] if k < len(parts) else b""
-                return View(found, 0, len(found), "u8")
+                data = b.bytes()
+                if c is None:
+                    for j, m in enumerate(re.finditer(rb"[^ \t\r\n]+", data)):
+                        if j == k:
+                            return View(b.data, b.at + m.start(), m.end() - m.start(), "u8")
+                else:
+                    at = 0
+                    for j, part in enumerate(data.split(bytes([c]))):
+                        if j == k:
+                            return View(b.data, b.at + at, len(part), "u8")
+                        at += len(part) + 1
+                return View(b.data, b.at + b.len, 0, "u8")
             return "u8", piece
         if n.head == "key":
             d, i = self.table(n.args[0], s), self.typed(n.args[1], "u64", s)

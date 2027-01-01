@@ -119,11 +119,11 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 - Larp is experimental. Version 0.6 changes some results of 0.5, see the [changes](CHANGELOG.md).
 - There are no closures, no generic types and no packages. Memory of a list returns to the system only when the program ends.
 - A dict cannot shrink and has no secret hash seed.
-- Native programs run on Windows x64 and Linux x64 only. WebAssembly programs cannot use recursion or growing memory yet.
+- Native targets are Windows x64, Linux x64 and ARM64, and macOS x64 and ARM64. WASI programs share up to 4 GiB of linear memory for static data, buffers and recursive calls.
 - Encryption uses Windows CNG. Larp's bindings have had no independent security review.
 - Byte budgets cover buffers. Code, stacks, graphics objects and system libraries come on top.
 
-The Rust frontend checks names, types, borrows and effects. From there a program goes to the evaluator or to the built-in generator for x64 and WebAssembly. See the [language reference](docs/language.md), the [guide](docs/guide.md) and the [benchmarks](bench/README.md).
+The Rust frontend checks names, types, borrows and effects. From there a program goes to the evaluator or to the built-in generator for x64, ARM64 and WebAssembly. See the [language reference](docs/language.md), the [guide](docs/guide.md) and the [benchmarks](bench/README.md).
 
 ## Development
 

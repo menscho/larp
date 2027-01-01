@@ -573,6 +573,7 @@ impl<'a> Plain<'a> {
         self.b.m = Module::default();
         self.b.m.areas.push(Area {
             start: 0,
+            frame: 0,
             shift: 40,
             count: 1,
         });
