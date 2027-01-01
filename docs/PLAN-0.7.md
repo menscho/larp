@@ -51,16 +51,6 @@ State on `w/extern`, Windows x64 only, `(syscall ...)` is still missing:
 - What a module declares with `extern` or names with a leading `_` is internal to it. Without this rule a program could reach the system without the effect `native`.
 - The fuzzer and `tools/reference.py` do not cover `extern`, because the evaluator and the model cannot call libraries. `tests/forms.rs` covers it with libraries of Windows.
 
-The web server of `examples/extern/` against a small one in Rust with a thread per connection, both on this computer, middle of three runs:
-
-| Connections | Larp cycles per request | Rust | Larp requests per second | Rust |
-| --- | --- | --- | --- | --- |
-| 1 | 66,000 | 62,200 | 35,400 | 35,800 |
-| 8 | 50,000 | 70,400 | 73,500 | 191,000 |
-| 64 | 49,300 | 63,700 | 74,800 | 221,400 |
-
-Larp loses with one connection, and in requests per second with many, because it uses one thread. Step 3 is for that. The programs have 7,680 and 143,872 bytes.
-
 ## 2. The library `std`
 
 `(import "std/net")` loads a module that is embedded in the compiler. Definitions that nobody reaches cost nothing.
@@ -79,6 +69,22 @@ Larp loses with one connection, and in requests per second with many, because it
 - Then rebuild `file_*`, `dir_*`, `http_get`, `sql_i64`, `compress` and `key_*` on it and delete their C code and their special cases in `check/system.rs` and `build/system.rs`. The old names keep working.
 - HTTPS for clients comes from WinHTTP. Write no TLS of our own. Servers stand behind a proxy.
 - Done when: 64 connections that send broken, slow and oversized requests neither stop nor grow the server, every module has tests against the real system, a server builds in 30 ms and has 10 KB at most, `std` adds 60 KB at most.
+
+State on `w/extern`, Windows x64 only: `std/time` without dates, `std/file`, `std/net` and the server of `std/http` are done. Open are the HTTP client, `std/sql`, `std/process` and `std/json`.
+
+- 64 hostile connections (random bytes, one byte at a time, no reading, half requests, oversized bodies, resets) for 40 seconds: none of 1,902 honest requests was lost, the slowest took 6 ms, and the peak of the working set stayed at 6.2 MiB. With 150 silent clients on 64 places a new one waited 6 seconds.
+- A server builds in 28 ms (median of 15).
+- Missed: the smallest server has 13.8 KB, not 10 KB. 2.6 KB of it check the head of a request.
+
+The server of `std/http` against a small one in Rust with a thread per connection that checks nothing, both on this computer, middle of three runs:
+
+| Connections | Larp cycles per request | Rust | Larp requests per second | Rust |
+| --- | --- | --- | --- | --- |
+| 1 | 69,500 | 59,000 | 34,600 | 36,600 |
+| 8 | 47,300 | 61,900 | 77,600 | 248,100 |
+| 64 | 47,000 | 61,800 | 78,300 | 251,400 |
+
+Larp loses with one connection, and in requests per second with many, because it uses one thread. Step 3 is for that. The programs have 17,408 and 143,872 bytes.
 
 ## 3. Threads that share nothing
 
