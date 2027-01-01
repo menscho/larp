@@ -1,6 +1,27 @@
 use super::*;
 use Bin::*;
 
+// The builder may test the value just copied to a loop variable.
+fn less(ops: &[Op], edges: &[Option<usize>], at: usize, when: bool, r: Reg, limit: Src) -> bool {
+    let Op::Branch {
+        op: Lt,
+        ty: U64,
+        a,
+        b,
+        when: sense,
+        ..
+    } = ops[at]
+    else {
+        return false;
+    };
+    sense == when
+        && b == limit
+        && (a == R(r)
+            || (at > 0
+                && edges[at].is_none()
+                && matches!(ops[at-1],Op::Set{d,s} if d==r && s==a && b!=R(d))))
+}
+
 // Unsigned upper bounds. A join with an unknown forward edge forgets
 // everything. At a loop header keep only facts that survive every back edge.
 pub(super) fn bounds(m: &mut Module) {
@@ -31,11 +52,24 @@ pub(super) fn bounds(m: &mut Module) {
             }
         }
         let mut keep = vec![true; ops.len()];
-        for (i, edge) in edges.into_iter().enumerate() {
+        for (i, edge) in edges.iter().copied().enumerate() {
             if let Some(end) = edge {
                 if end == usize::MAX {
                     epoch += 1;
                 } else {
+                    if let Op::Guard {
+                        op: Lt,
+                        ty: U64,
+                        a: R(r),
+                        b,
+                        ..
+                    } = ops[i]
+                        && i > 0
+                        && less(ops, &edges, i - 1, false, r, b)
+                        && less(ops, &edges, end, true, r, b)
+                    {
+                        keep[i] = false;
+                    }
                     let limit = match ops[end] {
                         Op::Branch {
                             op: Lt,

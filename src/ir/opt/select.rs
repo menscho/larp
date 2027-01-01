@@ -56,6 +56,20 @@ pub(super) fn select(ops: &mut Vec<Op>, regs: &mut Vec<Ty>, safe: &[bool], uses:
         // A conditional increment where the candidate was computed for
         // another use (often an index comparison).
         if t == i + 2
+            && let Op::Jump { to } = ops[i + 1]
+        {
+            ops[i] = Op::Branch {
+                op,
+                ty,
+                a,
+                b,
+                when: !when,
+                to,
+            };
+            keep[i + 1] = false;
+            continue;
+        }
+        if t == i + 2
             && let Op::Set { d, s: R(new) } = ops[i + 1]
             && regs[d as usize] == U64
             && increment(&mut ops[..i], &incoming, d, new)

@@ -2,6 +2,7 @@
 use super::*;
 use Src::{K, R};
 mod bounds;
+mod count;
 mod loops;
 mod reuse;
 mod select;
@@ -11,6 +12,8 @@ pub fn optimize(m: &mut Module) {
     inline(m);
     check(m);
     simplify::simplify(m);
+    check(m);
+    count::count(m);
     check(m);
     bounds::bounds(m);
     check(m);
