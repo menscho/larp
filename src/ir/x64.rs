@@ -9,6 +9,9 @@ use super::*;
 use crate::link::{self, Object, Section, Symbol};
 use crate::memory::HashMap;
 
+#[path = "vector.rs"]
+mod vector;
+
 static HOST: &[u8] = include_bytes!("host.obj");
 
 /// A closed interval of instruction halves: 2k + 2 reads and 2k + 3 writes.
@@ -1041,6 +1044,7 @@ impl Host {
             Host::Utf8 => "host_utf8",
             Host::Hex => "host_hex",
             Host::Flush => "host_flush",
+            Host::Vector(name) => name,
             Host::Sys(s) => s.symbol(),
         };
         (name, extra)
@@ -1165,6 +1169,7 @@ impl Gen<'_> {
             writes(op, &mut name);
         }
         let local = |r: Reg| self.local[r as usize] as usize;
+        vector::rewrite(&mut ops, names.len(), local, self.threaded);
         join(&mut ops, names.len(), local);
         let float: Vec<bool> = names
             .iter()
@@ -1754,6 +1759,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
             }
         )
     });
+    if std::env::var_os("LARP_NO_AVX2").is_some() {
+        let f = g.symbol("host_baseline");
+        g.a.call_symbol(f);
+    }
     if m.funcs.iter().flat_map(|f| &f.ops).any(|op| {
         matches!(
             op,
@@ -1851,7 +1860,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     let mut code = Section::new(link::TEXT, g.a.code, 16);
     code.relocs = g.a.relocs;
     let zero = |size: u32| {
-        let mut s = Section::new(link::BSS, Vec::new(), 16);
+        let mut s = Section::new(link::BSS, Vec::new(), 32);
         s.size = size;
         s
     };

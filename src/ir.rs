@@ -137,6 +137,8 @@ pub enum Host {
     /// address length
     Hex,
     Flush,
+    /// Native-only loop kernel, introduced after evaluation and checking.
+    Vector(&'static str),
     Sys(build::system::Sys),
 }
 

@@ -408,6 +408,7 @@ impl<'a> Machine<'a> {
             }
             Host::Sys(_) => unreachable!(),
             Host::Flush => {}
+            Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)
     }

@@ -81,9 +81,9 @@ if __name__ == "__main__":
                 modes.append(["--backend", "fast"])
             for flags in modes:
                 sp.check_output([ROOT / "larp.exe", "build", src, "--fresh", *flags, "-o", exe])
-                if flags == ["--backend", "fast"] and src.stem in ("hello", "scale", "imports", "ratio"):
+                if not flags and src.stem in ("hello", "scale", "imports", "ratio"):
                     assert exe.stat().st_size == 1536, src
-                if flags == ["--backend", "fast"] and src.stem in ("add", "pipe", "words"):
+                if not flags and src.stem in ("add", "pipe", "words"):
                     assert (b"GetConsoleMode" in exe.read_bytes()) == (src.stem != "add"), src
                     if src.stem == "words":
                         assert exe.stat().st_size <= 7680

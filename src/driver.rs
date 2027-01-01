@@ -239,7 +239,6 @@ pub fn build(
         && p.constant.is_some()
         && match opt.backend.as_str() {
             "auto" => env::var_os("LARP_ZIG").is_none(),
-            "fast" => module(p, opt).is_ok(),
             "direct" => true,
             _ => false,
         };
@@ -274,9 +273,9 @@ pub fn build(
     } else {
         None
     };
-    let kind = if direct && opt.backend != "fast" {
+    let kind = if direct {
         "direct"
-    } else if direct || fast.is_some() {
+    } else if fast.is_some() {
         "fast"
     } else {
         "cc"
