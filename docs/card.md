@@ -44,6 +44,6 @@ Prefix forms, `;` comments. Statements at the top level run in order, no main ne
 
 **Whole buffers** `(sum b)`, `(sum x b (* x x))`, `(count x b (> x 9))`, `(find_eq b v)`, `(map x b (+ x 1))`, `(sort b)`. Each also works on ranges or streams where that makes sense: `(sum i 1 101 i)`, `(count x (ints) (>= x 200))`.
 
-**Failure** A trap prints `CODE@BYTE` to stderr and exits 101.
+**Failure** A trap prints `CODE@BYTE` to stderr and exits 101. `larp eval` and `larp test` also name the file, line, column and source of the trap.
 
 Commands: `larp run FILE`, `larp check FILE`, `larp test FILE`, `larp build FILE -o EXE`, `larp diff OLD NEW` for changed results of pure functions, `larp doc NAME` for one operation.

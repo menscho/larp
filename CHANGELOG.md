@@ -25,6 +25,10 @@
 - `if`, `cond` and `match` select texts: `(print (if ok "yes" "no"))`. `(let _ x)` drops a result.
 - Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
 
+**Agents**
+
+- `larp eval` and `larp test` name the file, line, column and source of a runtime trap after `CODE@BYTE`. `larp test --json` adds `code`, `start`, `line`, `column`, `text` and, for a module or an imported file, `module` or `file` to each failure.
+
 ## 0.6
 
 The [report](bench/RELEASE06.md) has measurements against Rust, Zig, Blood and 0.5.

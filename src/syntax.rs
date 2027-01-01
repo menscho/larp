@@ -45,6 +45,16 @@ impl Diagnostic {
     }
 }
 
+/// The source line around a byte position, shortened for one glance.
+pub fn line(source: &str, at: usize) -> String {
+    let at = source.floor_char_boundary(at.min(source.len()));
+    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+    let stop = source[at..].find('\n').map_or(source.len(), |i| at + i);
+    let from = source.ceil_char_boundary(at.saturating_sub(80).max(start));
+    let to = source.floor_char_boundary((at + 80).min(stop));
+    source[from..to].trim().to_owned()
+}
+
 /// Line and byte column, both from one.
 pub fn position(source: &str, at: usize) -> (usize, usize) {
     let prefix = &source.as_bytes()[..at.min(source.len())];

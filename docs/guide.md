@@ -117,6 +117,8 @@ On the command line, `larp eval FILE` runs a program in the evaluator, and `larp
 
 `larp optimize FILE --json` shows actual reuse and transformation counts plus compact source and shorter assignments. `tokens_saved` counts Larp lexical tokens, independent of model tokenization. A diagnostic may include a `fix` with validated replacement text and zero-based UTF-8 byte offsets. Review changes for intent. The compiler does not rewrite files.
 
+A runtime trap still prints `CODE@BYTE` to stderr, so a program keeps its output. On top of it, `larp eval` and `larp test` name the file, line, column and source line of the trap, and `larp test --json` puts them in each failure as `code`, `start`, `line`, `column`, `text` and, for a module, `module`. A test that the evaluator cannot run reports the same through the native program.
+
 ## Compilation and resource controls
 
 Larp makes machine code without any other tool. It has its own register allocation, instruction encoder and linker, and its executables carry only the parts of the runtime that they use. `run` and `build` generate the same code for every operation of the language. `run` executes it in the compiler's process and uses all instructions of the computer. `build --native` does that for a file, otherwise the result runs on every x64 processor. `larp test` uses the evaluator where it can.

@@ -2,7 +2,7 @@
 use crate::{
     advisor::spec,
     json::{Value, json},
-    program,
+    modules, program,
     syntax::{self, Diagnostic, Form, Node},
     types::*,
 };
@@ -378,6 +378,43 @@ pub fn all(e: &Diagnostic, src: &str) -> Vec<Value> {
         .chain(&e.more)
         .map(|e| advise(e, src, nodes.as_deref(), total))
         .collect()
+}
+
+/// The last runtime trap in the stderr of a program, as its code, source
+/// position and line. The generator writes `CODE@[MODULE:]BYTE`; a module
+/// places its byte in the text of that module, the rest in the entry.
+pub fn trap(err: &[u8], source: &str) -> Option<Value> {
+    let text = String::from_utf8_lossy(err);
+    for row in text.lines().rev() {
+        let Some((code, rest)) = row.split_once('@') else {
+            continue;
+        };
+        if !code.starts_with("R_") {
+            continue;
+        }
+        let (module, rest) = match rest.split_once(':') {
+            Some((m, at)) => (Some(m), at),
+            None => (None, rest),
+        };
+        let Ok(at) = rest.parse::<u32>() else {
+            continue;
+        };
+        let (text, module) = match module {
+            Some(m) => (modules::text(m), Some(m)),
+            None => (source, None),
+        };
+        if at as usize > text.len() {
+            continue;
+        }
+        let (row, column) = syntax::position(text, at as usize);
+        let mut found = json!({"code":code,"start":at,"line":row,"column":column,
+            "text":syntax::line(text, at as usize)});
+        if let Some(m) = module {
+            found["module"] = json!(m);
+        }
+        return Some(found);
+    }
+    None
 }
 
 /// A type error that names the conversion, when there is one.

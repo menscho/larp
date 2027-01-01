@@ -381,7 +381,7 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, they work on Windows only so far.
 
-A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
+A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and `larp test` also give the file, line, column and source line, and `larp test --json` adds them to each failure. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
 ### Time
 

@@ -17,6 +17,14 @@ fn larp(args: &[&str], input: &[u8]) -> Output {
     p.wait_with_output().unwrap()
 }
 
+/// The stderr of the program, without the location line that `eval` adds.
+fn program_err(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|&c| c == b'\n')
+        .filter(|row| !row.starts_with(b"  at "))
+        .collect()
+}
+
 /// The common result of the evaluator and the generated code.
 fn all(src: &str, input: &str) -> Output {
     let mut f = tempfile::Builder::new().suffix(".larp").tempfile().unwrap();
@@ -31,7 +39,9 @@ fn all(src: &str, input: &str) -> Output {
         )
     )) {
         let fast = larp(&["run", path, "--backend", "fast"], input.as_bytes());
-        assert_eq!(o, fast, "{src}");
+        assert_eq!(o.status, fast.status, "{src}");
+        assert_eq!(o.stdout, fast.stdout, "{src}");
+        assert_eq!(program_err(&o.stderr), program_err(&fast.stderr), "{src}");
     }
     o
 }
@@ -43,8 +53,16 @@ fn prints(src: &str, input: &str, expected: &str) {
 /// The trap must point at the first place where `form` stands.
 fn traps(src: &str, code: &str, form: &str) {
     let o = all(src, "");
-    let want = format!("{code}@{}\n", src.find(form).unwrap());
-    assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{src}");
+    let want = format!("{code}@{}", src.find(form).unwrap());
+    let mut lines = o.stderr.split(|&c| c == b'\n');
+    assert_eq!(
+        String::from_utf8_lossy(lines.next().unwrap_or(&[])),
+        want,
+        "{src}"
+    );
+    if let Some(row) = lines.next() {
+        assert!(row.starts_with(b"  at "), "{src}");
+    }
     assert_eq!(o.status.code(), Some(101));
 }
 fn check(src: &str, options: &[&str]) -> Value {
@@ -327,10 +345,8 @@ fn generic_functions_fit_every_type() {
     let text = "2 -3\n2 2.5\n3 3.5\n1 1.5\nfalsetrue\n2.544true\n-144true\ntrue\n2.5 7\n";
     assert_eq!(String::from_utf8_lossy(&o.stdout), text, "{o:?}");
     let at = src.find("(down (- n").unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&o.stderr),
-        format!("R_STACK@{at}\n")
-    );
+    let first = o.stderr.split(|&c| c == b'\n').next().unwrap_or(&[]);
+    assert_eq!(String::from_utf8_lossy(first), format!("R_STACK@{at}"));
 }
 
 #[test]
@@ -408,7 +424,8 @@ fn a_path_reaches_a_field_of_an_element() {
     let src = format!("{KINDS}(put ns 66 n 1)");
     let at = src.find("66").unwrap();
     let error = all(&src, "").stderr;
-    assert_eq!(error, format!("R_BOUNDS@{at}\n").as_bytes());
+    let first = error.split(|&c| c == b'\n').next().unwrap_or(&[]);
+    assert_eq!(first, format!("R_BOUNDS@{at}").as_bytes());
 }
 
 #[test]

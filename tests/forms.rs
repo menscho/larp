@@ -16,6 +16,14 @@ fn larp(args: &[&str], input: &[u8]) -> Output {
     p.wait_with_output().unwrap()
 }
 
+/// The stderr of the program, without the location line that `eval` adds.
+fn program_err(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|&c| c == b'\n')
+        .filter(|row| !row.starts_with(b"  at "))
+        .collect()
+}
+
 struct Program(tempfile::NamedTempFile);
 impl Program {
     fn new(src: &str) -> Self {
@@ -41,7 +49,15 @@ impl Program {
             mode.extend(args);
             let o = larp(&mode, input);
             if let Some(first) = &first {
-                assert_eq!(first, &o, "{mode:?}");
+                // `eval` adds its own `  at FILE:LINE:COL  SOURCE` line after a
+                // trap. Every line the program wrote must still agree.
+                assert_eq!(first.status, o.status, "{mode:?}");
+                assert_eq!(first.stdout, o.stdout, "{mode:?}");
+                assert_eq!(
+                    program_err(&first.stderr),
+                    program_err(&o.stderr),
+                    "{mode:?}"
+                );
             }
             first = Some(o);
         }

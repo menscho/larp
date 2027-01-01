@@ -351,29 +351,11 @@ impl Run {
 
 /// Point a runtime trap at the source line it came from.
 fn trap(err: &[u8], source: &str) -> Option<Value> {
-    let last = std::str::from_utf8(err).ok()?.trim_end().lines().last()?;
-    let (code, at) = last.split_once('@')?;
-    let at: u32 = at.parse().ok()?;
-    if !code.starts_with("R_") {
-        return None;
-    }
-    let e = here(at).err("R_TRAP", "").json(source);
-    Some(
-        json!({"code":code,"start":at,"line":e["line"],"column":e["column"],
-        "text":line(source, at as usize)}),
-    )
-}
-fn here(at: u32) -> syntax::Span {
-    syntax::Span { start: at, end: at }
+    crate::diagnose::trap(err, source)
 }
 /// The source line around a byte position, shortened for one glance.
 fn line(source: &str, at: usize) -> String {
-    let at = source.floor_char_boundary(at.min(source.len()));
-    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
-    let stop = source[at..].find('\n').map_or(source.len(), |i| at + i);
-    let from = source.ceil_char_boundary(at.saturating_sub(80).max(start));
-    let to = source.floor_char_boundary((at + 80).min(stop));
-    source[from..to].trim().to_owned()
+    syntax::line(source, at)
 }
 
 /// Evaluate a compiled program. Each test starts from a fresh state, so one

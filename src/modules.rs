@@ -119,6 +119,30 @@ impl Sources {
             diag["file"] = json!(name);
         }
     }
+
+    /// Point a runtime trap of the combined text at the file that holds it.
+    pub fn trap(&self, trap: &mut Value) {
+        let Some(at) = trap["start"].as_u64().map(|at| at as usize) else {
+            return;
+        };
+        let Some(k) = self.pieces.partition_point(|p| p.0 <= at).checked_sub(1) else {
+            return;
+        };
+        let (start, file, from) = self.pieces[k];
+        let (name, text) = &self.files[file];
+        let at = at - start + from;
+        if at > text.len() {
+            return;
+        }
+        let (line, column) = syntax::position(text, at);
+        trap["start"] = json!(at);
+        trap["line"] = json!(line);
+        trap["column"] = json!(column);
+        trap["text"] = json!(syntax::line(text, at));
+        if file != 0 {
+            trap["file"] = json!(name);
+        }
+    }
 }
 
 #[derive(Default)]

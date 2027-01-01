@@ -1250,3 +1250,56 @@ fn json_agrees_with_an_independent_reader() {
     assert!(replies[n - 2].contains(&deep(90)));
     assert!(replies[n - 1].contains("E_REQUEST"));
 }
+
+#[test]
+fn tests_name_the_line_of_a_runtime_trap() {
+    let src = "(test ok (== 1 1)) (test zero (== (/ 1 0) 1)) (test two (== (/ 2 0) 1))";
+    let out = invoke(&["test", "-", "--json"], src.as_bytes());
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["passed"], 1);
+    assert_eq!(v["failed"], "zero");
+    let first = &v["failures"][0];
+    assert_eq!(first["code"], "R_ZERO");
+    assert_eq!(first["line"], 1);
+    let at = first["start"].as_u64().unwrap() as usize;
+    assert_eq!(&src[at..at + 1], "0");
+    assert_eq!(first["column"], (at + 1) as u64);
+    assert!(first["text"].as_str().unwrap().contains("(/ 1 0)"));
+    assert_eq!(first["error"], format!("R_ZERO@{at}"));
+    let second = &v["failures"][1];
+    assert_eq!(second["test"], "two");
+    assert_eq!(second["line"], 1);
+    let at = second["start"].as_u64().unwrap() as usize;
+    assert_eq!(&src[at..at + 1], "0");
+    assert!(second["text"].as_str().unwrap().contains("(/ 2 0)"));
+}
+
+#[test]
+fn eval_names_the_source_of_a_trap() {
+    let src = "(fn f ((x u64)) u64 (/ 100 x)) (print (f 0))";
+    let out = invoke(&["eval", "-"], src.as_bytes());
+    assert_eq!(out.status.code(), Some(101));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("R_ZERO@"), "{err}");
+    assert!(err.contains("  at -:1:"), "{err}");
+    assert!(err.contains("(/ 100 x)"), "{err}");
+}
+
+#[test]
+fn eval_points_a_trap_at_the_imported_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helper.larp"),
+        "(fn boom ((x u64)) u64 (/ 100 x))",
+    )
+    .unwrap();
+    let main = dir.path().join("main.larp");
+    std::fs::write(&main, "(import \"helper.larp\")\n(print (boom 0))").unwrap();
+    let out = invoke(&["eval", main.to_str().unwrap()], b"");
+    assert_eq!(out.status.code(), Some(101));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("  at "), "{err}");
+    assert!(err.contains("helper.larp:1:"), "{err}");
+    assert!(err.contains("(/ 100 x)"), "{err}");
+}

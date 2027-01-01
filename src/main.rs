@@ -227,8 +227,24 @@ fn report(opt: &Options, mut value: Value, text: &str) {
     }
 }
 
+/// A trap of the combined source, pointed at the file that holds it.
+fn trap_at(err: &[u8], source: &str, sources: Option<&modules::Sources>) -> Option<Value> {
+    let mut trap = diagnose::trap(err, source)?;
+    if trap["module"].is_null()
+        && let Some(sources) = sources
+    {
+        sources.trap(&mut trap);
+    }
+    Some(trap)
+}
+
 /// Output appears when the program ends, since it runs from a byte buffer.
-fn evaluate(p: program::Program, args: &[String]) -> Result<i32> {
+fn evaluate(
+    p: program::Program,
+    opt: &Options,
+    source: &str,
+    sources: Option<&modules::Sources>,
+) -> Result<i32> {
     use ir::eval::{End, Limits, run};
     if !p.has_main {
         return Err(failure(
@@ -249,9 +265,22 @@ fn evaluate(p: program::Program, args: &[String]) -> Result<i32> {
         output: 64 << 20,
         ..Limits::default()
     };
-    let o = run(&m, m.entry, &input, args, &limits);
+    let o = run(&m, m.entry, &input, &opt.args, &limits);
     io::Write::write_all(&mut io::stdout(), &o.out).map_err(driver::io_error)?;
     io::Write::write_all(&mut io::stderr(), &o.err).map_err(driver::io_error)?;
+    // The evaluator can name the line; generated code only prints CODE@BYTE.
+    if let Some(t) = trap_at(&o.err, source, sources) {
+        let where_ = t["file"]
+            .as_str()
+            .or_else(|| t["module"].as_str())
+            .unwrap_or(opt.file.as_str());
+        eprintln!(
+            "  at {where_}:{}:{}  {}",
+            t["line"],
+            t["column"],
+            t["text"].as_str().unwrap_or_default()
+        );
+    }
     match o.end {
         End::Exit(status) => Ok(status),
         End::Native(k) => {
@@ -327,20 +356,26 @@ fn launch(image: &link::Image, opt: &Options) {
 
 /// Run tests in the evaluator and report every failure. None when a test
 /// needs more than it offers.
-fn check_tests(p: &program::Program, opt: &Options) -> Option<i32> {
+fn check_tests(
+    p: &program::Program,
+    opt: &Options,
+    source: &str,
+    sources: Option<&modules::Sources>,
+) -> Option<i32> {
     use ir::eval::{End, Limits, run};
     let m = p.module.as_ref()?.as_ref().ok()?;
     let limits = Limits {
         fuel: 50_000_000,
         ..Limits::default()
     };
-    let mut failures = Vec::new();
+    let mut failures: Vec<(&String, String, Option<Value>)> = Vec::new();
     for (name, f) in p.tests.iter().zip(&p.roots) {
         let o = run(m, *f as u32, &[], &[], &limits);
         match o.end {
             End::Exit(1) if o.err.is_empty() => {}
             End::Exit(_) => {
-                failures.push((name, String::from_utf8_lossy(&o.err).trim().to_owned()));
+                let error = String::from_utf8_lossy(&o.err).trim().to_owned();
+                failures.push((name, error, trap_at(&o.err, source, sources)));
             }
             _ => return None,
         }
@@ -350,7 +385,17 @@ fn check_tests(p: &program::Program, opt: &Options) -> Option<i32> {
         let first = failures.first();
         let list: Vec<_> = failures
             .iter()
-            .map(|(name, error)| json!({"test":name,"error":error}))
+            .map(|(name, error, at)| {
+                let mut row = json!({"test":name,"error":error});
+                if let Some(at) = at {
+                    for key in ["code", "file", "module", "start", "line", "column", "text"] {
+                        if !at[key].is_null() {
+                            row[key] = at[key].clone();
+                        }
+                    }
+                }
+                row
+            })
             .collect();
         println!(
             "{}",
@@ -366,15 +411,27 @@ fn check_tests(p: &program::Program, opt: &Options) -> Option<i32> {
         {
             println!("pass  {name}");
         }
-        for (name, error) in &failures {
+        for (name, error, at) in &failures {
             eprintln!("FAIL  {name}  {error}");
+            if let Some(at) = at {
+                let where_ = at["file"]
+                    .as_str()
+                    .or_else(|| at["module"].as_str())
+                    .unwrap_or(opt.file.as_str());
+                eprintln!(
+                    "  at {where_}:{}:{}  {}",
+                    at["line"],
+                    at["column"],
+                    at["text"].as_str().unwrap_or_default()
+                );
+            }
         }
         println!("{}/{total} passed", total - failed);
     }
     Some(i32::from(failed != 0))
 }
 
-fn execute(opt: &Options, src: &str) -> Result<i32> {
+fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Result<i32> {
     match opt.cmd.as_str() {
         "serve" => return agent::serve(),
         "doc" if opt.file.is_empty() => {
@@ -435,7 +492,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     }
     drop(nodes);
     if opt.cmd == "eval" {
-        return evaluate(p, &opt.args);
+        return evaluate(p, opt, src, sources);
     }
     #[cfg(all(windows, larp_jit))]
     if opt.target == "host"
@@ -515,7 +572,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         return Ok(0);
     }
     if goal == program::Goal::Test
-        && let Some(status) = check_tests(&p, opt)
+        && let Some(status) = check_tests(&p, opt, src, sources)
     {
         return Ok(status);
     }
@@ -571,18 +628,36 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     let success = out.status.success() && passed == p.tests.len();
     let failed = if success { None } else { names.lines().last() };
     let msg = String::from_utf8_lossy(&out.stderr);
+    let at = trap_at(&out.stderr, src, sources);
+    let mut data = json!({"ok":success,"file":opt.file,"passed":passed,"total":p.tests.len(),
+        "failed":failed,"runtime_error":msg.trim(),"tests":p.tests,"version":env!("CARGO_PKG_VERSION")});
+    if let Some(at) = &at {
+        for key in ["code", "file", "module", "start", "line", "column", "text"] {
+            if !at[key].is_null() {
+                data[key] = at[key].clone();
+            }
+        }
+    }
     if opt.json {
-        println!(
-            "{}",
-            json!({"ok":success,"file":opt.file,"passed":passed,"total":p.tests.len(),
-            "failed":failed,"runtime_error":msg.trim(),"tests":p.tests,"version":env!("CARGO_PKG_VERSION")})
-        );
+        println!("{data}");
     } else {
         for name in names.lines().take(passed) {
             println!("pass  {name}");
         }
         if !success {
             eprintln!("FAIL  {}  {}", failed.unwrap_or("unknown"), msg.trim());
+            if let Some(at) = &at {
+                let where_ = at["file"]
+                    .as_str()
+                    .or_else(|| at["module"].as_str())
+                    .unwrap_or(opt.file.as_str());
+                eprintln!(
+                    "  at {where_}:{}:{}  {}",
+                    at["line"],
+                    at["column"],
+                    at["text"].as_str().unwrap_or_default()
+                );
+            }
         }
         println!("{passed}/{} passed", p.tests.len());
     }
@@ -602,7 +677,7 @@ pub fn run() -> i32 {
             src = read_source(&file)?;
             sources = modules::expand(&file, &mut src)?;
         }
-        execute(&opt, &src)
+        execute(&opt, &src, sources.as_ref())
     });
     match result {
         Ok(status) => status,
