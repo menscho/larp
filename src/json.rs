@@ -226,6 +226,7 @@ impl Json for bool {
     }
 }
 impl Json for str {
+    #[inline(never)]
     fn json(&self) -> Value {
         Text(self.to_owned())
     }

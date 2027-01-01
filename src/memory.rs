@@ -129,6 +129,7 @@ impl Quick {
 }
 
 impl Hasher for Quick {
+    #[inline(never)]
     fn write(&mut self, b: &[u8]) {
         let (words, rest) = b.as_chunks::<8>();
         for w in words {

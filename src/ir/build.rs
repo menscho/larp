@@ -38,6 +38,7 @@ struct Val {
     live: bool,
 }
 impl Val {
+    #[inline(never)]
     fn new(ty: Ty, one: Src) -> Self {
         Self {
             ty,
@@ -46,6 +47,7 @@ impl Val {
             live: false,
         }
     }
+    #[inline(never)]
     fn unit() -> Self {
         Self::new(Ty::Unit, Src::K(0))
     }
@@ -165,6 +167,7 @@ fn short(n: &Node, left: &mut u32) -> bool {
         }
 }
 
+#[inline(never)]
 pub fn build<'a>(
     functions: &'a [Function<'a>],
     (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
@@ -421,6 +424,7 @@ impl<'a> Builder<'a> {
             self.store(*t, base, Src::K((from + at) / size(*t)), s);
         }
     }
+    #[inline(never)]
     fn element(&mut self, ty: Ty, base: Src, k: Src) -> Src {
         let skip = self.bin(Bin::Mul, U64, k, Src::K(self.records.layout(ty).1));
         self.bin(Bin::Add, U64, base, skip)
@@ -440,6 +444,7 @@ impl<'a> Builder<'a> {
         }
         self.types(t).into_iter().map(|t| self.reg(t)).collect()
     }
+    #[inline(never)]
     fn assign(&mut self, regs: &[Reg], v: &Val) {
         for (d, s) in regs.iter().zip(v.parts()) {
             self.set(*d, s);
@@ -452,6 +457,7 @@ impl<'a> Builder<'a> {
         self.value(v.ty, &parts)
     }
     /// Keep a value across the evaluation of `later`.
+    #[inline(never)]
     fn pin(&mut self, v: Val, later: &[Node]) -> Val {
         if v.live && later.iter().any(writes) {
             self.copy(&v)
@@ -459,12 +465,14 @@ impl<'a> Builder<'a> {
             v
         }
     }
+    #[inline(never)]
     fn user(&self, op: &str) -> bool {
         self.symbols.contains_key(op)
     }
     fn leaves(&self, n: &Node) -> bool {
         leaves(n, &|op: &str| self.user(op))
     }
+    #[inline(never)]
     fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
@@ -893,6 +901,7 @@ impl<'a> Builder<'a> {
         self.scopes.pop();
         Ok(last)
     }
+    #[inline(never)]
     fn constant(&self, n: &Node) -> Option<u64> {
         u64::try_from(int_literal(n.atom().ok()?)?).ok()
     }

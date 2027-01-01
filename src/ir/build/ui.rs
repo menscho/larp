@@ -20,9 +20,11 @@ fn string<'a>(n: &'a Node) -> &'a str {
     };
     s
 }
+#[inline(never)]
 fn number(n: &Node) -> u64 {
     int_literal(n.atom().unwrap()).unwrap() as u64
 }
+#[inline(never)]
 fn wide(v: &mut Vec<u16>, s: &str) {
     v.extend(s.encode_utf16().chain([0]));
 }
@@ -36,6 +38,7 @@ fn choice(kind: &str) -> u64 {
 }
 
 impl<'a> Builder<'a> {
+    #[inline(never)]
     fn ui(&mut self, f: Sys, args: &[Src]) {
         self.host(Host::Sys(f), args, []);
     }
