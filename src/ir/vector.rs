@@ -459,6 +459,98 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         Some(())
     }
 
+    fn bytes(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        let mut init = start.checked_sub(1)?;
+        match ops[init] {
+            Branch {
+                op: Lt,
+                ty: U,
+                a: K(0),
+                b,
+                when: false,
+                to,
+            } if b == n && to as usize == end + 1 && self.edges[init] == 0 => {
+                init = init.checked_sub(1)?
+            }
+            _ if matches!(n,K(v) if v>0) => (),
+            _ => return None,
+        }
+        if !matches!(ops[init],Set {d,s:K(0)} if d==i) {
+            return None;
+        }
+        let strip = |body: &[Op]| match body.first() {
+            Some(Guard {
+                op: Lt,
+                ty: U,
+                a,
+                b,
+                ..
+            }) if *a == R(i) && *b == n => 1,
+            _ => 0,
+        };
+        let body = &ops[start..end - 1];
+        let body = &body[strip(body)..];
+        let (h, args) = match body {
+            [
+                Op::Store {
+                    ty: Ty::U(8),
+                    base,
+                    i: index,
+                    v,
+                },
+            ] if *index == R(i) => (Host::Vector("host_map8"), vec![*base, n, *v, K(0)]),
+            [
+                Load {
+                    ty: Ty::U(8),
+                    base: src,
+                    i: at,
+                    d,
+                },
+                tail @ ..,
+            ] if *at == R(i) => match &tail[strip(tail)..] {
+                [
+                    Op::Store {
+                        ty: Ty::U(8),
+                        base,
+                        i: index,
+                        v,
+                    },
+                ] if *index == R(i) && *v == R(*d) => (Host::Copy, vec![*src, n, *base]),
+                [
+                    Bin {
+                        op: Add,
+                        ty: Ty::U(8),
+                        d: t,
+                        a,
+                        b,
+                    },
+                    Op::Store {
+                        ty: Ty::U(8),
+                        base,
+                        i: index,
+                        v,
+                    },
+                ] if *index == R(i) && base == src && *a == R(*d) && *v == R(*t) => {
+                    (Host::Vector("host_map8"), vec![*base, n, *b, K(1)])
+                }
+                _ => return self.reduce(ops, start, end, i, n),
+            },
+            _ => return self.reduce(ops, start, end, i, n),
+        };
+        if !self.closed(&ops[start..=end], &[i])
+            || ops[start..end]
+                .iter()
+                .filter_map(super::pure)
+                .any(|r| args.contains(&R(r)))
+        {
+            return None;
+        }
+        ops[start] = kernel(h, &args, &[]);
+        ops[start + 1] = Set { d: i, s: n };
+        ops[start + 2..=end].fill(Set { d: i, s: R(i) });
+        Some(())
+    }
+
     fn reduce(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
         let body = &ops[start..end - 1];
         let body = match body {
@@ -541,24 +633,6 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         {
             return None;
         }
-        let mut init = start.checked_sub(1)?;
-        match ops[init] {
-            Branch {
-                op: Lt,
-                ty: U,
-                a: K(0),
-                b,
-                when: false,
-                to,
-            } if b == n && to as usize == end + 1 && self.edges[init] == 0 => {
-                init = init.checked_sub(1)?
-            }
-            _ if matches!(n,K(v) if v>0) => (),
-            _ => return None,
-        }
-        if !matches!(ops[init],Set {d,s:K(0)} if d==i) {
-            return None;
-        }
         ops[start] = kernel(h, &args, &[wide]);
         ops[start + 1] = Bin {
             op: Add,
@@ -616,7 +690,7 @@ pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> us
             if let Some(prefix) = facts.axpy(ops, start, end, i, n) {
                 prefixes.push((start, prefix));
             } else {
-                facts.reduce(ops, start, end, i, n);
+                facts.bytes(ops, start, end, i, n);
             }
         } else {
             facts.stride(ops, start, end, i, n);
@@ -679,6 +753,23 @@ mod tests {
         assert!(uses(
             include_str!("../../bench/sieve_fast.larp"),
             Host::Vector("host_count_bits")
+        ));
+    }
+
+    #[test]
+    fn byte_maps() {
+        let map = Host::Vector("host_map8");
+        assert!(uses(
+            "(buf a u8 1027) (map x a (+ x 1)) (print (sum a))",
+            map
+        ));
+        assert!(uses(
+            "(buf a u8 1027) (for j 0 1027 (put a j 42)) (print (sum a))",
+            map
+        ));
+        assert!(!uses(
+            "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))",
+            map
         ));
     }
 

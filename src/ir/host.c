@@ -139,6 +139,21 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
     else (void)l_copy(from, n, to, n);
 }
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
+L_HOST_AVX2 static void map256(uint8_t *p, uint64_t n, uint8_t key, _Bool add) {
+    typedef unsigned char bytes __attribute__((vector_size(32)));
+    for (; n >= 32; n -= 32, p += 32) {
+        bytes v = {0};
+        if (add) __builtin_memcpy(&v,p,32);
+        v += key;
+        __builtin_memcpy(p,&v,32);
+    }
+    for (uint64_t i = 0; i < n; ++i) p[i] = (add ? p[i] : 0) + key;
+}
+void host_map8(uint8_t *p, uint64_t n, uint64_t key, uint64_t add) {
+    if (n >= 32 && avx2()) map256(p,n,(uint8_t)key,add!=0);
+    else for (uint64_t i = 0; i < n; ++i) p[i] = (add ? p[i] : 0) + key;
+}
+
 uint64_t host_bit(const uint8_t *p, uint64_t i) { return l_bit_get(p,i); }
 void host_put_bit(uint8_t *p, uint64_t i, uint64_t v) { l_bit_put(p,i,v!=0); }
 uint64_t host_count_bits(const uint8_t *p, uint64_t n, uint64_t key) {
