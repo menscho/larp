@@ -489,6 +489,9 @@ fn deep_input_has_a_controlled_error() {
     );
     assert_eq!(check(&ok)["ok"], true);
     reject(&"(".repeat(20000), "E_LIMIT");
+    let double = |i| format!("(struct S{} (a S{i}) (b S{i}))", i + 1);
+    let nested: String = (0..40).map(double).collect();
+    reject(&format!("(struct S0 (a u8)){nested}(print 1)"), "E_LIMIT");
 }
 #[test]
 fn loops_borrows_order_and_conversions() {

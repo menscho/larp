@@ -21,6 +21,14 @@ __attribute__((naked)) void linux_start(void) {
             "add x1, sp, #24\n"
             "b start\n");
 }
+void *unix_map(uint64_t bytes) {
+    register uint64_t at __asm__("x0") = 0, size __asm__("x1") = bytes;
+    register uint64_t prot __asm__("x2") = 3, flags __asm__("x3") = 0x4022;
+    register uint64_t fd __asm__("x4") = -1, off __asm__("x5") = 0, id __asm__("x8") = 222;
+    __asm__ volatile ("svc #0" : "+r"(at) : "r"(size), "r"(prot), "r"(flags),
+                      "r"(fd), "r"(off), "r"(id) : "memory", "cc");
+    return (void *)at;
+}
 static int64_t call(int nr, int fd, const void *buf, uint64_t len) {
     register int64_t n __asm__("x0") = fd;
     register const void *p __asm__("x1") = buf;
@@ -43,6 +51,8 @@ int64_t l_syscall(int write, int fd, const void *p, uint64_t len) {
 OS int64_t read(int, void *, uint64_t);
 OS int64_t write(int, const void *, uint64_t);
 OS int *__error(void);
+OS void *mmap(void *, uint64_t, int, int, int, int64_t);
+void *unix_map(uint64_t bytes) { return mmap(0, bytes, 3, 0x1002, -1, 0); }
 OS _Noreturn void _exit(int);
 OS void *signal(int, void *);
 ABI _Noreturn void mac_start(int argc, char **argv) {

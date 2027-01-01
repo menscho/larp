@@ -538,15 +538,27 @@ impl Gen<'_> {
 }
 pub fn compile(m: &Module, limit: Option<u64>) -> Option<Object<'_>> {
     let mut g = Gen::new(m, false, &MACHINE);
-    // start receives argc and argv from the platform entry point.
-    g.a.imm(2, limit.unwrap_or(u64::MAX));
-    g.service("host_start");
-    g.calls.push((g.a.jump(true), m.entry));
-    g.service("host_exit");
     for i in order(m) {
         g.function(i)?;
     }
-    if g.regs.stack.iter().any(|&size| size > 700 << 10) || g.a.code.len() >= 1 << 27 {
+    // Emit start last, once the depth of every call is known.
+    let start = g.a.code.len() as u32;
+    g.a.imm(2, limit.unwrap_or(u64::MAX));
+    g.service("host_start");
+    let most = g.regs.depth(m, m.entry as usize);
+    if most > 700 << 10 {
+        g.a.imm(0, (most + (256 << 10)).div_ceil(4096));
+        g.service("host_stack");
+        g.a.emit(0x9100001f); // mov sp,x0
+    }
+    if m.arena() != 0 {
+        g.a.addr(0, STORAGE, 0);
+        g.a.imm(1, m.arena());
+        g.service("host_arena");
+    }
+    g.calls.push((g.a.jump(true), m.entry));
+    g.service("host_exit");
+    if g.a.code.len() >= 1 << 27 {
         return None;
     }
     for (at, f) in g.calls.drain(..) {
@@ -577,7 +589,7 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Option<Object<'_>> {
     object.symbols.push(crate::link::Symbol {
         name: "start",
         section: Some(0),
-        value: 0,
+        value: start,
         public: true,
     });
     Some(object)
