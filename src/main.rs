@@ -9,6 +9,7 @@ mod expand;
 mod ir;
 mod json;
 mod link;
+mod macho;
 mod memory;
 mod modules;
 mod observe;
@@ -50,7 +51,7 @@ const HELP: &str = concat!(
 
   --backend auto|fast|direct   auto embeds the output of a short program without
                    input, fast never does, direct requires it
-  --target host|linux-x64|wasm32-wasi   build target
+  --target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi   build target
   --timeout-ms N   stop a run or test after N milliseconds
   --max-output N   enforce a stdout byte limit on generated programs
   --max-bytes N    reject more than N bytes of declared, reachable buffers
@@ -303,7 +304,7 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
 
 /// Run the program in this process, which then ends with its status. Returns
 /// only if that is not possible.
-#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(larp_jit)]
 fn launch(image: &link::Image, opt: &Options) {
     if let Some(ms) = opt.timeout {
         let file = opt.file.clone();
@@ -504,7 +505,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         return Ok(status);
     }
     // A window needs the manifest in the resources of a file.
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     if goal != program::Goal::Test && !p.ui {
         launch(&driver::generate(&p, opt)?, opt);
     }

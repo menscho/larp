@@ -296,7 +296,7 @@
     "larp run FILE [--timeout-ms N] [--max-output N] [-- ARG...]",
     "larp eval FILE [-- ARG...]",
     "larp test FILE [--json]",
-    "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|wasm32-wasi]",
+    "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi]",
     "larp doc [NAME]",
     "larp spec",
     "larp serve",

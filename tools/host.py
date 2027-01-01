@@ -22,13 +22,15 @@ def compile_host(source, *flags):
         sys.exit("zig is not on PATH")
     lib = pathlib.Path(zig).resolve().parent / "lib/include"
     sdk = ["-fgnuc-version=4.2.1", "-internal-isystem", str(lib.parent / "libc/include/any-windows-any")]
+    arm = "-DL_ARM" in flags
+    arch = "aarch64" if arm else "x86_64"
     done = subprocess.run(
-        [zig, "clang", "-cc1", "-triple", "x86_64-unknown-windows-gnu", "-emit-obj",
+        [zig, "clang", "-cc1", "-triple", arch + "-unknown-windows-gnu", "-emit-obj",
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
-         "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
+         "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "generic" if arm else "x86-64",
          "-tune-cpu", "generic",
-         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE else ["-Oz"]),
+         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE and not arm and "-DL_MAC_X64" not in flags else ["-Oz"]),
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
          *(["-fno-unroll-loops"] if source == SOURCE else []),
          *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
@@ -134,7 +136,13 @@ def test_host():
 if __name__ == "__main__":
     if "--test" in sys.argv:
         sys.exit(test_host())
-    for path, new in [(SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
+    arm = ("-DL_ARM", "-U_WIN32", "-U_WIN64", "-fno-jump-tables")
+    io = SOURCE.with_name("unix_io.c")
+    for path, new in [(SOURCE.with_name("mac.obj"), compile_host(SOURCE, "-DL_MAC_X64", *arm[1:])),
+                      (SOURCE.with_name("arm.obj"), compile_host(SOURCE, *arm)),
+                      (SOURCE.with_name("arm_linux.obj"), compile_host(io, *arm, "-DL_LINUX")),
+                      (SOURCE.with_name("arm_mac.obj"), compile_host(io, *arm)),
+                      (SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
                       (SOURCE.with_name("linux.obj"), compile_host(SOURCE, "-DL_LINUX", "-U_WIN32", "-U_WIN64")),
                       (SOURCE.with_suffix(".wasm"), compile_wasi()),
                       *((SOURCE.with_name(f"{name}.obj"), compile_host(SOURCE.with_name(f"{name}.c")))
