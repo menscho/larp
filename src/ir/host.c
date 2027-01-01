@@ -1,20 +1,42 @@
 /* Services for the built-in code generator. tools/host.py compiles this file
-   to host.obj, which is part of the compiler, so running a program needs no C
-   toolchain. Up to four integer arguments, Windows x64 calling convention.
+   into the embedded runtimes. Up to four integer or pointer arguments.
    Further results are left in host_more. */
 #define L_BUFFER
 #define L_FLOAT_PRINT
+#define L_JSON
 #define L_MAX_OUTPUT UINT64_MAX
 #include "../runtime.c"
+#ifndef L_WASI
 #define L_HOST_AVX2 __attribute__((target("avx2")))
+#ifdef L_LINUX
+static int has_avx2(void) {
+    unsigned a,b,c,d;
+    __asm__ volatile ("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(0),"c"(0));
+    if (a < 7) return 0;
+    __asm__ volatile ("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(1),"c"(0));
+    /* OSXSAVE, AVX and POPCNT. XCR0 must preserve both XMM and YMM. */
+    if ((c & 0x18800000) != 0x18800000) return 0;
+    __asm__ volatile ("xgetbv" : "=a"(a),"=d"(d) : "c"(0));
+    if ((a & 6) != 6) return 0;
+    __asm__ volatile ("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(7),"c"(0));
+    return (b & 32) != 0;
+}
+#else
 OS int __stdcall IsProcessorFeaturePresent(unsigned);
+static int has_avx2(void) { return IsProcessorFeaturePresent(40); }
+#endif
 static int cpu;
 void host_baseline(void) { cpu = -1; }
 static inline _Bool avx2(void) {
-    if (!cpu) cpu = IsProcessorFeaturePresent(40) ? 1 : -1;
-    return cpu > 0;
+    int mode = __atomic_load_n(&cpu, __ATOMIC_RELAXED);
+    if (!mode) {
+        mode = has_avx2() ? 1 : -1;
+        __atomic_store_n(&cpu,mode,__ATOMIC_RELAXED);
+    }
+    return mode > 0;
 }
 typedef char block32 __attribute__((vector_size(32)));
+#endif
 #include "../count.c"
 #include "../decimal.c"
 #include "../items.c"
@@ -33,7 +55,23 @@ const uint16_t *host_command;
 
 __attribute__((minsize)) void host_start(uint64_t limit, uint64_t args) {
     l_remaining = limit;
+#ifdef L_LINUX
+    l_argc = (int)*linux_stack;
+    l_argv = (char **)(linux_stack + 1);
+#elif defined(L_WASI)
+    if (args) {
+        size_t count, bytes;
+        if (l_sizes(&count, &bytes)) l_exit(101);
+        uint64_t size = (uint64_t)count * sizeof(char *) + bytes;
+        size_t page = __builtin_wasm_memory_grow(0, (size + 65535) >> 16);
+        if (page == (size_t)-1) l_exit(101);
+        l_argc = (int)count;
+        l_argv = (char **)(page << 16);
+        if (l_args(l_argv, (char *)(l_argv + count))) l_exit(101);
+    }
+#else
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
+#endif
 }
 
 void host_write(uint64_t fd, const uint8_t *p, uint64_t n) { l_write((int)fd, p, n); }
@@ -50,19 +88,26 @@ void host_hex(const uint8_t *p, uint64_t n) { l_print_hex(p, n); }
 void host_flush(void) { l_flush(); }
 uint64_t host_read(uint8_t *p, uint64_t n) { return l_read(p, n); }
 
+#ifndef L_WASI
 L_HOST_AVX2 static int scan256(l_digits *s, unsigned bits, _Bool sign) {
     return l_scan_mode(s, host_more, bits, sign, 1);
 }
+#endif
 static uint64_t digits(l_digits *s, uint8_t *p, uint64_t cap, unsigned bits, _Bool is_signed) {
     if (!s->buf) { s->buf = p; s->cap = cap; }
+#ifdef L_WASI
+    const int status = l_scan(s, host_more, bits, is_signed);
+#else
     const int status = avx2() ? scan256(s, bits, is_signed) :
                                 l_scan_mode(s, host_more, bits, is_signed, 0);
+#endif
     return status < 0 ? 2 : (uint64_t)status;
 }
 uint64_t host_digits(l_digits *s, uint8_t *p, uint64_t cap) { return digits(s, p, cap, 0, 0); }
 uint64_t host_digits_u(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 0); }
 uint64_t host_digits_i(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 1); }
 
+#ifndef L_WASI
 /* Sum a whole unchecked stream. Only a token split across reads needs
    a decimal carry. A separator can terminate an arbitrarily long token. */
 L_HOST_AVX2 static uint64_t sum256(uint8_t *p, uint64_t cap, uint64_t total) {
@@ -104,6 +149,7 @@ uint64_t host_sum_digits(l_digits *s, uint8_t *p, uint64_t cap, uint64_t total) 
     return status;
 }
 
+#endif
 static uint64_t item(l_items *s, int status) {
     host_more[0] = (uint64_t)s->item;
     host_more[1] = s->size;
@@ -128,6 +174,10 @@ uint64_t host_arg(uint64_t i) { return (uint64_t)l_arg(i, host_more); }
 uint64_t host_count8(const uint8_t *p, uint64_t n, uint64_t key) { return l_count_u8(p, n, (uint8_t)key); }
 uint64_t host_find8(const uint8_t *p, uint64_t n, uint64_t key) { return l_find_u8(p, n, (uint8_t)key); }
 uint64_t host_sum8(const uint8_t *p, uint64_t n) { return l_sum_u8(p, n); }
+#ifdef L_WASI
+void host_zero(uint8_t *p, uint64_t n) { l_zero(p,n); }
+void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) { (void)l_copy(from,n,to,n); }
+#else
 L_HOST_AVX2 static void zero256(uint8_t *p, uint64_t n) { l_zero(p, n); }
 L_HOST_AVX2 static void copy256(const uint8_t *p, uint64_t n, uint8_t *to) { (void)l_copy(p, n, to, n); }
 void host_zero(uint8_t *p, uint64_t n) {
@@ -138,7 +188,38 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
     if (n >= 128 && avx2()) copy256(from, n, to);
     else (void)l_copy(from, n, to, n);
 }
+#endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
+#ifndef L_WASI
+/* The low five index bits repeat every vector. At most 2*31*255
+   per pair, so the signed saturating add is exact. */
+L_HOST_AVX2 static uint64_t weighted256(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {
+    typedef short pairs __attribute__((vector_size(32)));
+    typedef int words __attribute__((vector_size(32)));
+    const block32 lanes = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                            16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};
+    while (n >= 32) {
+        words sum = {0};
+        unsigned groups = n >= 65536 ? 2048 : (unsigned)n/32;
+        n -= 32*groups;
+        do {
+            block32 v;
+            __builtin_memcpy(&v,p,32);
+            pairs w = __builtin_ia32_pmaddubsw256(v,lanes & (char)mask);
+            sum += __builtin_ia32_pmaddwd256(w,(pairs){0}+1);
+            p += 32;
+        } while (--groups);
+        for (unsigned j = 0; j < 8; ++j) total += sum[j];
+    }
+    for (uint64_t i = 0; i < n; ++i) total += (i & mask)*p[i];
+    return total;
+}
+uint64_t host_weighted(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {
+    if (avx2()) return weighted256(p,n,mask,total);
+    for (uint64_t i = 0; i < n; ++i) total += (i & mask)*p[i];
+    return total;
+}
+
 L_HOST_AVX2 static void map256(uint8_t *p, uint64_t n, uint8_t key, _Bool add) {
     typedef unsigned char bytes __attribute__((vector_size(32)));
     for (; n >= 32; n -= 32, p += 32) {
@@ -243,6 +324,7 @@ void host_axpy(double *dst, const double *src, uint64_t n, uint64_t bits) {
     else axpy(dst,src,n,bits);
 }
 
+#endif
 void host_dict(uint64_t *d, uint64_t keys, uint64_t bytes, uint64_t mask) {
     for (uint64_t i = 0; i <= mask / 2; ++i) d[L_INDEX + i] = 0;
     l_dict(d, keys, bytes, mask);
@@ -252,6 +334,9 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
     return (uint64_t)l_cut(p, n, (unsigned)sep, i, host_more);
 }
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
+#ifdef L_WASI
+uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p,n); }
+#else
 L_HOST_AVX2 static uint64_t utf256(const uint8_t *p, uint64_t n) {
     typedef unsigned char bytes __attribute__((vector_size(32)));
     uint64_t count = 0, need = 0;
@@ -292,5 +377,30 @@ uint64_t host_utf8(const uint8_t *p, uint64_t n) {
     return n >= 32 && avx2() ? utf256(p,n) : l_utf8(p,n);
 }
 
-__declspec(noreturn) void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
-__declspec(noreturn) void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+#endif
+_Noreturn void host_trap(const uint8_t *text, uint64_t n) { l_write(2, text, n); l_exit(101); }
+_Noreturn void host_exit(uint64_t status) { l_flush(); l_exit((unsigned)status); }
+
+uint64_t host_json_valid(const uint8_t *p, uint64_t n) {
+    return l_parse_json(p,n,0,0,0,0) != UINT64_MAX;
+}
+uint64_t host_json_get(const uint8_t *p, uint64_t n, const uint8_t *key, uint64_t size,
+                      uint8_t *out, uint64_t cap) {
+    return l_parse_json(p,n,key,size,out,cap);
+}
+uint64_t host_json_quote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_quote(p,n,out,cap);
+}
+uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap) {
+    return l_unquote(p,n,out,cap);
+}
+
+/* Pure workers can parse and split literals concurrently. Keep their second
+   result on the caller's stack instead of sharing host_more. */
+uint64_t host_worker_parse(const uint8_t *p, uint64_t n, unsigned bits, unsigned kind, uint64_t *more) {
+    if (kind == 2) return l_parse_float(p,n,bits == 32,more);
+    return l_parse_int(p,n,bits,kind == 1,more);
+}
+uint64_t host_worker_cut(const uint8_t *p, uint64_t n, unsigned sep, uint64_t i, uint64_t *more) {
+    return (uint64_t)l_cut(p,n,sep,i,more);
+}

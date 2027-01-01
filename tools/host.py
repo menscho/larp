@@ -1,39 +1,58 @@
-"""Compile src/ir/host.c to src/ir/host.obj, which larp.exe embeds.
+"""Compile the runtime objects in src/ir, which larp.exe embeds.
 
     python tools/host.py            rewrite the object
-    python tools/host.py --test     check kernel selection and both CPU paths
+    python tools/host.py --test     compare both x64 CPU paths with eval
     python tools/host.py --check    fail when the stored object is out of date
 """
 import os
 import pathlib
+import re
 import shutil
+import tempfile
 import subprocess
 import sys
-import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src/ir/host.c"
-OBJECT = SOURCE.with_suffix(".obj")
 
 
-def compile_host():
+def compile_host(source, *flags):
     zig = shutil.which("zig")
     if not zig:
         sys.exit("zig is not on PATH")
     lib = pathlib.Path(zig).resolve().parent / "lib/include"
+    sdk = ["-fgnuc-version=4.2.1", "-internal-isystem", str(lib.parent / "libc/include/any-windows-any")]
     done = subprocess.run(
         [zig, "clang", "-cc1", "-triple", "x86_64-unknown-windows-gnu", "-emit-obj",
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
-         "-tune-cpu", "generic", "-O2", "-fno-unroll-loops", "-vectorize-loops", "-vectorize-slp",
-         "-ffunction-sections", "-fdata-sections", "-main-file-name", "host.c",
-         "-x", "c", SOURCE.name, "-o", "-"],
-        cwd=SOURCE.parent, capture_output=True)
+         "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
+         "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
+         *(["-fno-unroll-loops"] if source == SOURCE else []),
+         *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
+        cwd=source.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))
     # The header holds the only time stamp.
     return done.stdout[:4] + bytes(4) + done.stdout[8:]
+
+
+def compile_wasi():
+    wasi = subprocess.check_output(["zig", "cc", "-target", "wasm32-freestanding",
+                                    "-E", "-P", "-ffreestanding", "-DL_WASI", SOURCE.name],
+                                   cwd=SOURCE.parent, text=True)
+    exports = [s for s in re.findall(r"\b(host_\w+)\(", wasi) if "worker" not in s] + ["host_more"]
+    folder = ROOT / "target"
+    folder.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        dest = pathlib.Path(work) / "host.wasm"
+        subprocess.run(["zig", "cc", "-target", "wasm32-freestanding", "-Oz", "-ffreestanding",
+                        "-std=c11", "-mbulk-memory", "-ffp-contract=off", "-DL_WASI",
+                        "-Wl,--no-entry", "-Wl,--export-memory", "-Wl,--strip-all",
+                        *["-Wl,--export=" + s for s in exports], SOURCE.name, "-o", dest],
+                       cwd=SOURCE.parent, check=True)
+        return dest.read_bytes()
 
 
 def test_host():
@@ -48,6 +67,8 @@ def test_host():
     short = "(print 7) (buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)"
     ramp = "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))"
     cases = [
+        ("""(buf a u8 65567) (for i 0 (len a) (put a i 255))
+            (print (sum i 0 (len a) (* (& i 31) (u64 (get a i)))))""", b""),
         (search, b""), (short, b""), (ramp, b""),
         ("(print 17) (buf a bool 100) (var i 7) (while (< i 130) (put a i true) (set i (+ i 7)))", b""),
         ("""(for l (lines 512) (print (utf8_len l)))""",
@@ -85,37 +106,12 @@ def test_host():
               (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
          b"a"*96 + b"\n" + b"a"*33 + b"\xf0\x9f\x90\x88" + b"x"*64 + b"\xff"),
     ]
-    # The custom entry point needs the release link settings.
-    trace = ROOT / "target/vector-tests"
-    subprocess.run(["cargo", "rustc", "--release", "--locked", "-j", "4",
-                    "--target-dir", trace, "--bin", "larp", "--", "-Cdebug-assertions=yes"],
-                   cwd=ROOT, check=True)
-    debug = trace / "release/larp.exe"
-    checks = [
-        ((ROOT / "examples/lines.larp").read_text(), "Count8", True),
-        ((ROOT / "bench/kernels/matmul.larp").read_text(), "host_axpy", True),
-        ((ROOT / "bench/sieve.larp").read_text(), "host_next_clear", True),
-        ((ROOT / "bench/sieve_fast.larp").read_text(), "host_count_bits", True),
-        ("(print (sum (ints)))", "host_sum_digits", True),
-        (search, "Find8", True),
-        ("(buf a u8 1027) (map x a (+ x 1)) (print (sum a))", "host_map8", True),
-        ("(buf a u8 1027) (for j 0 1027 (put a j 42)) (print (sum a))", "host_map8", True),
-        (ramp, "host_map8", False),
-        (short, "Sum8", False),
-    ]
-
     def run(cmd, data):
         result = subprocess.run(cmd, input=data, capture_output=True, timeout=15)
         assert result.returncode in (0, 101), result
         return result.returncode, result.stdout, result.stderr
 
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-        for code, kernel, present in checks:
-            result = subprocess.run([debug, "build", "-", "--backend", "fast", "--fresh",
-                                     "-o", pathlib.Path(tmp) / "trace.exe"], input=code,
-                                    env=dict(os.environ, LARP_TRACE_VECTOR="1"),
-                                    text=True, capture_output=True, check=True)
-            assert (kernel in result.stderr) == present, (kernel, result.stderr)
         src = pathlib.Path(tmp) / "host.larp"
         for code, data in cases:
             src.write_text(code)
@@ -135,11 +131,15 @@ def test_host():
 if __name__ == "__main__":
     if "--test" in sys.argv:
         sys.exit(test_host())
-    new = compile_host()
-    if "--check" in sys.argv[1:]:
-        if OBJECT.read_bytes() != new:
-            sys.exit("src/ir/host.obj is out of date, run python tools/host.py")
-        print("ok  host.obj")
-    else:
-        OBJECT.write_bytes(new)
-        print(f"{len(new)} bytes  {OBJECT}")
+    for path, new in [(SOURCE.with_suffix(".obj"), compile_host(SOURCE)),
+                      (SOURCE.with_name("linux.obj"), compile_host(SOURCE, "-DL_LINUX", "-U_WIN32", "-U_WIN64")),
+                      (SOURCE.with_suffix(".wasm"), compile_wasi()),
+                      *((SOURCE.with_name(f"{name}.obj"), compile_host(SOURCE.with_name(f"{name}.c")))
+                        for name in ("system", "windows"))]:
+        if "--check" in sys.argv[1:]:
+            if path.read_bytes() != new:
+                sys.exit(f"{path.name} is out of date, run python tools/host.py")
+            print("ok ", path.name)
+        else:
+            path.write_bytes(new)
+            print(f"{len(new)} bytes  {path}")

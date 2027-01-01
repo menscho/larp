@@ -42,14 +42,14 @@ static inline uint64_t l_horizontal(l_lanes v) {
 
 /* Windows enables the AVX2 instruction set only with OS state support.
    Small views avoid dispatch overhead. Size builds retain one scalar path. */
-#if defined(_WIN64) && defined(__x86_64__) && defined(__clang__) && L_WIDTH == 16 && !defined(LARP_SMALL)
+#if (defined(_WIN64) || defined(L_HOST_AVX2)) && defined(__x86_64__) && defined(__clang__) && L_WIDTH == 16 && !defined(LARP_SMALL)
 #define L_DISPATCH
 #ifdef L_HOST_AVX2
 #define L_HAS_AVX2 avx2
 #else
 #define L_HAS_AVX2() IsProcessorFeaturePresent(40)
 #endif
-#ifndef L_WINSDK
+#if !defined(L_WINSDK) && !defined(L_HOST_AVX2)
 OS int __stdcall IsProcessorFeaturePresent(unsigned);
 #endif
 __attribute__((target("avx2"))) static uint64_t l_scan256(const uint8_t *p,uint64_t n,uint8_t key,int count){

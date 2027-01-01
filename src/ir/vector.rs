@@ -51,7 +51,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
 
     // A bit representation is private to one allocation. Count *all* uses:
     // passing the buffer, taking a slice or observing its bytes rules it out.
-    fn flags(&self, ops: &mut [Op]) {
+    fn flags(&self, ops: &mut [Op], threaded: bool) {
         let mut uses = vec![0; self.reads.len()];
         let mut local = vec![false; uses.len()];
         let mut strided = local.clone();
@@ -107,7 +107,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                 Load { d, i, .. } => {
                     let (d, i) = (*d, *i);
                     ops[k] = self
-                        .skip(ops, k, i, d, r)
+                        .skip(threaded, ops, k, i, d, r)
                         .unwrap_or_else(|| kernel(Host::Vector("host_bit"), &[R(r), i], &[d]));
                 }
                 Op::Store { i, v, .. } => {
@@ -131,33 +131,23 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         }
     }
 
-    fn skip(&self, ops: &[Op], k: usize, i: Src, d: Reg, r: Reg) -> Option<Op> {
+    fn skip(&self, threaded: bool, ops: &[Op], k: usize, i: Src, d: Reg, r: Reg) -> Option<Op> {
+        if threaded {
+            return None;
+        }
         let R(index) = i else { return None };
-        let Guard {
-            op: Lt,
-            ty: U,
+        let Branch {
+            op: Ne,
+            ty: Ty::Bool,
             a,
-            b: cap,
-            ..
-        } = ops[k.checked_sub(1)?]
+            b: K(0),
+            when: true,
+            to,
+        } = *ops.get(k + 1)?
         else {
             return None;
         };
-        let [
-            Branch {
-                op: Ne,
-                ty: Ty::Bool,
-                a: test,
-                b: K(0),
-                when: false,
-                to,
-            },
-            Jump { to: inc },
-        ] = ops.get(k + 1..k + 3)?
-        else {
-            return None;
-        };
-        let j = *inc as usize;
+        let j = to as usize;
         let [
             Bin {
                 op: Add,
@@ -178,17 +168,24 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         else {
             return None;
         };
-        if a != i
-            || *test != R(d)
-            || *to as usize != k + 3
+        let cap = match ops.get(*back as usize)? {
+            Guard {
+                op: Lt,
+                ty: U,
+                a,
+                b,
+                ..
+            } if *back as usize + 1 == k && *a == i && self.edges[k] == 0 => *b,
+            _ if *back as usize == k => *n,
+            _ => return None,
+        };
+        if a != R(d)
             || *next != index
             || *old != i
             || *lhs != i
-            || *back as usize != k - 1
             || *n == i
             || *n == R(d)
             || cap == i
-            || self.edges[k] != 0
         {
             return None;
         }
@@ -199,19 +196,13 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         ))
     }
 
-    fn stride(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+    fn stride(&self, ops: &mut [Op], start: usize, end: usize, test: Reg, n: Src) -> Option<()> {
+        let k = end.checked_sub(3)?;
         let [
-            Guard {
-                op: Lt,
-                ty: U,
-                a,
-                b: cap,
-                ..
-            },
             Op::Store {
                 ty: Ty::Bool,
-                base,
-                i: index,
+                base: R(base),
+                i: R(i),
                 v: K(1),
             },
             Bin {
@@ -222,172 +213,120 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                 b: step,
             },
             Set { d, s: R(tmp) },
-        ] = &ops[start..end]
+        ] = ops.get(k..end)?
         else {
             return None;
         };
-        if *a != R(i)
-            || *index != R(i)
-            || *old != R(i)
+        let cap = match ops.get(start..k)? {
+            [
+                Guard {
+                    op: Lt,
+                    ty: U,
+                    a,
+                    b,
+                    ..
+                },
+            ] if *a == R(*i) => *b,
+            [] => n,
+            _ => return None,
+        };
+        if *old != R(*i)
             || *t != *tmp
-            || *d != i
-            || [*base, *step, *cap, n].contains(&R(i))
-            || !self.closed(&ops[start..=end], &[i])
+            || *d != *i
+            || (test != *i && test != *t)
+            || [R(*base), *step, cap, n]
+                .iter()
+                .any(|v| *v == R(*i) || *v == R(*t))
+            || !self.closed(&ops[start..=end], &[*i])
         {
             return None;
         }
-        // Stop at the first unproven index. The original loop backedge and
-        // guard then report precisely the scalar trap, including its position.
-        let (base, step, cap, t) = (*base, *step, *cap, *t);
-        ops[start + 1] = Bin {
+        // Return to the scalar guard when the next mark exceeds the view.
+        let (base, i, step, t) = (*base, *i, *step, *t);
+        ops[k] = Bin {
             op: Min,
             ty: U,
             d: t,
             a: cap,
             b: n,
         };
-        ops[start + 2] = kernel(Host::Vector("host_mark"), &[base, R(i), R(t), step], &[i]);
-        ops[start + 3] = Set { d: i, s: R(i) };
+        ops[k + 1] = kernel(
+            Host::Vector("host_mark"),
+            &[R(base), R(i), R(t), step],
+            &[t],
+        );
         Some(())
     }
 
-    // Build a checked fast path for dst[row+j] += scale * src[row+j].
-    // Fall through from the zero initializer only. Either failed range
-    // check enters the old loop at j=0, preserving the first trap.
-    fn axpy(&self, ops: &[Op], start: usize, end: usize, i: Reg, len: Src) -> Option<Vec<Op>> {
-        let K(n) = len else { return None };
-        if n < 8
-            || end - start != 12
-            || !matches!(ops[start.checked_sub(1)?],Set {d,s:K(0)} if d==i)
+    // Range analysis removed both guards and loop motion formed row pointers.
+    // Accept only straight-line invariant arithmetic after the initialization.
+    fn axpy(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, len: Src) -> Option<()> {
+        let [
+            Load {
+                ty: Ty::F(64),
+                base: dst,
+                i: x,
+                d: old,
+            },
+            Load {
+                ty: Ty::F(64),
+                base: src,
+                i: y,
+                d: value,
+            },
+            Bin {
+                op: Mul,
+                ty: Ty::F(64),
+                a: scale,
+                b,
+                d: prod,
+            },
+            Bin {
+                op: Add,
+                ty: Ty::F(64),
+                a: left,
+                b: right,
+                d,
+            },
+            Op::Store {
+                ty: Ty::F(64),
+                base: out,
+                i: at,
+                v,
+            },
+        ] = &ops[start..end - 1]
+        else {
+            return None;
+        };
+        let args = [*dst, *src, len, *scale];
+        if !matches!(len,K(n) if n>=8)
+            || *x != R(i)
+            || *y != *x
+            || *b != R(*value)
+            || *left != R(*old)
+            || *right != R(*prod)
+            || out != dst
+            || at != x
+            || *v != R(*d)
+            || ops[start..end]
+                .iter()
+                .filter_map(super::pure)
+                .any(|r| args.contains(&R(r)))
             || !self.closed(&ops[start..=end], &[i])
         {
             return None;
         }
-        let body = &ops[start..end];
-        let mut fast = Vec::new();
-        let invariant = |s: Src| !body.iter().any(|op| super::pure(op).map(R) == Some(s));
-        let mut row = |k: usize| {
-            let Bin {
-                op: Mul,
-                ty: U,
-                a,
-                b,
-                d: t,
-            } = body[k]
-            else {
-                return None;
-            };
-            let Bin {
-                op: Add,
-                ty: U,
-                a: x,
-                b: y,
-                d: offset,
-            } = body[k + 1]
-            else {
-                return None;
-            };
-            let Guard {
-                op: Lt,
-                ty: U,
-                a: checked,
-                b: K(cap),
-                ..
-            } = body[k + 2]
-            else {
-                return None;
-            };
-            let Load {
-                ty: Ty::F(64),
-                base,
-                i: index,
-                d,
-            } = body[k + 3]
-            else {
-                return None;
-            };
-            if x != R(t)
-                || y != R(i)
-                || checked != R(offset)
-                || index != checked
-                || ![a, b, base].into_iter().all(invariant)
-            {
-                return None;
-            }
-            fast.push(body[k].clone());
-            fast.push(Branch {
-                op: Le,
-                ty: U,
-                a: x,
-                b: K(cap.checked_sub(n)?),
-                when: false,
-                to: start as u32,
-            });
-            fast.push(Bin {
-                op: Shl,
-                ty: U,
-                a: x,
-                b: K(3),
-                d: offset,
-            });
-            fast.push(Bin {
-                op: Add,
-                ty: U,
-                a: base,
-                b: R(offset),
-                d: offset,
-            });
-            Some((base, index, R(d), R(offset)))
-        };
-        let (base, index, old, dst) = row(0)?;
-        let (_, _, value, src) = row(4)?;
-        let Bin {
-            op: Mul,
-            ty: Ty::F(64),
-            a: scale,
-            b,
-            d: prod,
-        } = body[8]
-        else {
-            return None;
-        };
-        let Bin {
-            op: Add,
-            ty: Ty::F(64),
-            a: left,
-            b: right,
-            d,
-        } = body[9]
-        else {
-            return None;
-        };
-        let Op::Store {
-            ty: Ty::F(64),
-            base: out,
-            i: at,
-            v,
-        } = body[10]
-        else {
-            return None;
-        };
-        if !invariant(scale)
-            || b != value
-            || left != old
-            || right != R(prod)
-            || out != base
-            || at != index
-            || v != R(d)
-        {
+        let mut init = start.checked_sub(1)?;
+        while matches!(ops[init],Bin {d,..} if d!=i) && self.edges[init] == 0 {
+            init = init.checked_sub(1)?;
+        }
+        if !matches!(ops[init],Set {d,s:K(0)} if d==i) {
             return None;
         }
-        fast.push(kernel(
-            Host::Vector("host_axpy"),
-            &[dst, src, len, scale],
-            &[],
-        ));
-        fast.push(Set { d: i, s: len });
-        fast.push(Jump { to: end as u32 + 1 });
-        Some(fast)
+        ops[start] = kernel(Host::Vector("host_axpy"), &args, &[]);
+        ops[start + 1] = Set { d: i, s: len };
+        ops[start + 2..=end].fill(Set { d: i, s: R(i) });
+        Some(())
     }
 
     fn digits(&self, ops: &mut [Op], k: usize) -> Option<()> {
@@ -484,14 +423,20 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
     // An early exit sets the user's destination only on a hit.
     fn find(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
         self.starts_at_zero(ops, start, end, i, n)?;
+        let body = match &ops[start..end - 1] {
+            [
+                Guard {
+                    op: Lt,
+                    ty: U,
+                    a,
+                    b,
+                    ..
+                },
+                tail @ ..,
+            ] if *a == R(i) && *b == n => tail,
+            body => body,
+        };
         let [
-            Guard {
-                op: Lt,
-                ty: U,
-                a,
-                b,
-                ..
-            },
             Load {
                 ty: Ty::U(8),
                 base,
@@ -508,13 +453,11 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
             },
             Set { d: out, s },
             Jump { to: stop },
-        ] = &ops[start..end - 1]
+        ] = body
         else {
             return None;
         };
-        if *a != R(i)
-            || *b != n
-            || *index != R(i)
+        if *index != R(i)
             || *value != R(*d)
             || *to as usize != end - 1
             || *s != R(i)
@@ -541,6 +484,9 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
 
     fn bytes(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
         self.starts_at_zero(ops, start, end, i, n)?;
+        if self.weighted(ops, start, end, i, n).is_some() {
+            return Some(());
+        }
         let strip = |body: &[Op]| match body.first() {
             Some(Guard {
                 op: Lt,
@@ -609,6 +555,73 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
             return None;
         }
         ops[start] = kernel(h, &args, &[]);
+        ops[start + 1] = Set { d: i, s: n };
+        ops[start + 2..=end].fill(Set { d: i, s: R(i) });
+        Some(())
+    }
+
+    fn weighted(&self, ops: &mut [Op], start: usize, end: usize, i: Reg, n: Src) -> Option<()> {
+        let [
+            Bin {
+                op: And,
+                ty: U,
+                a,
+                b: K(mask),
+                d: weight,
+            },
+            Load {
+                ty: Ty::U(8),
+                base,
+                i: index,
+                d: byte,
+            },
+            Cast {
+                from: Ty::U(8),
+                to: U,
+                a: input,
+                d: wide,
+            },
+            Bin {
+                op: Mul,
+                ty: U,
+                a: x,
+                b: y,
+                d: product,
+            },
+            Bin {
+                op: Add,
+                ty: U,
+                a: old,
+                b: value,
+                d: sum,
+            },
+        ] = &ops[start..end - 1]
+        else {
+            return None;
+        };
+        if *mask > 31
+            || *a != R(i)
+            || *index != R(i)
+            || *input != R(*byte)
+            || *x != R(*weight)
+            || *y != R(*wide)
+            || *old != R(*sum)
+            || *value != R(*product)
+            || *sum == i
+            || ops[start..end]
+                .iter()
+                .filter_map(super::pure)
+                .any(|r| [*base, n].contains(&R(r)))
+            || !self.closed(&ops[start..=end], &[*sum, i])
+        {
+            return None;
+        }
+        let sum = *sum;
+        ops[start] = kernel(
+            Host::Vector("host_weighted"),
+            &[*base, n, K(*mask), R(sum)],
+            &[sum],
+        );
         ops[start + 1] = Set { d: i, s: n };
         ops[start + 2..=end].fill(Set { d: i, s: R(i) });
         Some(())
@@ -710,7 +723,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
     }
 }
 
-pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> usize) {
+pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize, threaded: bool) {
     let mut facts = Facts {
         local,
         reads: vec![0; names],
@@ -724,7 +737,7 @@ pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> us
             facts.edges[t] += 1;
         }
     }
-    let mut prefixes = Vec::new();
+
     for end in 0..ops.len() {
         if let Jump { to } = ops[end]
             && to as usize <= end
@@ -753,42 +766,109 @@ pub(super) fn rewrite(ops: &mut Vec<Op>, names: usize, local: impl Fn(Reg) -> us
         if matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if r==i && d==i) {
             if facts.edges[end - 1] == 1 {
                 facts.find(ops, start, end, i, n);
-            } else if facts.edges[end - 1] == 0
-                && let Some(prefix) = facts.axpy(ops, start, end, i, n)
-            {
-                prefixes.push((start, prefix));
-            } else if facts.edges[end - 1] == 0 {
+            } else if facts.edges[end - 1] == 0 && facts.axpy(ops, start, end, i, n).is_none() {
                 facts.bytes(ops, start, end, i, n);
             }
         } else if facts.edges[end - 1] == 0 {
             facts.stride(ops, start, end, i, n);
         }
     }
-    facts.flags(ops);
-    if !prefixes.is_empty() {
-        let mut positions = vec![0; ops.len() + 1];
-        let mut prefixes = prefixes.into_iter().peekable();
-        for (i, op) in std::mem::take(ops).into_iter().enumerate() {
-            if prefixes.peek().is_some_and(|(k, _)| *k == i) {
-                ops.extend(prefixes.next().unwrap().1);
-            }
-            positions[i] = ops.len() as u32;
-            ops.push(op);
-        }
-        *positions.last_mut().unwrap() = ops.len() as u32;
-        for op in ops.iter_mut() {
-            if let Jump { to } | Branch { to, .. } = op {
-                *to = positions[*to as usize];
-            }
-        }
+    facts.flags(ops, threaded);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        program::{Goal, compile},
+        syntax,
+    };
+
+    fn uses(src: &str, kernel: Host) -> bool {
+        let nodes = syntax::parse(src).unwrap();
+        let p = compile(&nodes, Goal::Run(false), None, None).unwrap();
+        let mut m = p.module.unwrap().ok().unwrap();
+        crate::ir::opt::optimize(&mut m);
+        m.funcs.into_iter().any(|mut f| {
+            rewrite(&mut f.ops, m.regs.len(), |r| r as usize, false);
+            f.ops
+                .iter()
+                .any(|o| matches!(o,Op::Host{h,..} if *h==kernel))
+        })
     }
-    // tools/host.py checks kernel selection as well as native results.
-    #[cfg(debug_assertions)]
-    if std::env::var_os("LARP_TRACE_VECTOR").is_some() {
-        for op in ops {
-            if let Op::Host { h, .. } = op {
-                eprintln!("{h:?}");
-            }
-        }
+
+    #[test]
+    fn weighted() {
+        assert!(uses(
+            include_str!("../../bench/kernels/histogram.larp"),
+            Host::Vector("host_weighted")
+        ));
+    }
+
+    #[test]
+    fn rows() {
+        assert!(uses(
+            include_str!("../../bench/kernels/matmul.larp"),
+            Host::Vector("host_axpy")
+        ));
+    }
+
+    #[test]
+    fn flags() {
+        assert!(uses(
+            include_str!("../../bench/sieve.larp"),
+            Host::Vector("host_next_clear")
+        ));
+        assert!(uses(
+            include_str!("../../bench/sieve_fast.larp"),
+            Host::Vector("host_count_bits")
+        ));
+    }
+
+    #[test]
+    fn search() {
+        assert!(uses(
+            "(buf b u8 130) (put b 63 42)
+            (for v 41 44
+              (var at 999)
+              (let key (u8 v))
+              (for i 0 (len b)
+                (if (== (get b i) key) (do (set at i) (break))))
+              (print at))",
+            Host::Find8
+        ));
+    }
+
+    #[test]
+    fn byte_maps() {
+        let map = Host::Vector("host_map8");
+        assert!(uses(
+            "(buf a u8 1027) (map x a (+ x 1)) (print (sum a))",
+            map
+        ));
+        assert!(uses(
+            "(buf a u8 1027) (for j 0 1027 (put a j 42)) (print (sum a))",
+            map
+        ));
+        assert!(!uses(
+            "(buf a u8 1027) (for j 0 1027 (put a j (u8 j))) (print (sum a))",
+            map
+        ));
+    }
+
+    #[test]
+    fn reductions() {
+        assert!(uses(
+            include_str!("../../examples/lines.larp"),
+            Host::Count8
+        ));
+        assert!(uses(
+            "(print (sum (ints)))",
+            Host::Vector("host_sum_digits")
+        ));
+        assert!(!uses(
+            "(buf b u8 5) (var n 0) (for i 0 6 (set n (+ n (u64 (get b i))))) (print n)",
+            Host::Sum8
+        ));
     }
 }
