@@ -67,6 +67,13 @@ impl<'a> Section<'a> {
 impl<'a> Object<'a> {
     /// Resolve the host's I/O calls before marking reachable sections.
     pub fn io(&mut self, buffered: bool) {
+        // Short runtime functions have no alignment requirement on x64.
+        // Leave the loop alignment of the larger kernels intact.
+        for section in &mut self.sections {
+            if section.flags & CODE != 0 && section.size < 192 {
+                section.align = 1;
+            }
+        }
         for s in &mut self.symbols {
             s.name = match (s.name, buffered) {
                 ("io_flush", true) => "io_drain",

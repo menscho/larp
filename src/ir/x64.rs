@@ -1468,6 +1468,10 @@ impl Gen<'_> {
             .chain((0..16).map(Loc::X))
             .filter(|l| saved(*l) && used & bit(*l) != 0)
             .collect();
+        // Only startup calls the entry, and it never returns to its caller.
+        if index == self.m.entry as usize {
+            self.keep.clear();
+        }
         self.slots = (slots.len() as u32).next_multiple_of(2);
         let calling = ops
             .iter()
@@ -1770,7 +1774,7 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
     let at = g.a.call();
     g.calls.push((at, m.entry));
-    g.a.load(RCX, Rm::Reg(RAX));
+    g.a.extend(RCX, Rm::Reg(RAX), 32, false);
     let f = g.symbol("host_exit");
     g.a.call_symbol(f);
 
@@ -1823,8 +1827,8 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         if last.is_none_or(|(seen, _)| seen != id) {
             last = Some((id, g.a.code.len()));
             let text = &m.traps[id as usize];
+            texts.push(u8::try_from(text.len() + 1).ok()?);
             g.a.lea(true, RCX, Rm::Sym(TEXTS, texts.len() as i32));
-            g.a.imm(RDX, text.len() as u64 + 1);
             ends.push(g.a.jump());
             texts.extend_from_slice(text.as_bytes());
             texts.push(b'\n');
@@ -1835,12 +1839,14 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         g.a.here(*at);
     }
     if !ends.is_empty() {
+        g.a.extend(RDX, Rm::Mem(RCX, None, -1), 8, false);
         g.a.alu_imm(true, Alu::And, Rm::Reg(RSP), -16);
         g.a.alu_imm(true, Alu::Sub, Rm::Reg(RSP), 32);
         let f = g.symbol("host_trap");
         g.a.call_symbol(f);
     }
 
+    g.a.finish(CODE);
     let mut object = Object::default();
     let mut code = Section::new(link::TEXT, g.a.code, 16);
     code.relocs = g.a.relocs;
