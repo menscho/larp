@@ -54,25 +54,6 @@ impl Ty {
         }
     }
 
-    pub fn c(self) -> std::borrow::Cow<'static, str> {
-        match self {
-            Self::U(8) => "uint8_t",
-            Self::U(16) => "uint16_t",
-            Self::U(32) => "uint32_t",
-            Self::U(64) => "uint64_t",
-            Self::I(8) => "int8_t",
-            Self::I(16) => "int16_t",
-            Self::I(32) => "int32_t",
-            Self::I(64) => "int64_t",
-            Self::F(32) => "float",
-            Self::F(64) => "double",
-            Self::Bool => "_Bool",
-            Self::Unit => "void",
-            Self::Named(k) => return format!("T{k}").into(),
-            _ => unreachable!("invalid scalar width"),
-        }
-        .into()
-    }
     pub fn bits(self) -> u8 {
         match self {
             Self::U(n) | Self::I(n) | Self::F(n) => n,
@@ -126,23 +107,6 @@ pub struct Param<'a> {
     pub mode: Mode,
 }
 
-impl Param<'_> {
-    pub fn c(&self, i: usize) -> String {
-        let c = self.ty.c();
-        match self.mode {
-            Mode::Value => format!("{c} p{i}"),
-            Mode::Read if self.ty == Ty::Bool => {
-                format!("const uint8_t *p{i}, uint64_t n{i}, uint64_t bit{i}")
-            }
-            Mode::Write if self.ty == Ty::Bool => {
-                format!("uint8_t *restrict p{i}, uint64_t n{i}, uint64_t bit{i}")
-            }
-            Mode::Read => format!("const {c} *p{i}, uint64_t n{i}"),
-            _ => format!("{c} *restrict p{i}, uint64_t n{i}"),
-        }
-    }
-}
-
 pub const INPUT: u16 = 1;
 pub const OUTPUT: u16 = 2;
 pub const RANDOM: u16 = 4;
@@ -163,17 +127,11 @@ const EFFECTS: [(u16, &str); 9] = [
     (TASK, "task"),
     (ARGS, "args"),
 ];
-pub const TEXT: u32 = 1;
-pub const JSON: u32 = 2;
-pub const FILES: u32 = 4;
-pub const HTTP: u32 = 8;
-pub const SQL: u32 = 16;
-pub const PACK: u32 = 32;
-pub const KEYS: u32 = 64;
-pub const THREADS: u32 = 128;
-pub const DESKTOP: u32 = 256;
-pub const GPU: u32 = 512;
-pub const WINDOWS: u32 = FILES | HTTP | SQL | PACK | KEYS | THREADS | DESKTOP | GPU;
+/// What a program needs from its target besides effects. `SYSTEM` stands for
+/// services that only Windows has.
+pub const THREADS: u8 = 1;
+pub const CRYPTO: u8 = 2;
+pub const SYSTEM: u8 = 4;
 
 pub fn effects(bits: u16) -> Vec<&'static str> {
     let used = EFFECTS.into_iter().filter(|(bit, _)| bits & bit != 0);
@@ -409,20 +367,6 @@ impl<'a> Function<'a> {
         let types = self.binds.iter().map(|b| format!(":{}", records.name(b.1)));
         self.name.to_owned() + &types.collect::<String>()
     }
-
-    pub fn prototype(&self, index: usize) -> String {
-        let args = if self.params.is_empty() {
-            "void".into()
-        } else {
-            self.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| p.c(i))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        format!("static {} f{index}({args})", self.ret.c())
-    }
 }
 
 /// What a type in a generic signature stands for, or itself.
@@ -492,18 +436,6 @@ pub fn number(raw: &str, expected: Option<Ty>, span: Span) -> Result<(Ty, u64)> 
         return Err(bad());
     }
     Ok((ty, n as u64))
-}
-
-// Only validated and re-encoded numbers enter the generated C.
-pub fn literal(raw: &str, expected: Option<Ty>, span: Span, emit: bool) -> Result<(Ty, String)> {
-    let (ty, bits) = number(raw, expected, span)?;
-    let text = match ty {
-        _ if !emit => String::new(),
-        Ty::F(32) => format!("{:e}f", f32::from_bits(bits as u32)),
-        Ty::F(_) => format!("{:e}", f64::from_bits(bits)),
-        _ => format!("(({}){bits}ULL)", ty.c()),
-    };
-    Ok((ty, text))
 }
 
 /// What a statement before the last one is asked for. The result of an

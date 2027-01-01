@@ -5,7 +5,6 @@ builds must leave a complete executable and no debris.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import random
 import shutil
@@ -15,7 +14,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-MODES = {"cc": [], "size": ["--opt", "size"], "native": ["--native"], "fast": ["--backend", "fast"]}
+MODES = {"auto": [], "native": ["--native"], "fast": ["--backend", "fast"], "limited": ["--max-output", "99"]}
 
 
 def source(limit):
@@ -31,12 +30,10 @@ def numbers(limit):
 class Builder:
     def __init__(self, compiler, folder):
         self.compiler, self.folder = compiler, folder
-        self.cache = folder / "cache"
-        self.env = {**os.environ, "LARP_CACHE_DIR": str(self.cache)}
 
-    def build(self, text, exe, *flags, env=None):
+    def build(self, text, exe, *flags):
         p = sp.run([self.compiler, "build", "-", "-o", exe, "--json", *flags], input=text.encode(),
-                   capture_output=True, env={**self.env, **(env or {})}, timeout=60)
+                   capture_output=True, timeout=60)
         r = json.loads(p.stdout)
         assert r["ok"], r
         return r
@@ -88,31 +85,18 @@ def thresholds(b):
 
 
 def dependencies(b):
-    """Change one input at a time. The output is right every time."""
+    """Change one option at a time. The output is right every time."""
     exe = b.folder / "depends.exe"
     b.build(source(200), exe)
-    changes = [["--opt", "size"], [], ["--native"], [], ["--backend", "fast"], [], ["--backend", "cc"]]
-    for flags in changes:
+    for flags in (["--max-output", "9"], [], ["--native"], [], ["--backend", "fast"], []):
         b.build(source(200), exe, *flags)
         expect(exe, 200)
-    assert b.build(source(200), exe)["up_to_date"] in (True, False)
+    assert b.build(source(200), exe)["up_to_date"]
     exe.write_bytes(exe.read_bytes() + b"x")
     assert not b.build(source(200), exe)["up_to_date"]
     expect(exe, 200)
     exe.unlink()
     assert not b.build(source(200), exe)["up_to_date"]
-    expect(exe, 200)
-    shutil.rmtree(b.cache)
-    assert not b.build(source(200), exe)["up_to_date"]
-    expect(exe, 200)
-    for path in b.cache.iterdir():
-        path.write_bytes(os.urandom(777))
-    b.build(source(200), exe)
-    expect(exe, 200)
-    zig = shutil.which("zig")
-    assert not b.build(source(200), exe, env={"LARP_ZIG": zig})["up_to_date"]
-    expect(exe, 200)
-    b.build(source(200), exe, env={"C_INCLUDE_PATH": str(b.folder)})
     expect(exe, 200)
 
 
@@ -154,17 +138,17 @@ def kills(b, count):
     exe = folder / "a.exe"
     rng = random.Random(7)
     left = 0
-    for flags in (["--backend", "cc"], ["--native"], ["--backend", "fast"]):
+    for flags in ([], ["--native"]):
         known = {}
         for limit in (200, 201):
             b.build(source(limit), exe, "--fresh", *flags)
             known[exe.read_bytes()] = limit
         for i in range(count):
             p = sp.Popen([b.compiler, "build", "-", "-o", exe, "--fresh", *flags], stdin=sp.PIPE,
-                         stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=b.env)
+                         stdout=sp.DEVNULL, stderr=sp.DEVNULL)
             p.stdin.write(source(200 + i % 2).encode())
             p.stdin.close()
-            time.sleep(rng.random() * (.012 if "fast" in flags else .09))
+            time.sleep(rng.random() * .012)
             p.kill()
             p.wait()
             assert exe.read_bytes() in known, "partial executable"
@@ -172,7 +156,7 @@ def kills(b, count):
         expect(exe, known[exe.read_bytes()])
     # A child of a killed build may hold its folder for another moment.
     for _ in range(100):
-        b.build(source(200), exe, "--fresh", "--backend", "fast")
+        b.build(source(200), exe, "--fresh")
         if not debris(folder):
             break
         time.sleep(.05)
@@ -189,7 +173,7 @@ def writers(b, count):
     def work(limit, flags):
         for _ in range(count):
             p = sp.run([b.compiler, "build", "-", "-o", exe, "--json", *flags], input=source(limit).encode(),
-                       capture_output=True, env=b.env, timeout=60)
+                       capture_output=True, timeout=60)
             r = json.loads(p.stdout)
             if not r["ok"] and r["diagnostics"][0]["code"] != "E_IO":
                 failures.append(r)
@@ -200,7 +184,7 @@ def writers(b, count):
         assert not failures, failures
         counts = {output(exe, b"200 201")[1]}
         assert counts <= {b"2\n", b"1\n"}, counts
-        # The index agrees with whichever executable won.
+        # A later build notices whichever executable won.
         for limit in (200, 201):
             b.build(source(limit), exe, *flags)
             expect(exe, limit)
@@ -219,5 +203,5 @@ if __name__ == "__main__":
         splits(b)
         left = kills(b, opt.kills)
         writers(b, 6)
-    print(f"Thresholds, stale output, dependencies, input splits, {3 * opt.kills} killed builds "
+    print(f"Thresholds, stale output, dependencies, input splits, {2 * opt.kills} killed builds "
           f"({left} left files that the next build removed) and competing writers passed")

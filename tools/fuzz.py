@@ -1,10 +1,11 @@
 """Random typed Larp programs, compared with the independent model in reference.py.
 
-    python tools/fuzz.py --backend cc --count 300
+    python tools/fuzz.py --backend eval --count 300
     python tools/fuzz.py --backend eval fast --count 20000 --seed 7
 
-Backends: eval (in-process), fast (built-in code generator), cc (optimized C),
-size and native (optimized C variants). The model never sees compiler output.
+Backends: eval (in the compiler), fast (generated code), native (with all
+instructions of this CPU), auto (may store a known result), linux and wasm.
+The model never sees compiler output.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -28,8 +29,7 @@ TEXTS = ["0", "7", "-7", "255", "256", "-128", "-129", "65535", "4294967296", "1
          "18446744073709551616", "-9223372036854775808", "1.5", "-0.0", "1e3", "2.5E-3", "1e400", "0.1", "16777217",
          "1.000000059604644775390625000001", "x", "", "-", "1.", ".5", "1e", "+1", "1 ", "nan", "3.4028236e38"]
 FLAGS = {"linux": ["--target", "linux-x64"], "wasm": ["--target", "wasm32-wasi"],
-         "cc": ["--backend", "cc"], "fast": ["--backend", "fast"], "auto": [],
-         "size": ["--backend", "cc", "--opt", "size"], "native": ["--backend", "cc", "--native"]}
+         "fast": ["--backend", "fast"], "auto": [], "native": ["--backend", "fast", "--native"]}
 
 
 class Generator:
@@ -667,6 +667,9 @@ class Generator:
             tail = f" (do {self.block(1, d - 1)})" if r.random() < .5 else ""
             if r.random() < .1:
                 return self.split(*r.sample([f"(do {self.block(2, d - 1)})", str(r.randrange(3))], 2))
+            if r.random() < .15:
+                rows = [f"({k} {self.block(r.randrange(1, 3), d - 1)})" for k in range(r.randrange(1, 3))]
+                return f"(match (% {self.expr('u64', 2, False)} 3) {' '.join(rows)} (else {self.block(1, d - 1)}))"
             return f"(if {self.expr('bool', 2, True)} (do {self.block(2, d - 1)}){tail})"
         if kind == "for":
             i, lo = self.name("i"), r.randrange(4)
@@ -886,7 +889,7 @@ class Backends:
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("--backend", nargs="+", default=["cc"], choices=["eval", *FLAGS])
+    cli.add_argument("--backend", nargs="+", default=["eval", "fast"], choices=["eval", *FLAGS])
     cli.add_argument("--count", type=int, default=200)
     cli.add_argument("--seed", type=int, default=1)
     cli.add_argument("--jobs", type=int, default=os.cpu_count() // 2)

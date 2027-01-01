@@ -342,7 +342,6 @@ impl<'a> Builder<'a> {
             picks,
             workers: Vec::new(),
             panel: None,
-            compact: false,
             native: false,
         }
     }

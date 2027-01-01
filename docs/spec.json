@@ -282,36 +282,25 @@
   "report": {
     "storage_bytes": "Static buffer payload after reusing disjoint lifetimes. Limit with --max-storage N.",
     "growing_bytes": "Most memory that lists, growing dicts and recursive calls can add to storage_bytes. Committed only when touched. --max-storage and --max-bytes count it.",
-    "reused_bytes": "buffer_bytes minus storage_bytes.",
-    "byte_sum_ops": "Reachable u8 sums including recognized loops.",
-    "byte_count_ops": "Number of reachable byte count operations, including recognized equality loops.",
-    "batch_ops": "Reachable sums of independent scalar loops eligible for interleaving in speed builds. Size builds use scalar evaluation.",
-    "buffer_bytes": "Reachable declared bytes including stream scratch and packed booleans. Limit with --max-bytes N.",
-    "byte_find_ops": "Reachable byte searches including recognized early exit loops.",
-    "up_to_date": "Build only. True when the existing executable and build inputs matched a retained digest.",
+    "buffer_bytes": "Reachable declared bytes including stream scratch. Limit with --max-bytes N.",
+    "up_to_date": "Build only. True when the output file already had the right bytes.",
     "uses_ui": "Reported when using UI or CNG. True for a reachable window.",
     "uses_crypto": "Reported when using UI or CNG. True for a reachable CNG operation.",
     "subsystem": "For UI or CNG programs, windows or console.",
-    "loops_fused": "Adjacent pairs of eligible maps merged.",
-    "checks_eliminated": "Literal indices proven in bounds.",
-    "narrowed_bytes": "Bytes saved by smaller unsigned elements before pooling.",
-    "zero_fill_elided_bytes": "Full overwrites proven before reads.",
     "static_bytes": "Buffer storage plus optional stdout buffer.",
     "output_buffer_bytes": "0 or 8192 for redirected repeated writes.",
-    "backend": "direct, fast or cc on build.",
-    "copies_removed": "Private scratch copies replaced by a checked direct write."
+    "backend": "fast, or direct if the build stored the output."
   },
   "commands": [
     "larp check FILE [--json] [--max-bytes N] [--max-storage N]",
     "larp run FILE [--timeout-ms N] [--max-output N] [-- ARG...]",
     "larp eval FILE [-- ARG...]",
     "larp test FILE [--json]",
-    "larp build FILE [-o PATH] [--json] [--opt speed|size] [--native] [--fresh] [--backend auto|fast|direct|cc] [--target host|linux-x64|macos-x64|macos-arm64|wasm32-wasi]",
+    "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|wasm32-wasi]",
     "larp doc [NAME]",
     "larp spec",
     "larp serve",
     "larp compact FILE",
-    "larp emit FILE",
     "larp optimize FILE [--json]",
     "larp gentests FILE [--json]",
     "larp diff OLD NEW [--json]"
@@ -338,13 +327,13 @@
     "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, fuel, output or storage.",
     "diff": "diff:true samples up to 512 inputs for each changed pure function with scalar parameters. same:N agreed on N inputs, which is no proof. Otherwise args is a small input with the old and new result. Callers are listed only if their results changed.",
     "reply": "brief (default for apply) or full",
-    "patch": "{op, source} replaces one fn. emit:true returns C.",
+    "patch": "{op, source} replaces one fn.",
     "errors": "ok:false with diagnostics. The document keeps its last valid state. Unknown fields fail with E_REQUEST."
   },
   "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_LIST list at its limit, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds.",
   "example": "(fn sq ((x u64)) u64 (!) (* x x)) (test sq12 (== (sq 12) 144)) (print (sq 12))",
   "windows": {
-    "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI. CLI without these forms keeps its ordinary backend.",
+    "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI.",
     "controls": [
       "(label ID TEXT)",
       "(input ID TEXT)",
@@ -353,10 +342,10 @@
       "(row CONTROL...)"
     ],
     "limits": "Up to 64 controls, 4 per row. Text literals up to 1024 UTF-16 units, no NUL or leading U+FFFF. Single-line input up to 1024 UTF-16 units. Reserve 3072 bytes for any valid input. IDs are local to a window. start is reserved.",
-    "display": "speed embeds Windows visual styles. size omits them. Programs using UI without stdin or stdout use the GUI subsystem.",
+    "display": "Windows visual styles are on. Programs using UI without stdin or stdout use the GUI subsystem.",
     "aes": "u8 buffers or slices. Key is 32 bytes. Packet is exactly plaintext length plus 28. Optional authenticated data is external. Key and writable destination must each have separate storage.",
     "optional": "file, directory, networking, credential, XPRESS, SQLite, worker and desktop operations require Windows. Imports, nominal values, UTF-8 and JSON also work with portable targets.",
     "data": "DATA and PATH are byte views or text. DEST is a distinct writable u8 view. For counted fallible operations UINT64_MAX means error, ignore all output bytes."
   },
-  "backends": "run uses fast: built-in x64 code in the compiler's process, no C toolchain. build uses cc, the optimizer, unless --backend fast. direct embeds the output of closed programs. Programs that fast does not cover use cc, or fail with E_BACKEND if fast was requested. --native, --opt and LARP_ZIG select cc."
+  "backends": "run and build generate x64 code in the compiler without other tools. --backend fast always generates it, auto may store the output of a short program without input, direct requires that. --native uses all instructions of this CPU."
 }

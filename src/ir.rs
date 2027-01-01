@@ -340,19 +340,18 @@ impl Module {
     pub fn grows(&self) -> bool {
         !self.areas.is_empty() || self.funcs.iter().any(|f| f.group != 0)
     }
+    fn calls(&self, any: impl Fn(Host) -> bool) -> bool {
+        let mut ops = self.funcs.iter().flat_map(|f| f.ops.iter());
+        ops.any(|op| matches!(op, Op::Host { h, .. } if any(*h)))
+    }
     /// Whether any function reads standard input.
     pub fn reads(&self) -> bool {
         use Host::{Digits, Line, Read, Word};
-        let mut ops = self.funcs.iter().flat_map(|f| f.ops.iter());
-        ops.any(|op| {
-            matches!(
-                op,
-                Op::Host {
-                    h: Read | Digits(_) | Line | Word,
-                    ..
-                }
-            )
-        })
+        self.calls(|h| matches!(h, Read | Digits(_) | Line | Word))
+    }
+    /// Whether any function reads the arguments.
+    pub fn takes(&self) -> bool {
+        self.calls(|h| matches!(h, Host::Arg | Host::ArgCount))
     }
 }
 

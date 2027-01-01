@@ -94,13 +94,7 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 
 Ranges evaluate both bounds once. A mapped sum binds its item exactly as `for` does and adds one number per iteration. Unsigned results add modulo 2⁶⁴ in `u64`, signed ones in `i64` and floats in `f64`. Use `do` for multiple steps. `continue` skips the current contribution and `break` returns the accumulated value. Empty sums return zero.
 
-Buffer sums take a name or slice. Unsigned elements and Boolean true counts produce `u64`. Signed sums wrap at `i64` width. Floating-point inputs accumulate in order in `f64`. In speed builds, byte sums can use SSE2, AVX2 or AVX-512BW as allowed by the target. The compiler also recognizes `(for i 0 (len b) (+= n (u64 (get b i))))` over `u8` with a mutable `u64` total. The report counts these sites in `byte_sum_ops`.
-
-### Independent sums
-
-The speed backend recognizes some loops of the form `(for i lo hi (set total (+ total (f i))))`, the equivalent `+=` update and `(sum i lo hi (f i))`. The accumulator and the input and result of `f` must be `u64`. A candidate function has a short setup, a single `while` loop and a final scalar binding. The compiler excludes calls, I/O, buffers, nested loops, `do` blocks and explicit loop exits from this optimization.
-
-The generated program can advance five independent calls at a time on one thread. A group contributes to the sum only after all its calls finish. If a runtime check fails, the program retries the group in order, preserving the original error location. Remaining iterations run one at a time. `--opt size` uses the ordinary loop throughout. The JSON field `batch_ops` counts eligible sites in reachable functions. The [Collatz example](../bench/steps_fast.larp) demonstrates the pattern.
+Buffer sums take a name or slice. Unsigned elements and Boolean true counts produce `u64`. Signed sums wrap at `i64` width. Floating-point inputs accumulate in order in `f64`.
 
 ## Numbers
 
@@ -159,13 +153,11 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
 
 A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutation. A writable argument must be the sole reference to its underlying buffer for that call. This conservative rule applies even to disjoint slices of one buffer. Borrowed buffers cannot be stored, copied as scalar values or returned. Use a name or an inline slice wherever a buffer operand is required.
 
-`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero. The compiler counts Boolean bits directly and can use hardware vector instructions for byte buffers with `--native`. It also recognizes simple full-range byte counts such as `(for i 0 (len b) (set n (+ n (u64 (== (get b i) 10)))))`. A check report includes the logical number of packed Boolean slots and the number of byte count operations as `packed_bool_elements` and `byte_count_ops`.
-
-Two loop patterns can operate on packed flags. A `for` loop starting with `(if (get flags i) (continue))` or its negation can skip consecutive rejected elements. It rereads flags after each body execution so later mutations remain visible. A loop such as `(while (< j end) (put flags j true) (set j (+ j step)))` can fill regularly spaced flags using a repeating 64-bit mask for small strides or eight independent byte writes for larger strides. The compiler retains ordinary checked operations for the remaining elements. Both optimizations preserve the original loop counter.
+`(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero.
 
 `--max-bytes` limits growing memory and the sum of declared buffers reachable from the selected roots, counting each declaration once, even inside branches. Roots are main for executable builds, all tests for test builds, and all non-test functions for libraries checked without main. This sum excludes stack, code, compiler, static text, I/O and OS allocations. Resource limits include 4 MiB of source, 250,000 syntax nodes, a maximum node depth of 64 from root depth zero, 64 parameters per function, a call depth of 128 between functions that are not recursive and 2,147,483,647 bytes of declared buffers.
 
-`buffer_bytes` includes private stream scratch. `storage_bytes` reports the static payload after reuse, and `reused_bytes` is the difference. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Each pool uses one physical element type. Packed flags share the `u8` pool. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude alignment and other process memory.
+`buffer_bytes` includes private stream scratch. `storage_bytes` is what the program reserves after reuse. Every buffer starts at a multiple of 16 bytes, and a `bool` takes one byte. Use `--max-storage N` to cap this payload. The compiler reserves separate space for simultaneously live buffers. Within a sequence the compiler releases a buffer after the last statement mentioning it. A loop, branch or window counts as a whole statement. Later buffers can occupy freed intervals between live allocations. It can also reuse space across disjoint lexical scopes and functions with equal maximum remaining call depth, which cannot call each other. Fresh `buf` values always start at zero. The compiler may clear reused storage, which costs time. These sizes exclude other process memory.
 
 ```larp
 (buf b u8 1024) (put b 0 7)
@@ -196,7 +188,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 | `(resize xs n)` | Set the length. New elements are zero |
 | `(clear xs)` | Set the length to zero |
 
-Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
+Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
 
 A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where every activation has its own. `(list name T limit)` sets the largest number of elements instead, up to 1 TiB. Exceeding the limit traps with `R_LIST` at the whole form.
 

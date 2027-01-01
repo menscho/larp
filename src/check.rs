@@ -1,0 +1,761 @@
+//! Check names, types, effects and limits of one function. `ir/build.rs`
+//! relies on every rule here and repeats none of them.
+use crate::ir;
+use crate::memory::HashMap;
+use crate::records::{Records, Shape};
+use crate::syntax::{Form, Node, Result, Span};
+use crate::types::*;
+
+mod data;
+mod system;
+mod text;
+mod ui;
+
+/// A buffer keeps its identity under every slice and name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Origin {
+    Parameter(usize),
+    Site(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Buffer {
+    root: Origin,
+    ty: Ty,
+    known: Option<u64>,
+    writable: bool,
+}
+impl Buffer {
+    /// Text that cannot change, and whose length the program finds out.
+    fn view(root: Origin) -> Self {
+        Self {
+            root,
+            ty: Ty::U(8),
+            known: None,
+            writable: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Local {
+    /// A value, and whether it can change.
+    Scalar(Ty, bool),
+    Buf(Buffer),
+    List(Origin, Ty),
+    Dict(Origin),
+}
+
+enum Input {
+    Free,
+    Stream,
+    Borrowed(Origin),
+}
+
+/// What the whole program needs to know about a checked function.
+#[derive(Default, Clone)]
+pub struct Body {
+    pub effects: u16,
+    pub uses: u8,
+    /// Bytes of all declared buffers.
+    pub buffers: u64,
+    /// Bytes for one activation if the function can call itself.
+    pub activation: u64,
+    /// The most bytes in each list, if it has a limit, and growing dicts.
+    pub lists: Vec<Option<u64>>,
+    pub tables: u64,
+    pub calls: Vec<Call>,
+    /// Instances of generic functions that do not exist yet.
+    pub wants: Vec<(usize, Binds)>,
+    /// Whether it can write more than once, so that a buffer pays.
+    pub repeats: bool,
+}
+
+#[derive(Clone)]
+pub struct Call {
+    pub target: usize,
+    pub span: Span,
+    pub stdin_borrowed: bool,
+    pub in_window: bool,
+    pub repeated: bool,
+    pub worker: bool,
+}
+
+/// Where each instance of a generic function is.
+pub type Instances = HashMap<(usize, Binds), usize>;
+
+struct Check<'a> {
+    records: &'a Records,
+    functions: &'a [Function<'a>],
+    symbols: &'a HashMap<&'a str, usize>,
+    instances: &'a Instances,
+    scopes: Vec<HashMap<&'a str, Local>>,
+    index: usize,
+    loops: usize,
+    input: Input,
+    window: Option<ui::Window<'a>>,
+    body: Body,
+}
+
+pub fn check(
+    index: usize,
+    records: &Records,
+    functions: &[Function],
+    symbols: &HashMap<&str, usize>,
+    instances: &Instances,
+) -> Result<Body> {
+    let f = &functions[index];
+    let mut c = Check {
+        records,
+        functions,
+        symbols,
+        instances,
+        scopes: vec![HashMap::default()],
+        index,
+        loops: 0,
+        input: Input::Free,
+        window: None,
+        body: Body::default(),
+    };
+    for (i, p) in f.params.iter().enumerate() {
+        let root = Origin::Parameter(i);
+        let local = match p.mode {
+            Mode::Value => Local::Scalar(p.ty, false),
+            Mode::List => Local::List(root, p.ty),
+            Mode::Dict => Local::Dict(root),
+            mode => Local::Buf(Buffer {
+                root,
+                known: None,
+                ty: p.ty,
+                writable: mode == Mode::Write,
+            }),
+        };
+        c.scopes[0].insert(p.name, local);
+    }
+    let expected = if f.script { Ty::Unit } else { f.ret };
+    let found = c.sequence(&f.body, Some(expected))?;
+    found.expect(expected, f.body.last().unwrap().span)?;
+    Ok(c.body)
+}
+
+impl<'a> Check<'a> {
+    fn lookup(&self, name: &str) -> Option<Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(name)).copied()
+    }
+    fn bind(&mut self, node: &'a Node<'a>, local: Local) -> Result<()> {
+        let name = node.name()?;
+        if name == "_" {
+            return Ok(());
+        }
+        if self.lookup(name).is_some() {
+            return Err(node
+                .span
+                .err("E_DUP", format!("binding '{name}' is already in scope")));
+        }
+        self.scopes.last_mut().unwrap().insert(name, local);
+        Ok(())
+    }
+    /// Whether the program defines a function with this name.
+    fn own(&self, op: &str) -> bool {
+        self.symbols.contains_key(op)
+    }
+    fn leaves(&self, n: &Node) -> bool {
+        leaves(n, &|op: &str| self.own(op))
+    }
+
+    /// Account for a buffer of `n` elements.
+    fn reserve(&mut self, ty: Ty, n: u64, span: Span) -> Result<()> {
+        let bytes = n * self.records.layout(ty).1;
+        self.body.buffers += bytes;
+        self.body.activation += bytes.next_multiple_of(16);
+        if self.body.buffers > 0x7fff_ffff {
+            return Err(span.err("E_LENGTH", "declared buffers exceed 2 GiB"));
+        }
+        Ok(())
+    }
+
+    // Only named storage can be borrowed. No operation can return an alias.
+    fn declaration(&mut self, node: &'a Node<'a>) -> Result<bool> {
+        let (op, args) = match node.call() {
+            Ok((op @ ("let" | "var" | "buf"), args)) => (op, args),
+            Ok((op @ ("dict" | "list"), args)) if !self.own(op) => (op, args),
+            _ => return Ok(false),
+        };
+        match (op, args) {
+            ("dict", _) => self.dict(args, node.span)?,
+            ("list", _) => self.list(args, node.span)?,
+            ("buf", [id, t, count]) => {
+                let ty = self.records.stored(t)?;
+                let n = int_literal(count.atom()?)
+                    .filter(|n| (1..=0x7fff_ffff).contains(n))
+                    .ok_or_else(|| {
+                        count
+                            .span
+                            .err("E_LENGTH", "buffer needs a positive constant element count")
+                    })? as u64;
+                id.name()?;
+                self.reserve(ty, n, count.span)?;
+                let b = Buffer {
+                    root: Origin::Site(id.span.start),
+                    ty,
+                    known: Some(n),
+                    writable: true,
+                };
+                self.bind(id, Local::Buf(b))?;
+            }
+            ("buf", _) => return Err(node.span.err("E_ARITY", "use (buf name type length)")),
+            ("let", [id, init])
+                if matches!(init.form, Form::Text(_) | Form::List(_)) && self.is_view(init) =>
+            {
+                // A named view borrows its buffer like the slice itself does.
+                let view = self.buffer(init, false)?;
+                self.bind(id, Local::Buf(view))?;
+            }
+            (_, [id, init]) => {
+                let ty = self.scalar(init, None)?;
+                self.bind(id, Local::Scalar(ty, op == "var"))?;
+            }
+            _ => return Err(node.span.err("E_ARITY", format!("use ({op} name value)"))),
+        }
+        Ok(true)
+    }
+
+    fn sequence(&mut self, nodes: &'a [Node<'a>], expected: Option<Ty>) -> Result<Ty> {
+        let mut last = Ty::Unit;
+        for (i, n) in nodes.iter().enumerate() {
+            let end = i + 1 == nodes.len();
+            last = if self.declaration(n)? {
+                Ty::Unit
+            } else {
+                self.expr(n, if end { expected } else { statement(n) })?
+            };
+            if !end && last != Ty::Unit {
+                return Err(n.span.err(
+                    "E_UNUSED",
+                    "unused value, drop it with (let _ ...) or return it",
+                ));
+            }
+        }
+        Ok(last)
+    }
+
+    fn scalar(&mut self, n: &'a Node<'a>, expected: Option<Ty>) -> Result<Ty> {
+        match self.expr(n, expected)? {
+            Ty::Unit => Err(n.span.err("E_TYPE", "expected a value, found void")),
+            ty => Ok(ty),
+        }
+    }
+    fn typed(&mut self, n: &'a Node<'a>, ty: Ty) -> Result<Ty> {
+        self.expr(n, Some(ty))?.expect(ty, n.span)?;
+        Ok(ty)
+    }
+
+    fn atom(&self, s: &str, span: Span, expected: Option<Ty>) -> Result<Ty> {
+        if s == "true" || s == "false" {
+            return Ok(Ty::Bool);
+        }
+        if is_literal(s) {
+            return Ok(number(s, expected, span)?.0);
+        }
+        let text = match self.lookup(s) {
+            Some(Local::Scalar(ty, _)) => return Ok(ty),
+            Some(Local::Dict(_)) => "a dict cannot be copied or returned",
+            Some(_) => "buffer cannot be copied or returned",
+            None => {
+                // Where an enum is expected, its variants need no more words.
+                let known = match expected.and_then(|t| Some((t, self.records.shape(t)?))) {
+                    Some((ty, _)) if self.records.tag(ty, s).is_some() => return Ok(ty),
+                    Some((_, Shape::Enum(tags))) => format!(", expected {}", tags.join(", ")),
+                    _ => String::new(),
+                };
+                return Err(span.err("E_NAME", format!("unknown binding '{s}'{known}")));
+            }
+        };
+        Err(span.err("E_BUFFER", text))
+    }
+
+    fn expr(&mut self, n: &'a Node<'a>, expected: Option<Ty>) -> Result<Ty> {
+        let span = n.span;
+        match &n.form {
+            Form::Atom(s) => return self.atom(s, span, expected),
+            Form::Text(_) => {
+                return Err(span.err("E_TYPE", "text literals are only valid in print"));
+            }
+            Form::List(_) => {}
+        }
+        let (op, args) = n.call()?;
+        if self.own(op) {
+            return self.call(op, args, span);
+        }
+        match expected {
+            Some(Ty::Unit) if matches!(op, "copy" | "slot" | "push" | "pop") => {
+                self.expr(n, None)?;
+                return Ok(Ty::Unit);
+            }
+            Some(ty) if ty != Ty::Unit && self.leaves(n) => {
+                // Nothing reads this value, but the surrounding form needs one.
+                self.typed(n, Ty::Unit)?;
+                return Ok(ty);
+            }
+            _ => {}
+        }
+        if self.loops != 0 && matches!(op, "print" | "print_hex" | "write") {
+            self.body.repeats = true;
+        }
+        match (op, args) {
+            (
+                "utf8_len" | "utf8_valid" | "text_eq" | "text_lt" | "copy" | "file_write"
+                | "file_read" | "dir_create" | "dir_list" | "json_get" | "json_quote"
+                | "json_unquote" | "json_valid" | "http_get" | "sql_i64" | "key_save" | "key_load"
+                | "key_remove" | "compress" | "decompress",
+                _,
+            ) => return self.service(op, args, span),
+            ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
+                return self.record(op, args, span);
+            }
+            ("flush", []) => self.body.effects |= OUTPUT,
+            (_, [place, x]) if op == "set" || update(op).is_some() => {
+                let ty = self.place(place)?;
+                match update(op) {
+                    Some(base) => self.combine(base, ty, place.span, x)?,
+                    None => self.typed(x, ty)?,
+                };
+            }
+            ("push" | "pop" | "clear" | "resize" | "append", _) => {
+                return self.resizing(op, args, span);
+            }
+            ("slot" | "find", [d, key]) => return self.slot(d, key),
+            ("do", body) => {
+                self.scopes.push(HashMap::default());
+                let ty = self.sequence(body, expected)?;
+                self.scopes.pop();
+                return Ok(ty);
+            }
+            ("sum", args) => return self.sum(args, span),
+            ("count", [_, _, _] | [_, _, _, _]) => return self.count(args, span),
+            ("filter" | "map", [id, source, expr]) => {
+                let b = self.buffer(source, true)?;
+                self.each(id, b.ty)?;
+                self.loops += 1;
+                self.typed(expr, if op == "map" { b.ty } else { Ty::Bool })?;
+                self.loops -= 1;
+                self.scopes.pop();
+                return Ok(if op == "map" { Ty::Unit } else { U64 });
+            }
+            ("find_eq" | "count_eq", [a, x]) => {
+                let b = self.buffer(a, false)?;
+                if !self.records.compares(b.ty) {
+                    let text = "only numbers, bools and enums compare";
+                    return Err(a.span.err("E_TYPE", text));
+                }
+                self.typed(x, b.ty)?;
+                return Ok(U64);
+            }
+            ("for", [id, source, body @ ..]) if !body.is_empty() && self.stream(source) => {
+                let item = self.open_stream(source)?;
+                self.scopes.push(HashMap::default());
+                self.bind(id, item)?;
+                self.loop_body(body, span)?;
+                self.input = Input::Free;
+            }
+            ("for", [id, source, body @ ..]) if !body.is_empty() && self.is_view(source) => {
+                let b = self.buffer(source, false)?;
+                self.each(id, b.ty)?;
+                self.loop_body(body, span)?;
+            }
+            ("for", [id, start, end, body @ ..]) if !body.is_empty() => {
+                self.range(id, start, end)?;
+                self.loop_body(body, span)?;
+            }
+            ("for_u64", [id, a, body @ ..]) if !body.is_empty() => {
+                if !matches!(self.input, Input::Free) {
+                    return Err(span.err("E_EFFECT", "cannot nest stdin scanners"));
+                }
+                let b = self.bytes(a, true)?;
+                self.body.effects |= INPUT;
+                self.each(id, U64)?;
+                self.input = Input::Borrowed(b.root);
+                self.loop_body(body, span)?;
+                self.input = Input::Free;
+            }
+            ("while", [cond, body @ ..]) if !body.is_empty() => {
+                // A condition can use (do ...) with local buffers on each iteration.
+                self.loops += 1;
+                self.typed(cond, Ty::Bool)?;
+                self.loops -= 1;
+                self.scopes.push(HashMap::default());
+                self.loop_body(body, span)?;
+            }
+            ("break" | "continue", []) => {
+                if self.loops == 0 {
+                    return Err(span.err("E_LOOP", format!("{op} outside a loop")));
+                }
+            }
+            ("if", [cond, yes, tail @ ..]) if tail.len() <= 1 => {
+                self.typed(cond, Ty::Bool)?;
+                if let [no] = tail {
+                    let quiet = expected == Some(Ty::Unit);
+                    if self.leaves(yes) && !self.leaves(no) {
+                        self.typed(yes, Ty::Unit)?;
+                        if quiet && idle(no) {
+                            return Ok(Ty::Unit);
+                        }
+                        return self.expr(no, expected);
+                    }
+                    if quiet && idle(yes) != idle(no) {
+                        return self.expr(if idle(yes) { no } else { yes }, expected);
+                    }
+                }
+                let ty = self.expr(yes, expected)?;
+                if let [no] = tail {
+                    self.typed(no, ty)?;
+                } else if ty != Ty::Unit {
+                    return Err(span.err("E_BRANCH", "value-producing if needs an else branch"));
+                }
+                return Ok(ty);
+            }
+            ("and" | "or", [_, _, ..]) => {
+                for x in args {
+                    self.typed(x, Ty::Bool)?;
+                }
+                return Ok(Ty::Bool);
+            }
+            ("cond", _) => return self.cond(args, expected, span),
+            ("return", _) => self.leave(args, span)?,
+            ("exit", [x]) => {
+                self.typed(x, I32)?;
+                self.body.effects |= OUTPUT;
+            }
+            ("parse", [t, view]) => return self.parse(t, view),
+            ("sort", [a]) => {
+                if matches!(self.buffer(a, true)?.ty, Ty::Named(_)) {
+                    let text = "sort orders numbers and bools, use (sort b x y CONDITION) where x goes before y";
+                    return Err(a.span.err("E_TYPE", text));
+                }
+            }
+            ("sort", [a, x, y, less]) => self.arrange(a, [x, y], less)?,
+            (crate::expand::COVERED, [x, cases @ ..]) => self.covered(x, cases, span)?,
+            ("arg_count", []) => {
+                self.body.effects |= ARGS;
+                return Ok(U64);
+            }
+            ("assert", [x]) => {
+                self.typed(x, Ty::Bool)?;
+            }
+            ("len", [a]) => {
+                if self.as_dict(a).is_none() {
+                    self.buffer(a, false)?;
+                }
+                return Ok(U64);
+            }
+            ("slice", _) => {
+                return Err(span.err("E_BUFFER", "a slice can only be used as a buffer operand"));
+            }
+            ("get", [a, i]) => return self.access(a, i, false),
+            ("put", [a, i, x]) => {
+                let ty = self.access(a, i, true)?;
+                self.typed(x, ty)?;
+            }
+            ("read", [a]) => {
+                if !matches!(self.input, Input::Free) {
+                    return Err(span.err("E_EFFECT", "stdin is already in use"));
+                }
+                self.bytes(a, true)?;
+                self.body.effects |= INPUT;
+                return Ok(U64);
+            }
+            ("write", [a, tail @ ..]) if tail.len() <= 1 => {
+                self.bytes(a, false)?;
+                if let [k] = tail {
+                    self.typed(k, U64)?;
+                }
+                self.body.effects |= OUTPUT;
+            }
+            ("print" | "eprint", _) => {
+                self.body.effects |= OUTPUT;
+                self.items(args)?;
+                self.body.repeats |= args.len() > 1 && op == "print";
+            }
+            ("parallel_sum", [name, lo, hi, rest @ ..]) if rest.len() <= 1 => {
+                self.worker(name)?;
+                self.typed(lo, U64)?;
+                self.typed(hi, U64)?;
+                if let [limit] = rest {
+                    let n = limit.atom().ok().and_then(int_literal);
+                    if !n.is_some_and(|n| (1..=16).contains(&n)) {
+                        return Err(limit.span.err("E_LENGTH", "expected 1 to 16 workers"));
+                    }
+                }
+                return Ok(U64);
+            }
+            ("app" | "windows" | "window", _) => self.windows(op, args, span)?,
+            (
+                "open_file" | "save_file" | "selection" | "refresh" | "sys_cpu" | "sys_ram"
+                | "start_job" | "show" | "show_hex" | "read_text" | "close",
+                _,
+            ) => return self.widget(op, args, span),
+            (
+                "aes_seal" | "aes_open" | "sha256" | "hmac_sha256" | "random_bytes" | "print_hex"
+                | "wipe",
+                _,
+            ) => return self.crypto(op, args, span),
+            ("ctz" | "clz" | "popcnt", [x]) => {
+                if !self.scalar(x, None)?.integer() {
+                    return Err(x.span.err("E_TYPE", "bit counts require an integer"));
+                }
+                return Ok(U64);
+            }
+            ("not", [x]) => return self.typed(x, Ty::Bool),
+            ("neg" | "bitnot" | "-", [x]) => {
+                let ty = self.scalar(x, expected)?;
+                if !ty.integer() && (op == "bitnot" || !ty.float()) {
+                    return Err(span.err("E_TYPE", "expected an integer"));
+                }
+                return Ok(ty);
+            }
+            ("abs" | "sqrt", [x]) => {
+                let want = if op == "sqrt" {
+                    root(expected)
+                } else {
+                    expected
+                };
+                let ty = self.scalar(x, want)?;
+                if ty.float() || op == "abs" && matches!(ty, Ty::I(_)) {
+                    return Ok(ty);
+                }
+                let text = if op == "sqrt" {
+                    format!("sqrt takes f32 or f64, not {ty}")
+                } else {
+                    format!("abs takes a signed number, {ty} is never negative")
+                };
+                return Err(x.span.err("E_TYPE", text));
+            }
+            ("/" | "%" | "<<" | ">>", [a, b]) => return self.binary(op, a, b, expected),
+            (_, [a, b]) if compares(op) => return self.binary(op, a, b, expected),
+            (_, [a, b, rest @ ..])
+                if matches!(op, "+" | "-" | "*" | "&" | "|" | "^" | "min" | "max")
+                    || checked(op).is_some() =>
+            {
+                let mut ty = self.binary(op, a, b, expected)?;
+                for x in rest {
+                    ty = self.combine(op, ty, a.span, x)?;
+                }
+                return Ok(ty);
+            }
+            (_, [x]) if Ty::parse(op).is_some() => {
+                let to = Ty::parse(op).unwrap();
+                if to == Ty::Unit {
+                    return Err(x.span.err("E_TYPE", "cannot cast to void"));
+                }
+                if matches!(self.scalar(x, None)?, Ty::Named(_)) {
+                    return Err(x.span.err("E_TYPE", "cannot cast a named value"));
+                }
+                return Ok(to);
+            }
+            _ if CORE.contains(&op)
+                || SOFT.contains(&op)
+                || Ty::parse(op).is_some()
+                || !op.as_bytes()[0].is_ascii_alphabetic() && !op.starts_with('_') =>
+            {
+                let text = format!("invalid form '{op}' with {}", arguments(args.len()));
+                return Err(span.err("E_ARITY", text));
+            }
+            _ => return self.call(op, args, span),
+        }
+        Ok(Ty::Unit)
+    }
+
+    /// The type of what an assignment changes.
+    fn place(&mut self, n: &'a Node<'a>) -> Result<Ty> {
+        match n.call() {
+            Ok(("field", [object, key])) => {
+                let of = self.place(object)?;
+                self.field(of, key)
+            }
+            Ok(("get", [a, i])) => self.access(a, i, true),
+            Ok(_) => {
+                let text = "only a var, an element or one of their fields can change";
+                Err(n.span.err("E_MUT", text))
+            }
+            Err(_) => {
+                let name = n.name()?;
+                match self.lookup(name) {
+                    Some(Local::Scalar(ty, true)) => Ok(ty),
+                    Some(_) => Err(n.span.err("E_MUT", format!("'{name}' is not a var"))),
+                    None => Err(n.span.err("E_NAME", format!("unknown binding '{name}'"))),
+                }
+            }
+        }
+    }
+
+    /// The type of an element.
+    fn access(&mut self, a: &'a Node<'a>, i: &'a Node<'a>, write: bool) -> Result<Ty> {
+        let b = self.buffer(a, write)?;
+        self.typed(i, U64)?;
+        if let (Some(v), Some(len)) = (i.atom().ok().and_then(int_literal), b.known)
+            && v >= len as i128
+        {
+            let text = format!("index {v} outside length {len}");
+            return Err(i.span.err("E_BOUNDS", text));
+        }
+        Ok(b.ty)
+    }
+
+    fn loop_body(&mut self, body: &'a [Node<'a>], span: Span) -> Result<()> {
+        self.loops += 1;
+        let found = self.sequence(body, Some(Ty::Unit))?;
+        found.expect(Ty::Unit, span)?;
+        self.loops -= 1;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn worker(&mut self, name: &Node) -> Result<()> {
+        let Some(&target) = self.symbols.get(name.name()?) else {
+            return Err(name.span.err("E_FN", "unknown worker function"));
+        };
+        let f = &self.functions[target];
+        let one = matches!(f.params.as_slice(), [p] if p.ty == U64 && p.mode == Mode::Value);
+        if f.ret != U64 || !one {
+            let text = "expected a worker taking and returning u64";
+            return Err(name.span.err("E_TYPE", text));
+        }
+        self.body.calls.push(Call {
+            target,
+            span: name.span,
+            stdin_borrowed: false,
+            in_window: self.window.is_some(),
+            worker: true,
+            repeated: true,
+        });
+        self.body.uses |= THREADS | SYSTEM;
+        self.body.effects |= TASK;
+        Ok(())
+    }
+
+    fn call(&mut self, op: &str, args: &'a [Node<'a>], span: Span) -> Result<Ty> {
+        let Some(&j) = self.symbols.get(op) else {
+            return Err(span.err("E_FN", format!("unknown function '{op}'")));
+        };
+        if op == "main" {
+            return Err(span.err("E_MAIN", "main cannot be called"));
+        }
+        let f = &self.functions[j];
+        if args.len() != f.params.len() {
+            let text = format!(
+                "'{op}' expects {}, got {}",
+                arguments(f.params.len()),
+                args.len()
+            );
+            return Err(span.err("E_ARITY", text));
+        }
+        let mut loans: Vec<(Origin, Mode)> = Vec::new();
+        let mut binds = Binds::new();
+        // A bare number takes the type that the other arguments decide.
+        let bare = |i: &usize| {
+            matches!(f.params[*i].ty, Ty::Any(_))
+                && matches!(args[*i].form, Form::Atom(s) if is_literal(s))
+        };
+        let order = (0..args.len()).filter(|i| !bare(i));
+        for i in order.chain((0..args.len()).filter(bare)) {
+            let (p, a) = (&f.params[i], &args[i]);
+            let ty = resolve(p.ty, &binds);
+            let open = matches!(ty, Ty::Any(_));
+            let found = if p.mode == Mode::Value {
+                self.scalar(a, (!open).then_some(ty))?
+            } else {
+                let (root, found) = match p.mode {
+                    Mode::Dict => (self.table(a)?, ty),
+                    Mode::List => self.listed(a)?,
+                    _ => {
+                        let b = self.buffer(a, p.mode == Mode::Write)?;
+                        (b.root, b.ty)
+                    }
+                };
+                let shared =
+                    |l: &(Origin, Mode)| l.0 == root && (l.1 != Mode::Read || p.mode != Mode::Read);
+                if loans.iter().any(shared) {
+                    return Err(a.span.err(
+                        "E_ALIAS",
+                        "a writable buffer must be the only reference to that buffer in a call",
+                    ));
+                }
+                loans.push((root, p.mode));
+                found
+            };
+            if let Ty::Any(c) = ty {
+                binds.push((c, found));
+            } else {
+                found.expect(ty, a.span)?;
+            }
+        }
+        let ret = resolve(f.ret, &binds);
+        let target = if binds.is_empty() {
+            j
+        } else {
+            binds.sort_unstable_by_key(|b| b.0);
+            self.instance((j, binds))
+        };
+        self.body.calls.push(Call {
+            target,
+            span,
+            stdin_borrowed: !matches!(self.input, Input::Free),
+            in_window: self.window.is_some(),
+            repeated: self.loops != 0,
+            worker: false,
+        });
+        Ok(ret)
+    }
+
+    /// The place of an instance, which may be a new one behind all functions.
+    fn instance(&mut self, key: (usize, Binds)) -> usize {
+        if let Some(j) = self.instances.get(&key) {
+            return *j;
+        }
+        let wants = &mut self.body.wants;
+        let k = wants.iter().position(|w| *w == key).unwrap_or_else(|| {
+            wants.push(key);
+            wants.len() - 1
+        });
+        self.functions.len() + k
+    }
+
+    fn binary(
+        &mut self,
+        op: &str,
+        a: &'a Node<'a>,
+        b: &'a Node<'a>,
+        expected: Option<Ty>,
+    ) -> Result<Ty> {
+        let ty = self.scalar(a, expected.filter(|_| !compares(op)))?;
+        self.combine(op, ty, a.span, b)
+    }
+
+    fn combine(&mut self, op: &str, ty: Ty, left: Span, b: &'a Node<'a>) -> Result<Ty> {
+        self.typed(b, ty)?;
+        let equality = matches!(op, "==" | "!=");
+        match ty {
+            Ty::Named(_)
+                if !(equality && matches!(self.records.shape(ty), Some(Shape::Enum(_)))) =>
+            {
+                return Err(left.err("E_TYPE", "only enum equality supports named values"));
+            }
+            Ty::Bool if equality => {}
+            Ty::F(_)
+                if checked(op).is_none() && !matches!(op, "%" | "&" | "|" | "^" | "<<" | ">>") => {}
+            Ty::Bool | Ty::F(_) => {
+                return Err(left.err("E_TYPE", format!("'{op}' is not defined for {ty}")));
+            }
+            _ => {}
+        }
+        Ok(if compares(op) { Ty::Bool } else { ty })
+    }
+}
+
+fn compares(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
+}
+
+fn arguments(n: usize) -> String {
+    format!("{n} argument{}", if n == 1 { "" } else { "s" })
+}

@@ -1,0 +1,71 @@
+; Solve sudokus. Each line of stdin has 81 characters, a digit or a dot.
+; The cell with the fewest choices is tried first.
+(struct Count (found u64) (tries u64))
+
+(fn group ((cell u64) (kind u64)) u64
+  (let row (/ cell 9))
+  (let column (% cell 9))
+  (match kind
+    (0 row)
+    (1 (+ 9 column))
+    (else (+ 18 (* (/ row 3) 3) (/ column 3)))))
+
+; The digits that are free for a cell, one bit each.
+(fn choices ((used (ro u32)) (cell u64)) u32
+  (var taken (u32 0))
+  (for k 0 3 (|= taken (get used (group cell k))))
+  (& (bitnot taken) 511))
+
+(fn flip ((used (rw u32)) (cell u64) (bit u32)) void
+  (for k 0 3 (^= (get used (group cell k)) bit)))
+
+; Count the solutions up to two and keep the first one in `best`.
+(fn solve ((grid (rw u8)) (used (rw u32)) (best (rw u8)) (count (rw Count))) void
+  (+= (get count 0 tries) 1)
+  (var cell (len grid))
+  (var fewest 10)
+  (for i 0 (len grid)
+    (if (== (get grid i) '.')
+      (do
+        (let n (popcnt (choices used i)))
+        (if (< n fewest) (do (set fewest n) (set cell i))))))
+  (if (== cell (len grid))
+    (do
+      (if (== (get count 0 found) 0) (copy grid best))
+      (+= (get count 0 found) 1)
+      (return)))
+  (var rest (choices used cell))
+  (while (and (!= rest 0) (< (get count 0 found) 2))
+    (let digit (u32 (ctz rest)))
+    (let bit (<< (u32 1) digit))
+    (^= rest bit)
+    (flip used cell bit)
+    (put grid cell (+ '1' (u8 digit)))
+    (solve grid used best count)
+    (put grid cell '.')
+    (flip used cell bit)))
+
+; False if a digit repeats or a character is wrong.
+(fn load ((grid (ro u8)) (used (rw u32))) bool
+  (for i 0 (len grid)
+    (let c (get grid i))
+    (if (== c '.') (continue))
+    (if (or (< c '1') (> c '9')) (return false))
+    (let bit (<< (u32 1) (u32 (- c '1'))))
+    (if (== (& (choices used i) bit) 0) (return false))
+    (flip used i bit))
+  true)
+
+(for line (lines)
+  (buf grid u8 81)
+  (buf best u8 81)
+  (buf used u32 27)
+  (buf count Count 1)
+  (if (!= (len line) 81) (do (print "a line needs 81 characters") (continue)))
+  (copy line grid)
+  (if (not (load grid used)) (do (print "not a sudoku") (continue)))
+  (solve grid used best count)
+  (match (get count 0 found)
+    (0 (print "no solution"))
+    (1 (print best))
+    (else (print best " and others"))))

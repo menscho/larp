@@ -2,6 +2,13 @@
 
 ## Next
 
+**Compiler**
+
+- No part of Larp needs Zig, Clang or a linker any more. `build` uses the built-in generator for every program, including windows, encryption and services.
+- `--opt`, `--backend cc`, `larp emit` and `LARP_ZIG` are gone, and so are the macOS targets, which only Zig could build.
+- The build index is gone. A build leaves the output alone if it already has the right bytes.
+- `storage_bytes` is exact: it includes alignment, the state of streams and one byte per `bool`. Buffers of any type can take over each other's bytes. The report no longer counts transformations of the C route.
+
 **Language**
 
 - The plain form: a source in Python syntax compiles to the same native code, with inferred types. `larp doc` prints its card, `larp doc prefix` the page about the prefix form.

@@ -1,0 +1,88 @@
+; Exact results of any size. Each line of stdin is "fact n", "fib n" or "pow a n".
+; A number is a list of digits to the base 10^9, lowest first.
+(fn base () u64 1000000000)
+
+(result Size u64)
+
+(fn trim ((a (list u64))) void
+  (while (and (> (len a) 0) (== (get a (- (len a) 1)) 0)) (pop a)))
+
+(fn add ((a (list u64)) (b (ro u64))) void
+  (if (< (len a) (len b)) (resize a (len b)))
+  (var carry 0)
+  (for i 0 (len a)
+    (let s (+ (get a i) carry (if (< i (len b)) (get b i) 0)))
+    (put a i (% s (base)))
+    (set carry (/ s (base))))
+  (if (> carry 0) (push a carry)))
+
+(fn scale ((a (list u64)) (k u64)) void
+  (var carry 0)
+  (for i 0 (len a)
+    (let s (+ (* (get a i) k) carry))
+    (put a i (% s (base)))
+    (set carry (/ s (base))))
+  (if (> carry 0) (push a carry)))
+
+(fn multiply ((a (ro u64)) (b (ro u64)) (out (list u64))) void
+  (clear out)
+  (resize out (+ (len a) (len b)))
+  (for i 0 (len a)
+    (var carry 0)
+    (for j 0 (len b)
+      (let s (+ (get out (+ i j)) (* (get a i) (get b j)) carry))
+      (put out (+ i j) (% s (base)))
+      (set carry (/ s (base))))
+    (put out (+ i (len b)) carry))
+  (trim out))
+
+(fn show ((a (ro u64)) (out (list u8))) void
+  (if (== (len a) 0) (push out '0'))
+  (for i 0 (len a)
+    (let digit (get a (- (len a) i 1)))
+    (var unit 100000000)
+    (while (and (> i 0) (> unit 1) (< digit unit)) (push out '0') (/= unit 10))
+    (append out digit)))
+
+; out = a ^ n by repeated squaring. a is lost.
+(fn power ((a (list u64)) (n u64) (out (list u64))) void
+  (list square u64)
+  (clear out)
+  (push out 1)
+  (var k n)
+  (while (> k 0)
+    (if (== (% k 2) 1) (do (multiply out a square) (clear out) (append out square)))
+    (multiply a a square)
+    (clear a)
+    (append a square)
+    (/= k 2)))
+
+(fn parameter ((line (ro u8)) (i u64)) u64
+  (let r (parse Size (word line i)))
+  (if (is_ok r) (unwrap r) (do (eprint "expected a number: " line) (exit 2))))
+
+(list a u64)
+(list b u64)
+(list text u8)
+(for line (lines)
+  (let op (word line 0))
+  (let n (parameter line 1))
+  (clear a)
+  (clear b)
+  (cond
+    ((text_eq op "fact")
+      (push a 1)
+      (for i 1 (+ n 1) (scale a i)))
+    ((text_eq op "fib")
+      (push b 1)
+      (for i 0 n
+        ; Even numbers of the row are in a, odd ones in b.
+        (if (== (% i 2) 0) (add a b) (add b a)))
+      (if (== (% n 2) 1) (do (clear a) (append a b))))
+    ((text_eq op "pow")
+      (push b n)
+      (power b (parameter line 2) a))
+    (else (eprint "unknown operation: " line) (exit 2)))
+  (clear text)
+  (show a text)
+  (print line " = " text))
