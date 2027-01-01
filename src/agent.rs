@@ -403,7 +403,12 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
                     match trap(&o.err, source) {
                         Some(t) => r["trap"] = t,
                         None if o.end != eval::End::Exit(0) => {
-                            r["status"] = json!(format!("{:?}", o.end).to_lowercase())
+                            r["status"] = match o.end {
+                                eval::End::Exit(code) => json!(format!("exit({code})")),
+                                eval::End::Fuel => json!("fuel"),
+                                eval::End::Output => json!("output"),
+                                eval::End::Storage => json!("storage"),
+                            }
                         }
                         None => {}
                     }
