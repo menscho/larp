@@ -1,6 +1,5 @@
-//! Translate checked source into the register form. Types are derived here
-//! again on purpose: comparing results with the C backend then tests both.
-//! Unknown operations return Unsupported and never a guess.
+//! Translate checked source into the register form. What a target does not
+//! have returns Unsupported and never a guess.
 use super::*;
 pub mod system;
 mod ui;
@@ -8,12 +7,22 @@ use crate::memory::HashMap;
 use crate::{
     program::Goal,
     records::{Records, Shape},
+    storage::{ALIGN, Lifetimes},
     syntax::{Form, Node},
 };
 
 pub struct Unsupported {
     pub op: String,
     pub at: u32,
+}
+impl Unsupported {
+    pub fn error(&self, code: &'static str) -> crate::syntax::Error {
+        let at = crate::syntax::Span {
+            start: self.at,
+            end: self.at,
+        };
+        at.err(code, format!("no support for {} here", self.op))
+    }
 }
 type R<T> = std::result::Result<T, Unsupported>;
 
@@ -127,7 +136,6 @@ pub struct Builder<'a> {
     active: u32,
     peak: u32,
     panel: Option<ui::Panel<'a>>,
-    compact: bool,
     native: bool,
     once: bool,
     index: usize,
@@ -135,6 +143,8 @@ pub struct Builder<'a> {
 
 /// Instructions that find the storage of one activation.
 const PROLOGUE: usize = 5;
+/// The most bytes of fixed storage.
+const LIMIT: u64 = 1 << 30;
 
 fn writes(n: &Node) -> bool {
     let Form::List(items) = &n.form else {
@@ -149,11 +159,6 @@ fn short(n: &Node, left: &mut u32) -> bool {
     *left > 0 && n.list().map_or(true, |v| v.iter().all(|n| short(n, left)))
 }
 
-pub struct Target {
-    pub goal: Goal,
-    pub compact: bool,
-}
-
 pub fn build<'a>(
     functions: &'a [Function<'a>],
     (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
@@ -161,7 +166,7 @@ pub fn build<'a>(
     live: &[bool],
     level: impl Fn(usize) -> (usize, u32),
     roots: &[usize],
-    Target { goal, compact }: Target,
+    goal: Goal,
 ) -> R<Module> {
     let mut b = Builder {
         functions,
@@ -185,8 +190,7 @@ pub fn build<'a>(
         active: 0,
         peak: 0,
         panel: None,
-        compact,
-        native: matches!(goal, Goal::Build | Goal::Test),
+        native: !matches!(goal, Goal::Run(_) | Goal::Probe),
         once: false,
         index: 0,
     };
@@ -202,12 +206,10 @@ pub fn build<'a>(
         let f = b.first(j);
         b.m.funcs.push(f);
     }
-    if goal == Goal::Build
-        && let [main] = roots
-    {
-        b.m.entry = *main as u32;
-    } else if goal != Goal::Probe {
-        b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
+    match (goal, roots) {
+        (Goal::Build, [main]) => b.m.entry = *main as u32,
+        (Goal::Test | Goal::Run(_), _) => b.entry(roots, goal != Goal::Run(false)),
+        _ => {}
     }
     b.settle()?;
     Ok(b.m)
@@ -326,12 +328,28 @@ impl<'a> Builder<'a> {
         self.host(Host::Write, &[Src::K(fd), t.base, t.len], []);
     }
     fn storage(&mut self, bytes: u64, zero: bool, n: &Node) -> R<Src> {
-        self.storage_at(self.active.next_multiple_of(16), bytes, zero, n)
+        self.storage_at(self.active.next_multiple_of(ALIGN), bytes, zero, n)
+    }
+    /// Storage that a later buffer of the same sequence may take over.
+    fn planned(
+        &mut self,
+        plan: Option<&mut Lifetimes>,
+        bytes: u64,
+        zero: bool,
+        id: &Node,
+    ) -> R<Src> {
+        match (plan, id.atom()) {
+            (Some(plan), Ok(name)) if bytes <= LIMIT => {
+                let at = plan.allocate(name, bytes as u32, self.active);
+                self.storage_at(at, bytes, zero, id)
+            }
+            _ => self.storage(bytes, zero, id),
+        }
     }
     fn storage_at(&mut self, at: u32, bytes: u64, zero: bool, n: &Node) -> R<Src> {
         let end = u64::from(at) + bytes;
-        if end > 1 << 30 {
-            return self.no("storage above 1 GiB", n);
+        if end > LIMIT {
+            return self.no("more than 1 GiB of storage", n);
         }
         let fresh = self.once && self.loops.is_empty() && at >= self.peak;
         self.active = self.active.max(end as u32);
@@ -543,7 +561,7 @@ impl<'a> Builder<'a> {
             }
             self.pools[depth] = self.pools[depth].max(self.peak);
         } else if self.framed {
-            let n = u64::from(self.peak).next_multiple_of(16);
+            let n = u64::from(self.peak.next_multiple_of(ALIGN));
             self.frames.push((i, group, n));
         } else {
             self.ops.drain(..PROLOGUE);
@@ -714,18 +732,21 @@ impl<'a> Builder<'a> {
             }
         }
         if !self.m.areas.is_empty() {
-            self.m.storage = 16;
+            self.m.storage = 8;
         }
         let mut base = Vec::new();
         for n in &self.pools {
-            let start = self.m.storage.next_multiple_of(16);
+            let start = self.m.storage.next_multiple_of(ALIGN);
             base.push(start);
             if *n != 0 {
                 self.m.storage = start + n;
             }
         }
-        if !self.compact {
-            self.m.storage = self.m.storage.next_multiple_of(16);
+        if u64::from(self.m.storage) > LIMIT {
+            return Err(Unsupported {
+                op: "more than 1 GiB of storage".into(),
+                at: 0,
+            });
         }
         for (i, f) in self.m.funcs.iter_mut().enumerate() {
             let depth = self.depth.get(i).filter(|_| f.group == 0);
@@ -746,7 +767,12 @@ impl<'a> Builder<'a> {
     fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
         self.scopes.push(HashMap::default());
         let saved = self.active;
-        let mut bytes = None;
+        // Only a second buffer can use what the first one leaves.
+        let fixed = |n: &Node| matches!(n.call(), Ok(("buf", _) | ("dict", [_, _, ..])));
+        let first = nodes.iter().position(fixed);
+        let mut plan = first
+            .filter(|i| nodes[i + 1..].iter().any(fixed))
+            .map(|i| Lifetimes::new(nodes, i));
         let mut last = Val::unit();
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
@@ -784,13 +810,8 @@ impl<'a> Builder<'a> {
                     let (Ok(ty), Some(n)) = (self.records.stored(t), self.constant(count)) else {
                         return self.no("buf", n);
                     };
-                    let base = if self.compact && ty == Ty::U(8) {
-                        let plan =
-                            bytes.get_or_insert_with(|| crate::storage::Lifetimes::new(nodes, i));
-                        self.byte_buffer(id, n, plan)?
-                    } else {
-                        self.storage(n * self.records.layout(ty).1, true, id)?
-                    };
+                    let bytes = n * self.records.layout(ty).1;
+                    let base = self.planned(plan.as_mut(), bytes, true, id)?;
                     self.bind(
                         id,
                         Local::Buf(View {
@@ -834,7 +855,7 @@ impl<'a> Builder<'a> {
                         return self.no("dict", n);
                     };
                     let (words, mask) = dict(keys, bytes);
-                    let d = self.storage(8 * words, false, id)?;
+                    let d = self.planned(plan.as_mut(), 8 * words, false, id)?;
                     let sizes = [d, Src::K(keys), Src::K(bytes), Src::K(mask)];
                     self.host(Host::Dict, &sizes, []);
                     self.bind(id, Local::Dict(d, false))?;
@@ -842,8 +863,8 @@ impl<'a> Builder<'a> {
                 }
                 _ => self.expr(n, if end { want } else { statement(n) })?,
             };
-            if let Some(plan) = &mut bytes {
-                self.expire_bytes(plan, i);
+            if let Some(plan) = &mut plan {
+                self.active = plan.expire(i, self.active);
             }
         }
         if last.live {

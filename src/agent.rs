@@ -17,7 +17,6 @@ struct Document {
     source: String,
     cache: program::Session,
     rejected: Option<String>,
-    emit: bool,
     budget: Option<u64>,
     storage: Option<u64>,
     facts: Vec<Fact>,
@@ -55,17 +54,13 @@ const FIELDS: &[(&str, &[&str])] = &[
             "id",
             "op",
             "source",
-            "emit",
             "reply",
             "run",
             "max_bytes",
             "max_storage",
         ],
     ),
-    (
-        "patch",
-        &["id", "op", "source", "emit", "max_bytes", "max_storage"],
-    ),
+    ("patch", &["id", "op", "source", "max_bytes", "max_storage"]),
     (
         "apply",
         &[
@@ -521,16 +516,14 @@ fn open(doc: &mut Document, req: &Value) -> Result<Value> {
     let source = text(req, "source")?;
     let budget = limit(req, "max_bytes")?;
     let storage = limit(req, "max_storage")?;
-    let emit = flag(req, "emit")?.unwrap_or(false);
     let forms = syntax::parse(source)?;
     let mut next = Document {
         source: source.to_owned(),
-        emit,
         budget,
         storage,
         ..Document::default()
     };
-    let mut r = if brief && !emit {
+    let mut r = if brief {
         let p = program::compile(&forms, Goal::Facts, budget, storage)?;
         next.facts = p.facts;
         json!({"functions":next.facts.len()})
@@ -544,6 +537,7 @@ fn open(doc: &mut Document, req: &Value) -> Result<Value> {
     }
     Ok(r)
 }
+
 fn flag(req: &Value, name: &str) -> Result<Option<bool>> {
     req.get(name)
         .map(|v| {
@@ -555,13 +549,9 @@ fn flag(req: &Value, name: &str) -> Result<Option<bool>> {
 
 /// Compile with per-function reuse and a full report.
 fn compiled(forms: &[Node], doc: &mut Document, changed: Option<usize>) -> Result<Value> {
-    let goal = if doc.emit { Goal::Build } else { Goal::Check };
     let session = Some((&mut doc.cache, changed));
-    let p = program::compile_inner(forms, goal, doc.budget, doc.storage, session)?;
+    let p = program::compile_inner(forms, Goal::Check, doc.budget, doc.storage, session)?;
     let mut r = p.report;
-    if doc.emit {
-        r["c"] = Value::Text(p.c);
-    }
     doc.facts = p.facts;
     r["source_bytes"] = json!(doc.source.len());
     Ok(r)
@@ -570,7 +560,6 @@ fn compiled(forms: &[Node], doc: &mut Document, changed: Option<usize>) -> Resul
 /// Replace one existing function and return the full report.
 fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
     let source = text(req, "source")?;
-    let emit = flag(req, "emit")?.unwrap_or(doc.emit);
     let old = syntax::parse(&doc.source)?;
     let replacement = syntax::parse(source)?;
     let [new] = replacement.as_slice() else {
@@ -590,7 +579,7 @@ fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
         .ok_or_else(|| bad("open a program containing this function first"))?;
     let old_head = syntax::compact(&prior.call()?.1[..3]);
     let new_head = syntax::compact(&new.call()?.1[..3]);
-    let same = old_head == new_head && !body.is_empty() && emit == doc.emit;
+    let same = old_head == new_head && !body.is_empty();
     let mut candidate = doc.source.clone();
     candidate.replace_range(
         prior.span.start as usize..prior.span.end as usize,
@@ -599,7 +588,6 @@ fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
     let mut next = Document {
         source: candidate,
         cache: std::mem::take(&mut doc.cache),
-        emit,
         budget: limit(req, "max_bytes")?.or(doc.budget),
         storage: limit(req, "max_storage")?.or(doc.storage),
         ..Document::default()

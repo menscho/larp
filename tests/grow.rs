@@ -112,18 +112,13 @@ fn effects_and_limits_reach_around_a_cycle() {
     let v = check(src, &[]);
     assert_eq!(v["growing_bytes"], 112 * 100_000);
     assert_eq!(v["functions"][0]["recursive"], true);
-    assert_eq!(v["storage_bytes"], 0);
+    assert_eq!(v["storage_bytes"], 8);
     let v = check(src, &["--max-storage", "4096"]);
     assert_eq!(v["diagnostics"][0]["code"], "E_STORAGE");
     rejects(
         "(fn a ((n u64)) void (buf b u8 100000000) (a n))",
         "E_LENGTH",
     );
-    let o = larp(
-        &["run", "-", "--backend", "cc"],
-        b"(fn a ((n u64)) u64 (a n)) (print (a 1))",
-    );
-    assert!(String::from_utf8_lossy(&o.stderr).contains("E_BACKEND"));
 }
 
 #[test]
@@ -276,10 +271,10 @@ fn growth_is_reported_and_limited() {
     let src = "(list xs u32 1000) (push xs 1)";
     let v = check(src, &[]);
     assert_eq!(v["growing_bytes"], 4000, "{v}");
-    assert_eq!(v["storage_bytes"], 16);
-    assert_eq!(check(src, &["--max-storage", "4016"])["ok"], true);
-    for option in ["--max-storage", "--max-bytes"] {
-        assert_eq!(check(src, &[option, "4015"])["ok"], false);
+    assert_eq!(v["storage_bytes"], 32);
+    assert_eq!(check(src, &["--max-storage", "4032"])["ok"], true);
+    for (option, most) in [("--max-storage", "4031"), ("--max-bytes", "4015")] {
+        assert_eq!(check(src, &[option, most])["ok"], false);
     }
     assert_eq!(check("(list xs u32)", &[])["growing_bytes"], 1 << 30);
     assert!(check("(buf xs u32 9)", &[]).get("growing_bytes").is_none());

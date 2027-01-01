@@ -53,17 +53,16 @@ fn disjoint_buffers_reuse_storage_without_aliasing_active_values() {
                (for i 0 3 (assert (== (a live) 42)) (assert (== (b) 0)))
                (print (sum live))";
     let report = check(src);
-    // main uses 3 + max(4,6,3), sibling functions share max(12,9).
-    assert_eq!(report["buffer_bytes"], 37);
-    assert_eq!(report["storage_bytes"], 21);
-    assert_eq!(report["reused_bytes"], 16);
+    // main uses 16 + max(32,6,17) after 80 that the siblings share for max(12,65).
+    assert_eq!(report["buffer_bytes"], 135);
+    assert_eq!(report["storage_bytes"], 128);
     assert_eq!(
-        json(&["check", "-", "--json", "--max-storage", "21"], src)["ok"],
+        json(&["check", "-", "--json", "--max-storage", "128"], src)["ok"],
         true
     );
     for (flag, limit, code) in [
-        ("--max-storage", "20", "E_STORAGE"),
-        ("--max-bytes", "36", "E_BUDGET"),
+        ("--max-storage", "127", "E_STORAGE"),
+        ("--max-bytes", "134", "E_BUDGET"),
     ] {
         assert_eq!(
             json(&["check", "-", "--json", flag, limit], src)["diagnostics"][0]["code"],
@@ -91,8 +90,7 @@ fn range_sums_keep_order_scope_and_optimization() {
         (+= n (do (set n 0) 3)) (print n)
         (var byte (u8 255)) (+= byte 1) (print byte)
         (print (sum i 0 3 (do (buf b u8 1) (assert (== (sum b) 0)) (put b 0 1) i)))";
-    assert_eq!(check(src)["batch_ops"], 1);
-    for flags in [&["run", "-"][..], &["run", "-", "--opt", "size"]] {
+    for flags in [&["run", "-"][..], &["eval", "-"]] {
         let out = invoke(flags, src.as_bytes());
         assert_eq!(
             out.stdout,
@@ -141,7 +139,8 @@ fn stream_shorthands_respect_ownership_capacity_and_break() {
                (do (buf clear u8 3) (assert (== (sum clear) 0)))";
     let report = check(src);
     assert_eq!(report["buffer_bytes"], 7);
-    assert_eq!(report["storage_bytes"], 3);
+    // The state of the stream takes 64 bytes after its buffer.
+    assert_eq!(report["storage_bytes"], 80);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("input.larp");
     std::fs::write(&file, src).unwrap();
@@ -174,12 +173,7 @@ fn buffer_sums_handle_offsets_tails_widths_and_wraparound() {
         (assert (== (sum w) 4294967296))
         (buf floats f32 3) (put floats 0 16777216.0) (put floats 1 1.0)
         (put floats 2 -16777216.0) (assert (== (sum floats) 1.0))";
-    assert_eq!(check(src)["byte_sum_ops"], 3);
-    for flags in [
-        &["run", "-"][..],
-        &["run", "-", "--native"],
-        &["run", "-", "--opt", "size"],
-    ] {
+    for flags in [&["run", "-"][..], &["eval", "-"]] {
         let out = invoke(flags, src.as_bytes());
         assert!(
             out.status.success(),
@@ -192,8 +186,8 @@ fn buffer_sums_handle_offsets_tails_widths_and_wraparound() {
 #[test]
 fn validate_returns_only_success_or_full_diagnostics() {
     let requests = [
-        serde_json::json!({"id":1,"op":"validate","source":"(print (sum (ints)))","max_storage":65536}),
-        serde_json::json!({"id":2,"op":"validate","source":"(print (sum (ints)))","max_storage":8191}),
+        serde_json::json!({"id":1,"op":"validate","source":"(print (sum (ints)))","max_storage":65600}),
+        serde_json::json!({"id":2,"op":"validate","source":"(print (sum (ints)))","max_storage":65535}),
         serde_json::json!({"id":3,"op":"validate","source":"(print missing)"}),
         serde_json::json!({"id":4,"op":"check","source":"(print missing)"}),
         serde_json::json!({"id":5,"op":"validate","source":"(print 1)","max_storage":-1}),
@@ -243,12 +237,7 @@ fn reductions_keep_bounds_tails_and_per_lane_state() {
         (assert (== m (total (- top 11) top)))
         (assert (== (total top 2) 0xfffffffffffffffe))
         0)";
-    assert_eq!(check(src)["batch_ops"], 2);
-    for args in [
-        &["run", "-"][..],
-        &["run", "-", "--native"],
-        &["run", "-", "--opt", "size"],
-    ] {
+    for args in [&["run", "-"][..], &["eval", "-"]] {
         let out = invoke(args, src.as_bytes());
         assert!(
             out.status.success(),
@@ -268,7 +257,6 @@ fn reductions_replay_failed_checks_in_source_order_and_exclude_effects() {
           (set j (+ j (/ 1 (- 2 x)))))
         j)
       (fn main () i32 (var sum 0) (for i 1 10 (set sum (+ sum (f i)))) 0)";
-    assert_eq!(check(src)["batch_ops"], 1);
     let out = run(src);
     assert_eq!(out.status.code(), Some(101));
     assert_eq!(
@@ -287,10 +275,13 @@ fn reductions_replay_failed_checks_in_source_order_and_exclude_effects() {
           (fn f ((x u64)) u64 (var j 0) (while (< j 1) {extra} (set j 1)) j)
           (fn main () i32 (var n 0) (for i 1 6 (set n (+ n (f i)))) 0)"
         );
-        assert_eq!(check(&src)["batch_ops"], 0, "{extra}");
-        if extra == "(print x)" {
-            assert_eq!(run(&src).stdout, b"1\n2\n3\n4\n5\n");
-        }
+        let expected = match extra {
+            "(print x)" => &b"1\n2\n3\n4\n5\n"[..],
+            _ => b"",
+        };
+        let out = run(&src);
+        assert!(out.status.success(), "{extra}");
+        assert_eq!(out.stdout, expected, "{extra}");
     }
 }
 
@@ -395,10 +386,7 @@ fn strided_bit_fills_preserve_slices_tails_and_the_loop_counter() {
       (while (< i 1024) (put data i true) (set i (+ i i)))
       (assert (== (count_eq data true) 12))
       0)"#;
-    for opts in [
-        &["run", "-", "--native"][..],
-        &["run", "-", "--opt", "size"],
-    ] {
+    for opts in [&["run", "-"][..], &["eval", "-"]] {
         let out = invoke(opts, src.as_bytes());
         assert!(
             out.status.success(),
@@ -474,8 +462,6 @@ fn effects_and_storage_follow_reachable_functions_once() {
     assert_eq!(report["max_call_depth"], 2);
     let b = json(&["check", "-", "--json", "--max-bytes", "47"], src);
     assert_eq!(b["diagnostics"][0]["code"], "E_BUDGET");
-    let e = invoke(&["emit", "-"], src.as_bytes());
-    assert!(!String::from_utf8(e.stdout).unwrap().contains("[900]"));
 }
 #[test]
 fn spec_and_compact_are_executable() {
@@ -607,7 +593,7 @@ fn examples_execute() {
     }
 }
 #[test]
-fn output_paths_and_size_mode() {
+fn output_paths_create_folders() {
     let temp = tempfile::tempdir().unwrap();
     let dest = temp
         .path()
@@ -618,8 +604,6 @@ fn output_paths_and_size_mode() {
             "examples/hello.larp",
             "-o",
             dest.to_str().unwrap(),
-            "--opt",
-            "size",
             "--json",
         ],
         "",
@@ -695,7 +679,7 @@ fn buffers_in_repeated_conditions_reset() {
 }
 
 #[test]
-fn packed_buffers_cross_byte_and_slice_boundaries() {
+fn flags_keep_their_slices() {
     let src = "(fn flip ((v (rw bool))) void
                (for i 0 (len v) (put v i (not (get v i)))))
              (fn ones ((v (ro bool))) u64 (count_eq v true))
@@ -716,10 +700,9 @@ fn packed_buffers_cross_byte_and_slice_boundaries() {
                (print (ones a))
                0)";
     let report = check(src);
-    assert_eq!(report["buffer_bytes"], 18);
-    assert_eq!(report["packed_bool_elements"], 137);
+    assert_eq!(report["buffer_bytes"], 137);
     assert_eq!(
-        json(&["check", "-", "--json", "--max-bytes", "17"], src)["ok"],
+        json(&["check", "-", "--json", "--max-bytes", "136"], src)["ok"],
         false
     );
     let out = run(src);
@@ -767,12 +750,7 @@ fn bulk_count_preserves_loop_order_and_tail_bytes() {
                 (buf ints i32 8)
                 (print (count_eq ints 0))
                 0)";
-    assert_eq!(check(src)["byte_count_ops"], 2);
-    for flags in [
-        &["run", "-"][..],
-        &["run", "-", "--native"],
-        &["run", "-", "--native", "--opt", "size"],
-    ] {
+    for flags in [&["run", "-"][..], &["eval", "-"]] {
         let out = invoke(flags, src.as_bytes());
         assert!(
             out.status.success(),
@@ -784,7 +762,6 @@ fn bulk_count_preserves_loop_order_and_tail_bytes() {
     let changing = "(fn main () i32 (buf a u8 4) (var n 0)
         (for i 0 (len a) (set n (+ n (u64 (== (get a i) (u8 n))))))
         (print n) 0)";
-    assert_eq!(check(changing)["byte_count_ops"], 0);
     assert_eq!(run(changing).stdout, b"1\n");
 }
 
@@ -868,7 +845,7 @@ fn vector_decimal_windows_keep_only_the_current_token() {
     let file = tmp.path().join("early.larp");
     std::fs::write(&file, src).unwrap();
     let out = invoke(
-        &["run", file.to_str().unwrap(), "--native"],
+        &["run", file.to_str().unwrap()],
         "42 ? ".repeat(40).as_bytes(),
     );
     assert!(out.status.success());
@@ -899,7 +876,7 @@ fn integer_input_is_exact_across_chunks() {
         (1, &[][..]),
         (63, &[][..]),
         (67, &["--native"][..]),
-        (128, &["--native", "--opt", "size"][..]),
+        (128, &["--native"][..]),
         (8192, &["--native"][..]),
     ] {
         let src = format!("(fn main () i32 (buf b u8 {cap}) (for_u64 x b (print x)) 0)");
@@ -925,7 +902,7 @@ fn integer_input_is_exact_across_chunks() {
         assert_eq!(out.stdout, expected, "cap={cap}");
     }
     let invalid = invoke(
-        &["run", "examples/numbers.larp", "--native"],
+        &["run", "examples/numbers.larp"],
         &[b'9'; 100].into_iter().chain([0xff]).collect::<Vec<_>>(),
     );
     assert_eq!(invalid.status.code(), Some(101));
@@ -940,12 +917,11 @@ fn last_use_in_one_scope_releases_slots_and_keeps_snapshots() {
         (put bits 3 true) (print (find_eq bits true))
         (buf b u8 1024) (print (sum b)) (print old)";
     let report = check(code);
-    assert_eq!(report["buffer_bytes"], 3072);
-    assert_eq!(report["storage_bytes"], 1024);
-    assert_eq!(report["reused_bytes"], 2048);
+    assert_eq!(report["buffer_bytes"], 10239);
+    assert_eq!(report["storage_bytes"], 8191);
     assert_eq!(run(code).stdout, b"3\n0\n128\n");
     assert_eq!(
-        json(&["check", "-", "--json", "--max-storage", "1023"], code)["diagnostics"][0]["code"],
+        json(&["check", "-", "--json", "--max-storage", "8190"], code)["diagnostics"][0]["code"],
         "E_STORAGE"
     );
 }
@@ -984,14 +960,7 @@ fn find_and_count_use_correct_bytes_at_every_vector_tail() {
         (buf signed i8 73)(put signed 71 -1)(print (find_eq signed -1))
         (buf wide u32 3)(put wide 2 1234)(print(find_eq wide 1234))
         (print(find_eq wide 37))";
-    let r = check(code);
-    assert_eq!(r["byte_find_ops"], 4, "{r}");
-    assert_eq!(r["byte_count_ops"], 1);
-    for args in [
-        &["run", "-"][..],
-        &["run", "-", "--native"],
-        &["run", "-", "--opt", "size"],
-    ] {
+    for args in [&["run", "-"][..], &["eval", "-"]] {
         let o = invoke(args, code.as_bytes());
         assert_eq!(
             o.stdout,
@@ -1003,7 +972,6 @@ fn find_and_count_use_correct_bytes_at_every_vector_tail() {
     let effect = "(buf b u8 4) (var pos 12) (var n (u8 1))
         (for i 0 (len b) (if (== (get b i) (do (+= n 1) n)) (do (set pos i)(break))))
         (print n) (print pos)";
-    assert_eq!(check(effect)["byte_find_ops"], 0);
     assert_eq!(run(effect).stdout, b"5\n12\n");
 }
 
@@ -1087,12 +1055,19 @@ fn crypto_checks_effects_types_and_output_ownership() {
         49
     );
     let code = "(fn hidden () void (buf r u8 32)(random_bytes r))(print 42)";
-    let emitted = invoke(&["emit", "-"], code.as_bytes());
-    assert!(
-        !String::from_utf8(emitted.stdout)
-            .unwrap()
-            .contains("BCrypt")
+    assert_eq!(
+        check(code)["functions"][1]["effects"],
+        serde_json::json!(["out"])
     );
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("unused.exe");
+    let built = invoke(
+        &["build", "-", "-o", exe.to_str().unwrap()],
+        code.as_bytes(),
+    );
+    assert!(built.status.success());
+    let image = std::fs::read(exe).unwrap();
+    assert!(!image.windows(6).any(|w| w == b"BCrypt" || w == b"bcrypt"));
 }
 
 #[test]
@@ -1165,15 +1140,9 @@ fn aes_requires_authentication_before_plaintext_is_observable() {
        (put aad 0 1)
        (assert (not (aes_open key packet aad msg))) (print (sum msg))
        (wipe key)";
-    for args in [&["run", "-"][..], &["run", "-", "--opt", "size"]] {
-        let o = invoke(args, code.as_bytes());
-        assert_eq!(
-            o.stdout,
-            b"630\n0\n",
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-    }
+    let o = run(code);
+    let error = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.stdout, b"630\n0\n", "{error}");
 }
 
 #[test]

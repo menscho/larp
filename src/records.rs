@@ -4,7 +4,6 @@ use crate::{
     syntax::{Node, Result},
     types::*,
 };
-use std::fmt::Write as _;
 pub enum Shape {
     Struct(Vec<(String, Ty)>),
     Enum(Vec<String>),
@@ -137,26 +136,6 @@ impl Records {
             Some(&self.items[k as usize].1)
         } else {
             None
-        }
-    }
-    pub fn emit(&self, c: &mut String) {
-        for (k, (_, shape)) in self.items.iter().enumerate() {
-            match shape {
-                Shape::Enum(_) => writeln!(c, "typedef uint8_t T{k};").unwrap(),
-                Shape::Result(t) => writeln!(
-                    c,
-                    "typedef struct {{_Bool ok; {} value; uint64_t error;}} T{k};",
-                    t.c()
-                )
-                .unwrap(),
-                Shape::Struct(fields) => {
-                    c.push_str("typedef struct {");
-                    for (i, (_, t)) in fields.iter().enumerate() {
-                        write!(c, "{} m{i};", t.c()).unwrap();
-                    }
-                    writeln!(c, "}} T{k};").unwrap();
-                }
-            }
         }
     }
 }
