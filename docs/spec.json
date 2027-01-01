@@ -96,7 +96,8 @@
       "(http_reply WEB U64_STATUS TYPE DATA) -> bool, answers the last request once",
       "(http_reply_with WEB U64_STATUS HEADER_LINES DATA) -> bool",
       "(http_header HEAD LOWER_CASE_NAME DEST) -> i64 length or -1",
-      "(http_field FORM_OR_QUERY NAME DEST) -> i64 length of the decoded value or -1"
+      "(http_field FORM_OR_QUERY NAME DEST) -> i64 length of the decoded value or -1",
+      "(http_fetch METHOD URL HEADER_LINES DATA U32_MILLISECONDS U8_LIST) -> i64 status or -1. A client for http and https, appends the body"
     ],
     "std/sql": [
       "(sql_open PATH) -> Sql, a SQLite file or :memory:",

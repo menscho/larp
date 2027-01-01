@@ -292,6 +292,62 @@ fn a_client_that_does_not_read_stops_nobody() {
 }
 
 #[test]
+fn the_client_reads_answers_and_gives_up() {
+    let server = Server::new();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("client.exe");
+    let src = r#"(import "std/http")
+(list out u8)
+(fn show ((status i64) (out (list u8))) void
+  (print status " " (len out) " " (slice out 0 (min (len out) 30)))
+  (clear out))
+(fn ask ((port (ro u8)) (rest (ro u8)) (out (list u8))) void
+  (list url u8)
+  (append url "http://127.0.0.1:" port rest)
+  (append out "<")
+  (show (http_fetch "GET" url "" "" 10000 out) out))
+(ask (arg 0) "" out)
+(ask (arg 0) "?q=1#x" out)
+(ask (arg 0) "/a?q=%41" out)
+(ask (arg 0) "/none" out)
+(ask (arg 0) "/more" out)
+(ask (arg 0) "/big" out)
+(ask (arg 0) "/skip" out)
+(ask (arg 0) "/a b" out)
+(ask (arg 0) "0000/a" out)
+(list url u8)
+(append url "http://127.0.0.1:" (arg 0) "/more")
+(show (http_fetch "GET" url "X-Name: x\r\n" "" 10000 out) out)
+(clear url)
+(append url "http://127.0.0.1:" (arg 0) "/b")
+(show (http_fetch "POST" url "X-Name: me\r\n" "hello" 10000 out) out)
+(show (http_fetch "GET" "ftp://127.0.0.1/" "" "" 10000 out) out)
+(show (http_fetch "GET" "http://" "" "" 10000 out) out)
+(show (http_fetch "GET" "http://:80/" "" "" 10000 out) out)
+(show (http_fetch "GET" "http://a@127.0.0.1/" "" "" 10000 out) out)
+(clear url)
+(append url "http://127.0.0.1:" (arg 1) "/")
+(show (http_fetch "GET" url "" "" 500 out) out)"#;
+    larp(&["build", "-", "-o", exe.to_str().unwrap()], src);
+    let start = std::time::Instant::now();
+    let out = Command::new(exe)
+        .arg(server.port.to_string())
+        .arg(silent.local_addr().unwrap().port().to_string())
+        .output()
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "200 5 </|||\n200 6 </||1|\n200 7 </a||A|\n204 1 <\n200 5 </|||\n\
+         200 4000001 </big|||\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\n\
+         -1 1 <\n-1 1 <\n-1 1 <\n302 0 \n200 12 /b|me||hello\n\
+         -1 0 \n-1 0 \n-1 0 \n-1 0 \n-1 0 \n",
+        "{out:?}"
+    );
+}
+
+#[test]
 fn slow_and_silent_clients_make_room() {
     let server = Server::new();
     let mut crowd: Vec<_> = (0..8).map(|_| server.connect()).collect();

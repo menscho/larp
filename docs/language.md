@@ -458,6 +458,17 @@ One thread serves many connections. The program provides the memory: two entries
 
 Connections stay open for further requests. Both replies return `false` if the client does not take the answer or there is nothing to answer, which a server can ignore. A request without an answer closes its connection. The module refuses invalid requests itself with 400, 411 for a chunked body, 413 and 431 for too many bytes, and 505. A request has 60 seconds to arrive. When every entry is in use, connections that have waited for more than two seconds make room for new ones. Data from a client never belongs into a type or a header line, because it could contain line breaks. There is no TLS, so put a proxy in front of a public server.
 
+`(http_fetch method url headers data ms xs)` is the other side. It sends a request to an `http` or `https` address, appends the body of the answer to a `u8` list and returns the status as `i64`, or -1 without a valid answer.
+
+```larp
+(import "std/http")
+(list page u8)
+(print (http_fetch "GET" "https://example.com/" "" "" 10000 page))
+(write page)
+```
+
+The headers are lines as above. Windows checks the certificate and unpacks compressed answers. It follows redirects only for a request without headers and data, which could hold secrets, and never sends cookies or logs on by itself. `ms` limits each step, but Windows looks at it only every four seconds. An answer of more than about 1 GiB fails.
+
 ### Databases
 
 ```larp
