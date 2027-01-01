@@ -8,12 +8,13 @@ from pathlib import Path
 import random
 import subprocess as sp
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 LARP = ROOT / "larp.exe"
 
 
-def verify(tmp):
+def verify(tmp, fast):
     # A reply cannot be held until the next complete request arrives.
     import threading
     with sp.Popen([LARP,"serve"], stdin=sp.PIPE, stdout=sp.PIPE) as server:
@@ -36,12 +37,14 @@ def verify(tmp):
     env.pop("ZIG_LOCAL_CACHE_DIR", None)
     env.pop("LARP_ZIG", None)
 
+    backend = ["--backend","fast"] if fast else []
     def build(src, *flags, output=dest, settings=None, ok=True):
-        p = sp.run([LARP, "build", "-", "-o", output, "--json", *flags],
+        p = sp.run([LARP, "build", "-", "-o", output, "--json", *backend, *flags],
                    env=settings or env, input=src.encode(), capture_output=True, timeout=60)
         report = json.loads(p.stdout)
         assert report["ok"] == ok and (p.returncode == 0) == ok, (report, p.stderr)
         if ok:
+            if fast: assert report["backend"] == "fast"
             assert report["binary_bytes"] == output.stat().st_size
             return report["up_to_date"]
         return report["diagnostics"][0]["code"]
@@ -53,10 +56,10 @@ def verify(tmp):
     assert build(src+"; no generated change")
     assert dest.stat().st_mtime_ns == prev
     assert build(src, "--max-storage", "104", ok=False) == "E_STORAGE"
-    assert not build(src, "--native")
-    assert build(src, "--native")
-    assert not build(src, "--opt", "size")
-    assert build(src, "--opt", "size")
+    variants = [("--max-output","32"), ("--max-output","64")] if fast else [("--native",), ("--opt","size")]
+    for flags in variants:
+        assert not build(src, *flags)
+        assert build(src, *flags)
     assert not build(src, "--fresh")
     dest.write_bytes(b"x" * dest.stat().st_size)
     assert not build(src)
@@ -64,7 +67,12 @@ def verify(tmp):
     assert not build("(print 43)")
     original = dest.read_bytes()
     assert build("(print unknown)", ok=False) == "E_NAME"
-    assert build(src,settings=dict(env,LARP_ZIG=str(tmp/"missing.exe")),ok=False) == "E_BACKEND"
+    missing = dict(env,LARP_ZIG=str(tmp/"missing.exe"))
+    if fast:
+        assert build(src,"--native",settings=missing,ok=False) == "E_BACKEND"
+        assert build(src,"--opt","size",settings=missing,ok=False) == "E_BACKEND"
+    else:
+        assert build(src,settings=missing,ok=False) == "E_BACKEND"
     assert dest.read_bytes() == original
     assert not build("(print (/ 1 0))")
     assert not build("  (print (/ 1 0))")  # runtime offset changed
@@ -89,6 +97,7 @@ def verify(tmp):
     assert index.stat().st_size <= 1024
     print("Index bounds, flags, corruption, offset changes, concurrent builds and cleanup passed")
 
+    if fast: env = missing
     rng=random.Random(441)
     for cap in (1, 257, 65536):
         for keyed in (False,True):
@@ -108,5 +117,5 @@ def verify(tmp):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
-        verify(Path(work))
+    with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
+        verify(Path(work), "--fast" in sys.argv)

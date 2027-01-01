@@ -1,6 +1,7 @@
 """AES-GCM interoperability with Python cryptography using throwaway keys."""
 from pathlib import Path
 import os
+import sys
 import subprocess as sp
 import tempfile
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -46,9 +47,10 @@ def check(exe):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
         exe = Path(work) / "interop.exe"
-        for mode in ("size","speed"):
-            sp.check_output([ROOT/"larp.exe","build","-","--fresh","--opt",mode,"-o",exe],input=PROGRAM)
+        fast = "--fast" in sys.argv
+        for mode in (["fast"] if fast else ["size","speed"]):
+            sp.check_output([ROOT/"larp.exe","build","-","--fresh","--backend" if fast else "--opt",mode,"-o",exe],input=PROGRAM)
             check(exe)
             print(f"{mode} passed for 7 lengths, both directions, invalid tags and mismatched associated data")

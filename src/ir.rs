@@ -137,6 +137,7 @@ pub enum Host {
     /// address length
     Hex,
     Flush,
+    Sys(build::system::Sys),
 }
 
 #[derive(Clone, Debug)]

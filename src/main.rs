@@ -565,9 +565,8 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         );
         return Ok(0);
     }
-    let quick = matches!(opt.backend.as_str(), "auto" | "fast")
-        && !opt.tuned
-        && env::var_os("LARP_ZIG").is_none();
+    let quick = opt.backend == "fast"
+        || (opt.backend == "auto" && !opt.tuned && env::var_os("LARP_ZIG").is_none());
     if goal == program::Goal::Test
         && quick
         && let Some(status) = check_tests(&p, opt)
@@ -575,7 +574,8 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         return Ok(status);
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if goal != program::Goal::Test && quick {
+    // A window needs the generated image's common-controls manifest.
+    if goal != program::Goal::Test && quick && !p.ui {
         match driver::generate(&p, opt, true) {
             Ok(image) => {
                 launch(&image, opt);
