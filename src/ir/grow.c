@@ -125,7 +125,7 @@ uint64_t host_show_b(uint8_t *to, uint64_t v) {
     return 5 - v;
 }
 uint64_t host_show_f64(uint8_t *to, uint64_t v) { return l_show(to, v, 0); }
-uint64_t host_show_f32(uint8_t *to, uint64_t v) { return l_show(to, v, 1); }
+uint64_t host_show_f32(uint8_t *to, uint64_t v) { return l_show(to, (uint32_t)v, 1); }
 uint64_t host_show_fixed(uint8_t *to, uint64_t v, uint64_t digits) {
     return l_fixed(to, l_from_bits64(v), (unsigned)digits);
 }
