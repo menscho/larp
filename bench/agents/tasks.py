@@ -436,8 +436,8 @@ TASKS = [
 ]
 
 
-def prove():
-    for task in TASKS:
+def prove(tasks):
+    for task in tasks:
         for model, cases, wrong in [(task.model, task.examples + task.hidden, task.wrong)] + (
                 [(task.then[1], task.then[2] + task.then[3], task.then[4])] if task.then else []):
             right = [model(c) for c in cases]
@@ -447,4 +447,4 @@ def prove():
 
 
 if __name__ == "__main__":
-    prove()
+    prove(TASKS)
