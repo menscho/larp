@@ -13,7 +13,7 @@ pub fn spec() -> Value {
 
 pub fn doc(name: &str) -> Result<Value> {
     let spec: Value = spec();
-    for section in ["forms", "effects", "report"] {
+    for section in ["forms", "effects", "report", "modules"] {
         if let Some(v) = spec[section].get(name) {
             return Ok(json!({"name":name,"section":section,"usage":v}));
         }

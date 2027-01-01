@@ -1,6 +1,6 @@
 use crate::check::{Body, Instances, check};
 use crate::ir;
-use crate::json::{Value, json};
+use crate::json::{Map, Value, json};
 use crate::memory::{HashMap, HashSet};
 use crate::syntax::{Node, Result, Span};
 use crate::types::*;
@@ -30,6 +30,8 @@ pub struct Fact {
     pub test: bool,
     pub effects: u16,
     pub buffers: u64,
+    /// A function that the program declares or imports, not one of its own.
+    pub foreign: bool,
 }
 
 /// Static storage of a program that buffers its output.
@@ -202,15 +204,16 @@ pub fn compile_inner(
     storage_limit: Option<u64>,
     session: Option<(&mut Session, Option<usize>)>,
 ) -> Result<Program> {
-    if nodes.iter().any(|n| matches!(n.call(), Ok(("import", _)))) {
-        return Err(crate::failure(
-            "E_IMPORT",
-            "use a source file to resolve local imports",
-        ));
-    }
+    let library = crate::modules::library(nodes)?;
     let expanded = crate::expand::expand(nodes)?;
     let nodes = expanded.as_deref().unwrap_or(nodes);
-    let (records, nodes) = crate::records::Records::parse(nodes)?;
+    let mut records = crate::records::Records::default();
+    let mut modules = Vec::new();
+    for (name, nodes) in &library {
+        modules.push((Some(*name), nodes.split_at(records.add(nodes)?)));
+    }
+    let (head, nodes) = nodes.split_at(records.add(nodes)?);
+    modules.insert(0, (None, (head, &[])));
     let testing = matches!(goal, Goal::Test | Goal::Run(true));
     let probing = goal == Goal::Probe;
     let brief = matches!(goal, Goal::Validate | Goal::Facts | Goal::Run(_)) || probing;
@@ -236,6 +239,8 @@ pub fn compile_inner(
                 body: Code::Source(&nodes[i..]),
                 test: false,
                 script: true,
+                native: None,
+                module: None,
                 binds: vec![],
             });
             break;
@@ -255,7 +260,35 @@ pub fn compile_inner(
         }
         functions.push(f);
     }
-    if nodes.is_empty() {
+    // Declared and imported functions follow those of the program.
+    for (module, (head, body)) in &modules {
+        let from = functions.len();
+        for n in head
+            .iter()
+            .filter(|n| matches!(n.call(), Ok(("extern", _))))
+        {
+            Function::natives(n, &records, *module, &mut functions)?;
+        }
+        for n in body.iter() {
+            let f = Function::parse(n, &records)?;
+            functions.push(Function {
+                module: *module,
+                ..f
+            });
+        }
+        for (i, f) in functions.iter().enumerate().skip(from) {
+            if let Some(old) = symbols.insert(f.name, i) {
+                let text = match module {
+                    Some(m) => format!("'{}' is a function of {m}, choose another name", f.name),
+                    None => format!("duplicate function '{}'", f.name),
+                };
+                let first: &Function = &functions[old];
+                let span = if module.is_some() { first.span } else { f.span };
+                return Err(span.err("E_DUP", text));
+            }
+        }
+    }
+    if functions.is_empty() {
         return Err(Span::default().err("E_TOP", "expected a statement, fn or test"));
     }
     let mut reused = 0;
@@ -295,6 +328,10 @@ pub fn compile_inner(
             for (c, ty) in &functions[i].binds {
                 let text = format!(" ({} is {})", *c as char, records.name(*ty));
                 e.message.push_str(&text);
+            }
+            if let Some(m) = functions[i].module {
+                let text = crate::modules::text(m).to_owned();
+                e.place = Some(Box::new((m.to_owned(), text)));
             }
             e
         })
@@ -352,22 +389,28 @@ pub fn compile_inner(
         let plain = |p: &Param| p.mode == Mode::Value && !matches!(p.ty, Ty::Named(_) | Ty::Unit);
         let root = match goal {
             Goal::Probe => {
-                s.effects == 0 && f.name != "main" && !f.generic() && f.params.iter().all(plain)
+                let own = f.module.is_none() && f.native.is_none();
+                own && s.effects == 0
+                    && f.name != "main"
+                    && !f.generic()
+                    && f.params.iter().all(plain)
             }
             _ => testing || f.name == "main",
         };
         if root && f.test == testing {
             roots.push(i);
         }
+        let foreign = f.module.is_some() || f.native.is_some();
         if detailed {
             facts.push(Fact {
+                foreign,
                 name: f.label(&records),
                 test: f.test,
                 effects: s.effects,
                 buffers: bodies[i].buffers,
             });
         }
-        if brief {
+        if brief || foreign {
             continue;
         }
         let params = f
@@ -411,7 +454,9 @@ pub fn compile_inner(
     // A library with no entry point reports the cost of all definitions.
     if !testing && !has_main && !probing {
         roots.extend(
-            (0..functions.len()).filter(|&i| !functions[i].test && !functions[i].generic()),
+            (0..functions.len())
+                .filter(|&i| !functions[i].test && !functions[i].generic())
+                .filter(|&i| functions[i].module.is_none()),
         );
     }
     let mut live = vec![false; functions.len()];
@@ -543,6 +588,21 @@ pub fn compile_inner(
         summary["uses_crypto"] = json!(uses & CRYPTO != 0);
         summary["uses_ui"] = json!(ui);
         summary["subsystem"] = json!(if gui { "windows" } else { "console" });
+    }
+    let mut libraries = Map::new();
+    for (f, _) in functions.iter().zip(&live).filter(|(_, live)| **live) {
+        if let Some(n) = &f.native {
+            let names = libraries.slot(n.library.to_owned());
+            if names.is_null() {
+                *names = json!([]);
+            }
+            if let Value::Array(names) = names {
+                names.push(json!(n.symbol));
+            }
+        }
+    }
+    if !libraries.is_empty() {
+        summary["libraries"] = Value::Object(libraries);
     }
     if session.is_some() {
         summary["reused_functions"] = json!(reused);

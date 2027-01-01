@@ -254,6 +254,11 @@ fn evaluate(p: program::Program, args: &[String]) -> Result<i32> {
     io::Write::write_all(&mut io::stderr(), &o.err).map_err(driver::io_error)?;
     match o.end {
         End::Exit(status) => Ok(status),
+        End::Native(k) => {
+            let (library, name) = m.natives[k as usize].parts();
+            let text = format!("the evaluator cannot call {name} in {library}, use larp run");
+            Err(failure("E_EVAL", text))
+        }
         _ => Err(failure(
             "E_EVAL",
             "the evaluator reached its work, output or memory limit, use larp run",
@@ -430,6 +435,13 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     drop(nodes);
     if opt.cmd == "eval" {
         return evaluate(p, &opt.args);
+    }
+    #[cfg(all(windows, larp_jit))]
+    if opt.target == "host"
+        && let Some(Ok(m)) = &p.module
+    {
+        let folder = Path::new(&opt.file).parent().filter(|_| opt.cmd == "run");
+        ir::jit::find(&m.natives, folder)?;
     }
     let summary = format!(
         "{} buffer bytes, {} stored, call depth {}, {} tests",

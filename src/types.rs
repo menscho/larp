@@ -116,7 +116,10 @@ pub const NET: u16 = 32;
 pub const VAULT: u16 = 64;
 pub const TASK: u16 = 128;
 pub const ARGS: u16 = 256;
-const EFFECTS: [(u16, &str); 9] = [
+/// A declared function of a library, which nothing here can check.
+pub const NATIVE: u16 = 512;
+pub const TIME: u16 = 1024;
+const EFFECTS: [(u16, &str); 11] = [
     (INPUT, "in"),
     (OUTPUT, "out"),
     (RANDOM, "random"),
@@ -126,6 +129,8 @@ const EFFECTS: [(u16, &str); 9] = [
     (VAULT, "vault"),
     (TASK, "task"),
     (ARGS, "args"),
+    (NATIVE, "native"),
+    (TIME, "time"),
 ];
 /// What a program needs from its target besides effects. `SYSTEM` stands for
 /// services that only Windows has.
@@ -169,6 +174,24 @@ impl<'a> std::ops::Deref for Code<'a> {
     }
 }
 
+/// What a library function receives for a parameter of its declaration.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pass {
+    /// A value, or the address of a buffer.
+    Plain(usize),
+    /// The address of a text that ends with a zero.
+    Text(usize),
+    /// The number of elements in a buffer.
+    Len(usize),
+}
+
+/// A function of a library, in place of a body.
+pub struct Native<'a> {
+    pub library: &'a str,
+    pub symbol: &'a str,
+    pub args: Vec<Pass>,
+}
+
 /// The type behind each letter of a generic function.
 pub type Binds = Vec<(u8, Ty)>;
 
@@ -194,15 +217,18 @@ pub struct Function<'a> {
     pub body: Code<'a>,
     pub test: bool,
     pub script: bool,
+    pub native: Option<Native<'a>>,
+    /// The module of the built-in library that defines it.
+    pub module: Option<&'static str>,
     /// What this instance of a generic function stands for.
     pub binds: Binds,
 }
 
 /// Names that no function or type can take.
 pub const CORE: &[&str] = &[
-    "struct", "enum", "result", "import", "fn", "test", "let", "var", "set", "buf", "get", "put",
-    "len", "if", "do", "for", "while", "break", "continue", "assert", "read", "write", "print",
-    "and", "or", "not", "min", "max", "slice",
+    "struct", "enum", "result", "import", "extern", "fn", "test", "let", "var", "set", "buf",
+    "get", "put", "len", "if", "do", "for", "while", "break", "continue", "assert", "read",
+    "write", "print", "and", "or", "not", "min", "max", "slice",
 ];
 
 /// Further built-in names. A function of the program with that name wins.
@@ -225,7 +251,121 @@ pub const SOFT: &[&str] = &[
     "wipe",
 ];
 
+/// The name of a new function.
+fn free<'a>(id: &'a Node) -> Result<&'a str> {
+    let name = id.name()?;
+    if CORE.contains(&name) || Ty::parse(name).is_some() {
+        let text = format!("'{name}' is built in, choose another function name");
+        return Err(id.span.err("E_NAME", text));
+    }
+    Ok(name)
+}
+
+/// The name of a parameter, which the others must not have, and its type.
+fn parameter<'a>(p: &'a Node<'a>, others: &mut Vec<&'a str>) -> Result<(&'a str, &'a Node<'a>)> {
+    let [arg, ty] = p.list()? else {
+        return Err(p.span.err("E_PARAM", "expected (name type)"));
+    };
+    let name = arg.name()?;
+    if others.contains(&name) {
+        return Err(arg.span.err("E_DUP", format!("duplicate parameter {name}")));
+    }
+    if others.len() >= 64 {
+        return Err(arg.span.err("E_LIMIT", "maximum 64 parameters"));
+    }
+    others.push(name);
+    Ok((name, ty))
+}
+
+fn mask(names: &[Node]) -> Result<u16> {
+    let mut mask = 0;
+    for x in names {
+        let name = x.atom()?;
+        let Some(&(bit, _)) = EFFECTS.iter().find(|e| e.1 == name) else {
+            let known = EFFECTS.map(|e| e.1).join(", ");
+            return Err(x
+                .span
+                .err("E_EFFECT", format!("unknown effect, use {known}")));
+        };
+        if mask & bit != 0 {
+            return Err(x.span.err("E_DUP", "duplicate effect"));
+        }
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
 impl<'a> Function<'a> {
+    /// The functions of (extern LIBRARY (NAME [SYMBOL] PARAMS RESULT) ...). A
+    /// module of the built-in library also names their effects.
+    pub fn natives(
+        node: &'a Node<'a>,
+        types: &Records,
+        module: Option<&'static str>,
+        out: &mut Vec<Self>,
+    ) -> Result<()> {
+        let usage = "use (extern \"LIBRARY\" (NAME [\"SYMBOL\"] ((ARG TYPE) ...) RESULT) ...)";
+        let (_, [library, rest @ ..]) = node.call()? else {
+            return Err(node.span.err("E_EXTERN", usage));
+        };
+        let plain = |n: &'a Node| match &n.form {
+            Form::Text(s)
+                if (1..=128).contains(&s.len())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-@?$".contains(&c)) =>
+            {
+                Ok(&**s)
+            }
+            _ => Err(n
+                .span
+                .err("E_EXTERN", "expected a file name or symbol as text")),
+        };
+        let library = plain(library)?;
+        let first = rest.iter().position(|n| n.list().is_ok());
+        let (effects, functions) = rest.split_at(first.unwrap_or(rest.len()));
+        let allow = match (module, effects) {
+            (None, [n, ..]) => {
+                let text = "a declared function always has the effect native";
+                return Err(n.span.err("E_EFFECT", text));
+            }
+            (None, []) => NATIVE,
+            (Some(_), names) => mask(names)?,
+        };
+        if functions.is_empty() {
+            return Err(node.span.err("E_EXTERN", usage));
+        }
+        for f in functions {
+            let (id, symbol, arguments, ret) = match f.list()? {
+                [id, arguments, ret] => (id, free(id)?, arguments, ret),
+                [id, symbol, arguments, ret] => (id, plain(symbol)?, arguments, ret),
+                _ => return Err(f.span.err("E_EXTERN", usage)),
+            };
+            let (params, args) = passed(arguments, types)?;
+            let name = free(id)?;
+            if name == "main" {
+                return Err(id.span.err("E_MAIN", "the entry cannot be in a library"));
+            }
+            out.push(Self {
+                name,
+                span: id.span,
+                params,
+                ret: Ty::at(ret)?,
+                allow: Some(allow),
+                body: Code::Source(&[]),
+                test: false,
+                script: false,
+                native: Some(Native {
+                    library,
+                    symbol,
+                    args,
+                }),
+                module,
+                binds: vec![],
+            });
+        }
+        Ok(())
+    }
+
     pub fn parse(node: &'a Node, types: &Records) -> Result<Self> {
         let (head, args) = node.call()?;
         if let ("test", [id, body @ ..]) = (head, args) {
@@ -243,6 +383,8 @@ impl<'a> Function<'a> {
                 body: Code::Source(body),
                 test: true,
                 script: false,
+                native: None,
+                module: None,
                 binds: vec![],
             });
         }
@@ -252,28 +394,15 @@ impl<'a> Function<'a> {
                 "expected (fn name ((arg type) ...) result body...) or (test name body...)",
             ));
         };
-        let name = id.name()?;
-        if CORE.contains(&name) || Ty::parse(name).is_some() {
-            let text = format!("'{name}' is built in, choose another function name");
-            return Err(id.span.err("E_NAME", text));
-        }
+        let name = free(id)?;
         let letter = |n: &Node| match n.atom().ok()?.as_bytes() {
             [c @ b'A'..=b'Z'] if types.at(n).is_err() => Some(Ty::Any(*c)),
             _ => None,
         };
         let stored = |n| letter(n).map_or_else(|| types.stored(n), Ok);
-        let mut params = Vec::<Param>::new();
+        let (mut params, mut names) = (Vec::new(), Vec::new());
         for p in arguments.list()? {
-            let [arg, t] = p.list()? else {
-                return Err(p.span.err("E_PARAM", "expected (name type)"));
-            };
-            let a = arg.name()?;
-            if params.iter().any(|x| x.name == a) {
-                return Err(arg.span.err("E_DUP", format!("duplicate parameter {a}")));
-            }
-            if params.len() >= 64 {
-                return Err(arg.span.err("E_LIMIT", "maximum 64 parameters"));
-            }
+            let (a, t) = parameter(p, &mut names)?;
             let (ty, mode) = match &t.form {
                 Form::List(v) => match v.as_ref() {
                     [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
@@ -312,21 +441,7 @@ impl<'a> Function<'a> {
             && let Form::List(items) = &first.form
             && items.first().is_some_and(|x| x.is("!"))
         {
-            let mut mask = 0;
-            for x in &items[1..] {
-                let name = x.atom()?;
-                let Some(&(bit, _)) = EFFECTS.iter().find(|e| e.1 == name) else {
-                    let known = EFFECTS.map(|e| e.1).join(", ");
-                    return Err(x
-                        .span
-                        .err("E_EFFECT", format!("unknown effect, use {known}")));
-                };
-                if mask & bit != 0 {
-                    return Err(x.span.err("E_DUP", "duplicate effect"));
-                }
-                mask |= bit;
-            }
-            allow = Some(mask);
+            allow = Some(mask(&items[1..])?);
             body = &body[1..];
         }
         if body.is_empty() {
@@ -341,6 +456,8 @@ impl<'a> Function<'a> {
             body: Code::Source(body),
             test: false,
             script: false,
+            native: None,
+            module: None,
             binds: vec![],
         })
     }
@@ -359,6 +476,7 @@ impl<'a> Function<'a> {
             ret: resolve(self.ret, binds),
             body: Code::Own(self.body.iter().map(|n| bound(n, binds, records)).collect()),
             binds: binds.clone(),
+            native: None,
             ..*self
         }
     }
@@ -367,6 +485,53 @@ impl<'a> Function<'a> {
         let types = self.binds.iter().map(|b| format!(":{}", records.name(b.1)));
         self.name.to_owned() + &types.collect::<String>()
     }
+}
+
+/// The parameters that a caller writes, and what the library gets for them.
+fn passed<'a>(arguments: &'a Node<'a>, types: &Records) -> Result<(Vec<Param<'a>>, Vec<Pass>)> {
+    let (mut params, mut names) = (Vec::<Param>::new(), Vec::new());
+    let mut args = Vec::new();
+    let mut lengths = Vec::new();
+    for p in arguments.list()? {
+        let (name, t) = parameter(p, &mut names)?;
+        let k = params.len();
+        let (ty, mode, pass) = match &t.form {
+            Form::List(v) => match v.as_ref() {
+                [m, ty] if m.is("ro") => (types.stored(ty)?, Mode::Read, Pass::Plain(k)),
+                [m, t] if m.is("rw") => {
+                    let ty = types.stored(t)?;
+                    if !types.open(ty) {
+                        let text = "a library could write a value that bool and enum do not have";
+                        return Err(t.span.err("E_TYPE", text));
+                    }
+                    (ty, Mode::Write, Pass::Plain(k))
+                }
+                [m, ty] if m.is("text") && (ty.is("u8") || ty.is("u16")) => {
+                    (Ty::at(ty)?, Mode::Read, Pass::Text(k))
+                }
+                [m, of] if m.is("len") => {
+                    // The buffer can come later.
+                    lengths.push((args.len(), of));
+                    args.push(Pass::Len(0));
+                    continue;
+                }
+                _ => {
+                    let text = "expected (ro T), (rw T), (text u8), (text u16) or (len PARAM)";
+                    return Err(t.span.err("E_PARAM", text));
+                }
+            },
+            _ => (Ty::scalar(t)?, Mode::Value, Pass::Plain(k)),
+        };
+        params.push(Param { name, ty, mode });
+        args.push(pass);
+    }
+    for (at, of) in lengths {
+        let name = of.name()?;
+        let k = (params.iter()).position(|p| p.name == name && p.mode != Mode::Value);
+        let text = "expected another parameter that is a buffer";
+        args[at] = Pass::Len(k.ok_or_else(|| of.span.err("E_PARAM", text))?);
+    }
+    Ok((params, args))
 }
 
 /// What a type in a generic signature stands for, or itself.

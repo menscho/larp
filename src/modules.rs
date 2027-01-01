@@ -1,14 +1,74 @@
-//! Explicit local source imports. Flatten in dependency order, once per canonical path.
+//! Explicit local source imports, flattened in dependency order, once per
+//! canonical path. `(import "std/...")` stays in the text and names a module
+//! of the built-in library, which `program.rs` compiles along.
 use crate::{
     driver::io_error,
     failure,
     json::{Value, json},
-    syntax::{self, Error, Form, Result},
+    syntax::{self, Error, Form, Node, Result, Span},
 };
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+/// The built-in library, in the order in which modules may use each other.
+const LIBRARY: &[(&str, &str)] = &[("std/time", include_str!("../std/time.larp"))];
+
+/// The name of a module that a form imports from the built-in library.
+fn standard<'a>(n: &'a Node) -> Option<(&'a str, Span)> {
+    match n.call() {
+        Ok(("import", [file])) => match &file.form {
+            Form::Text(s) if s.starts_with("std/") && !s.ends_with(".larp") => Some((s, file.span)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The source of a module.
+pub fn text(name: &str) -> &'static str {
+    LIBRARY.iter().find(|m| m.0 == name).map_or("", |m| m.1)
+}
+
+/// The module that defines a function, if the program does not import it.
+pub fn offers(name: &str) -> Option<&'static str> {
+    let head = format!("(fn {name} ");
+    LIBRARY.iter().find(|m| m.1.contains(&head)).map(|m| m.0)
+}
+
+/// The modules that a program uses, each after those that it uses itself.
+pub fn library(nodes: &[Node]) -> Result<Vec<(&'static str, Vec<Node<'static>>)>> {
+    let mut wanted = [false; LIBRARY.len()];
+    let want = |wanted: &mut [bool], nodes: &[Node]| -> Result<()> {
+        let imports = |n: &&Node| matches!(n.call(), Ok(("import", _)));
+        for n in nodes.iter().filter(imports) {
+            let (name, span) = standard(n).ok_or_else(|| {
+                let text = "use a source file to resolve local imports";
+                n.span.err("E_IMPORT", text)
+            })?;
+            let k = LIBRARY.iter().position(|m| m.0 == name).ok_or_else(|| {
+                let all: Vec<_> = LIBRARY.iter().map(|m| m.0).collect();
+                let text = format!("no module '{name}', use {}", all.join(", "));
+                span.err("E_IMPORT", text)
+            })?;
+            wanted[k] = true;
+        }
+        Ok(())
+    };
+    want(&mut wanted, nodes)?;
+    let mut out = Vec::new();
+    for k in (0..LIBRARY.len()).rev().filter(|_| !nodes.is_empty()) {
+        if wanted[k] {
+            let (name, source) = LIBRARY[k];
+            let nodes = syntax::parse(source)?;
+            want(&mut wanted, &nodes)?;
+            out.push((name, crate::expand::expand(&nodes)?.unwrap_or(nodes)));
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// Where each part of the combined source came from.
 #[derive(Default)]
 pub struct Sources {
@@ -95,6 +155,9 @@ impl Loader {
         let k = self.sources.files.len();
         self.sources.files.push((show(path), whole.to_owned()));
         for node in forms {
+            if standard(&node).is_some() {
+                continue;
+            }
             if let Ok(("import", [file])) = node.call() {
                 let Form::Text(s) = &file.form else {
                     return Err(file.span.err("E_IMPORT", "expected a relative .larp path"));
@@ -135,7 +198,7 @@ impl Loader {
             } else if !entry
                 && !matches!(
                     node.call(),
-                    Ok(("fn" | "test" | "struct" | "enum" | "result", _))
+                    Ok(("fn" | "test" | "struct" | "enum" | "result" | "extern", _))
                 )
             {
                 return Err(node
@@ -161,7 +224,7 @@ pub fn expand(file: &str, src: &mut String) -> Result<Option<Sources>> {
         || !src.contains("import")
         || !syntax::parse(src)?
             .iter()
-            .any(|n| matches!(n.call(), Ok(("import", _))))
+            .any(|n| matches!(n.call(), Ok(("import", _))) && standard(n).is_none())
     {
         return Ok(None);
     }

@@ -182,12 +182,24 @@ fn names<'a>(n: &'a Node<'a>, out: &mut Vec<&'a str>) {
     }
 }
 
+/// The name, parameters and result of each function, also in libraries.
+fn heads<'a>(nodes: &'a [Node<'a>]) -> impl Iterator<Item = [&'a Node<'a>; 3]> {
+    nodes.iter().flat_map(|n| {
+        let all = match n.call() {
+            Ok(("fn", _)) => std::slice::from_ref(n),
+            Ok(("extern", functions)) => functions,
+            _ => &[],
+        };
+        all.iter().filter_map(|f| match f.list().ok()? {
+            [head, id, params, ret, ..] if head.is("fn") => Some([id, params, ret]),
+            [id, params, ret] | [id, _, params, ret] => Some([id, params, ret]),
+            _ => None,
+        })
+    })
+}
+
 fn signature(nodes: &[Node], op: &str) -> Option<String> {
-    let f = nodes.iter().find_map(|n| match n.call() {
-        Ok(("fn", [id, rest @ ..])) if id.is(op) => Some(rest),
-        _ => None,
-    })?;
-    let [params, ret, ..] = f else { return None };
+    let [_, params, ret] = heads(nodes).find(|f| f[0].is(op))?;
     let mut text = format!("({op}");
     for p in params.list().ok()?.iter() {
         text.push(' ');
@@ -216,10 +228,7 @@ fn usage(op: &str) -> Option<String> {
 
 /// Another name for the text at the error, if one is clearly meant.
 fn similar(nodes: &[Node], e: &Diagnostic, name: &str) -> Option<String> {
-    let functions = nodes.iter().filter_map(|n| match n.call() {
-        Ok(("fn", [id, ..])) => id.name().ok(),
-        _ => None,
-    });
+    let functions = heads(nodes).filter_map(|f| f[0].name().ok());
     if e.code == "E_FN" {
         let record = nodes
             .iter()
@@ -300,7 +309,12 @@ fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Va
     let mut guess = None;
     match (e.code, nodes, op) {
         ("E_ARITY" | "E_LIST", Some(nodes), Some(op)) => {
-            if let Some(text) = signature(nodes, op).or_else(|| usage(op)) {
+            let module = || {
+                let all = crate::modules::library(nodes).ok()?;
+                all.iter().find_map(|m| signature(&m.1, op))
+            };
+            let own = signature(nodes, op).or_else(module);
+            if let Some(text) = own.or_else(|| usage(op)) {
                 diag["usage"] = json!(text);
             }
         }

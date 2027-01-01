@@ -1,9 +1,12 @@
 //! Run a linked image inside this process. The program ends the process.
 use crate::link::{BASE, Image, RDATA, TEXT};
 #[cfg(windows)]
+use crate::syntax::{Result, Span};
+#[cfg(windows)]
 use std::{
     ffi::{CStr, CString, c_void},
     num::NonZero,
+    path::Path,
 };
 
 #[cfg(windows)]
@@ -23,6 +26,49 @@ pub fn symbol(dll: &CStr, name: &CStr) -> Option<NonZero<usize>> {
         return None;
     }
     NonZero::new(unsafe { GetProcAddress(library, name.as_ptr().cast()) })
+}
+
+/// Look for declared functions before anything runs. Only a program that is
+/// about to run needs its libraries, in the system or beside its source.
+#[cfg(windows)]
+pub fn find(natives: &[super::Native], folder: Option<&Path>) -> Result<()> {
+    for n in natives {
+        let (library, name) = n.parts();
+        let span = Span {
+            start: n.at.unwrap_or(0),
+            end: n.at.unwrap_or(0),
+        };
+        let text = |s: &str| CString::new(s).unwrap_or_default();
+        let dll = text(library);
+        // Without its references, a library is only read and runs no code.
+        let flags = if folder.is_some() { 0x800 } else { 0x801 };
+        let mut at = unsafe { LoadLibraryExA(dll.as_ptr().cast(), 0, flags) };
+        if at == 0
+            && let Some(near) = folder.and_then(|f| f.join(library).canonicalize().ok())
+        {
+            let near = text(&near.to_string_lossy());
+            at = unsafe { LoadLibraryExA(near.as_ptr().cast(), 0, 8) };
+        }
+        if at == 0 {
+            if folder.is_none() {
+                continue;
+            }
+            let text = format!("cannot load {library} from the system or beside the source");
+            return Err(span.err("E_LIBRARY", text));
+        }
+        let has = |name: &str| unsafe { GetProcAddress(at, text(name).as_ptr().cast()) != 0 };
+        if !has(name) {
+            let wide = format!("{name}W");
+            let hint = if has(&wide) {
+                format!(", use {wide}")
+            } else {
+                String::new()
+            };
+            let text = format!("{library} has no function '{name}'{hint}");
+            return Err(span.err("E_LIBRARY", text));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -89,7 +135,10 @@ pub fn run(image: &Image, args: &[String]) -> Option<std::convert::Infallible> {
     #[cfg(windows)]
     let start = {
         for (dll, name, at) in &image.imports {
-            let (dll, name) = (CString::new(*dll).ok()?, CString::new(name.as_str()).ok()?);
+            let (dll, name) = (
+                CString::new(dll.as_str()).ok()?,
+                CString::new(name.as_str()).ok()?,
+            );
             put(*at, symbol(&dll, &name)?.get() as u64);
         }
         if let Some(at) = image.find("host_command") {

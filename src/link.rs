@@ -197,8 +197,11 @@ impl<'a> Object<'a> {
     }
 }
 
-/// Which library provides an imported function.
-fn library(name: &str) -> Option<&'static str> {
+/// Which library provides an imported function. Declared ones name it.
+fn library(name: &str) -> Option<&str> {
+    if let Some((dll, _)) = name.split_once('!') {
+        return Some(dll);
+    }
     Some(match name {
         "GetStdHandle"
         | "ReadFile"
@@ -294,7 +297,7 @@ pub struct Image {
     parts: Vec<(u32, Vec<u8>, u32, u32)>,
     entry: u32,
     /// The library, the function and the position of its pointer.
-    pub imports: Vec<(&'static str, String, u32)>,
+    pub imports: Vec<(String, String, u32)>,
     /// Positions of absolute addresses.
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
@@ -485,7 +488,7 @@ fn layout(objects: &[Object], entry: &str, format: Format, arm: bool) -> Option<
             for &name in &imports {
                 let at = base + size as u32;
                 slots.insert(name, at);
-                table.push(("/usr/lib/libSystem.B.dylib", name.to_owned(), at));
+                table.push(("/usr/lib/libSystem.B.dylib".into(), name.to_owned(), at));
                 data.extend([0; 8]);
                 size += 8;
             }
@@ -657,10 +660,10 @@ fn import_table<'a>(
     names: &[&'a str],
     slots: &mut HashMap<&'a str, u32>,
     directories: &mut [(u32, u32); 16],
-) -> Vec<(&'static str, String, u32)> {
+) -> Vec<(String, String, u32)> {
     let mut libraries: Vec<&str> = Vec::new();
     for dll in names.iter().filter_map(|n| library(n)) {
-        if !libraries.contains(&dll) {
+        if !libraries.iter().any(|d| d.eq_ignore_ascii_case(dll)) {
             libraries.push(dll);
         }
     }
@@ -679,15 +682,17 @@ fn import_table<'a>(
     let mut slot = first;
     for (k, dll) in libraries.into_iter().enumerate() {
         put(data, descriptors + 20 * k + 16, base + slot as u32);
-        for name in names.iter().filter(|n| library(n) == Some(dll)) {
+        let here = |n: &&&str| library(n).is_some_and(|d| d.eq_ignore_ascii_case(dll));
+        for name in names.iter().filter(here) {
             data.resize(data.len().next_multiple_of(2), 0);
             let at = base + data.len() as u32;
             data.extend_from_slice(&[0, 0]);
-            data.extend_from_slice(name.as_bytes());
+            let plain = name.split_once('!').map_or(*name, |n| n.1);
+            data.extend_from_slice(plain.as_bytes());
             data.push(0);
             put(data, slot, at);
             slots.insert(name, base + slot as u32);
-            out.push((dll, (*name).to_owned(), base + slot as u32));
+            out.push((dll.to_owned(), plain.to_owned(), base + slot as u32));
             slot += 8;
         }
         slot += 8;

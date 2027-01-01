@@ -286,12 +286,12 @@ impl<'s> Parser<'s> {
     }
 }
 
-/// The forms of a program, types first, then functions and tests, then
-/// statements. Each keeps its place in the source.
+/// The forms of a program: types, modules and libraries first, then functions
+/// and tests, then statements. Each keeps its place in the source.
 pub fn parse(src: &str) -> Result<Vec<Node<'_>>> {
     let mut nodes = forms(src)?;
     let rank = |n: &Node| match n.call() {
-        Ok(("struct" | "enum" | "result", _)) => 0,
+        Ok(("struct" | "enum" | "result" | "import" | "extern", _)) => 0,
         Ok(("fn" | "test", _)) => 1,
         _ => 2,
     };

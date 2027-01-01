@@ -1091,7 +1091,37 @@ impl Gen<'_> {
 }
 
 impl Gen<'_> {
+    /// Call a library with the Windows convention. The place of an argument
+    /// decides its register, and its type the kind of register.
+    fn native(&mut self, k: u32, args: &[Src], d: &[Reg]) {
+        let m = self.m;
+        let f = &m.natives[k as usize];
+        let moves: Vec<_> = (args.iter().enumerate())
+            .map(|(i, s)| {
+                let to = match i {
+                    0..4 if f.floats >> i & 1 != 0 => Loc::X(i as u8),
+                    0..4 => Loc::R(INT_ARGS[i]),
+                    _ => Loc::S(i as u32 - 4),
+                };
+                (to, self.src(*s))
+            })
+            .collect();
+        self.copy(&moves);
+        let symbol = self.symbol(&f.symbol);
+        self.a.call_import(symbol);
+        if let [d] = d {
+            match self.at(*d) {
+                Loc::Gone => {}
+                to if f.float => self.copy(&[(to, Loc::X(0))]),
+                _ => self.done(*d, RAX),
+            }
+        }
+    }
+
     fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+        if let Host::Native(k) = h {
+            return self.native(k, args, d);
+        }
         let private = self.regs.threaded && matches!(h, Host::Parse(_) | Host::Cut);
         let (name, extra) = h.abi(private);
         let moves: Vec<_> = args
@@ -1784,7 +1814,12 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
     // Services need a part of the stack too, and a worker can need the most.
     let most = (0..m.funcs.len()).map(|f| g.regs.depth(m, f)).max()?;
-    let stack = (most + (256 << 10)).next_multiple_of(1 << 16);
+    let services = if m.natives.is_empty() {
+        256 << 10
+    } else {
+        1 << 20
+    };
+    let stack = (most + services).next_multiple_of(1 << 16);
     if let Some(at) = pages {
         g.a.code[at..at + 4].copy_from_slice(&((stack >> 12) as u32).to_le_bytes());
     }

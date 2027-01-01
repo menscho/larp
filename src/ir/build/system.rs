@@ -73,7 +73,7 @@ impl<'a> Builder<'a> {
         Ok(Val::new(ty, v))
     }
 
-    fn cstr(&mut self, s: &str) -> Src {
+    pub(super) fn cstr(&mut self, s: &str) -> Src {
         let p = self.text(s.as_bytes()).base;
         self.m.data.push(0);
         p

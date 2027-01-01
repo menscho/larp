@@ -354,6 +354,10 @@ impl Asm {
             kind: REL32,
         });
     }
+    /// Call through the address that the loader stores at the symbol.
+    pub fn call_import(&mut self, symbol: u32) {
+        self.op(false, &[0xff], 2, Rm::Sym(symbol, 0));
+    }
     pub fn point(&mut self, at: usize, to: usize) {
         self.edges.push((at as u64, to as u64));
     }

@@ -15,11 +15,15 @@ pub struct Records {
     ids: HashMap<String, Ty>,
 }
 impl Records {
-    pub fn parse<'a>(nodes: &'a [Node<'a>]) -> Result<(Self, &'a [Node<'a>])> {
-        let mut r = Self::default();
+    /// Add the types at the front of a program or module. Returns where its
+    /// functions and statements begin.
+    pub fn add(&mut self, nodes: &[Node]) -> Result<usize> {
+        let r = self;
         for (i, node) in nodes.iter().enumerate() {
-            let Ok((op @ ("struct" | "enum" | "result"), args)) = node.call() else {
-                return Ok((r, &nodes[i..]));
+            let (op, args) = match node.call() {
+                Ok((op @ ("struct" | "enum" | "result"), args)) => (op, args),
+                Ok(("import" | "extern", _)) => continue,
+                _ => return Ok(i),
             };
             let [id, parts @ ..] = args else {
                 return Err(node.span.err("E_TYPE", "expected type name and fields"));
@@ -71,7 +75,7 @@ impl Records {
             r.ids.insert(name.into(), Ty::Named(r.items.len() as u16));
             r.items.push((name.into(), shape));
         }
-        Ok((r, &[]))
+        Ok(nodes.len())
     }
     pub fn at(&self, n: &Node) -> Result<Ty> {
         if let Some(t) = self.ids.get(n.atom()?) {
@@ -105,6 +109,14 @@ impl Records {
             None => return (vec![(t, 0)], crate::ir::size(t)),
         }
         (parts, end.next_multiple_of(align))
+    }
+    /// Whether any bytes are a value of the type.
+    pub fn open(&self, t: Ty) -> bool {
+        match self.shape(t) {
+            None => t.numeric(),
+            Some(Shape::Struct(fields)) => fields.iter().all(|f| self.open(f.1)),
+            Some(_) => false,
+        }
     }
     /// Whether equality and searching make sense.
     pub fn compares(&self, t: Ty) -> bool {
