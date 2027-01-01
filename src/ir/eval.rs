@@ -158,8 +158,11 @@ pub fn run(m: &Module, entry: u32, input: &[u8], args: &[String], limits: &Limit
     }
 }
 
+const SPACE_BITS: u64 = 1 << b' ' | 1 << b'\t' | 1 << b'\r' | 1 << b'\n';
+
+#[inline(always)]
 fn space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\r' | b'\n')
+    c < 33 && SPACE_BITS >> c & 1 != 0
 }
 
 impl<'a> Machine<'a> {
@@ -912,10 +915,7 @@ impl<'a> Machine<'a> {
                 while at < self.fed && space(input[at]) {
                     at += 1;
                 }
-                if at > self.at {
-                    self.at = at;
-                    continue;
-                }
+                self.at = at;
             }
             let start = self.at;
             let end = self.fed;
