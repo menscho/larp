@@ -228,14 +228,17 @@ impl<'a> Builder<'a> {
     }
 
     // Registers, labels and instructions.
+    #[inline(never)]
     fn reg(&mut self, ty: Ty) -> Reg {
         self.m.regs.push(ty);
         self.m.regs.len() as u32 - 1
     }
+    #[inline(never)]
     fn label(&mut self) -> u32 {
         self.labels.push(u32::MAX);
         self.labels.len() as u32 - 1
     }
+    #[inline(never)]
     fn mark(&mut self, l: u32) {
         self.labels[l as usize] = self.ops.len() as u32;
     }
@@ -250,9 +253,11 @@ impl<'a> Builder<'a> {
         }
         self.m.traps.len() as u32 - 1
     }
+    #[inline(never)]
     fn set(&mut self, d: Reg, s: Src) {
         self.ops.push(Op::Set { d, s });
     }
+    #[inline(never)]
     fn jump(&mut self, to: u32) {
         self.ops.push(Op::Jump { to });
     }
@@ -295,14 +300,17 @@ impl<'a> Builder<'a> {
         self.ops.push(Op::Bin { op, ty, d, a, b });
         Src::R(d)
     }
+    #[inline(never)]
     fn load(&mut self, ty: Ty, base: Src, i: Src) -> Src {
         let d = self.reg(ty);
         self.ops.push(Op::Load { ty, d, base, i });
         Src::R(d)
     }
+    #[inline(never)]
     fn store(&mut self, ty: Ty, base: Src, i: Src, v: Src) {
         self.ops.push(Op::Store { ty, base, i, v });
     }
+    #[inline(never)]
     fn host<const N: usize>(&mut self, h: Host, args: &[Src], types: [Ty; N]) -> [Src; N] {
         let d = types.map(|t| self.reg(t));
         self.ops.push(Op::Host {
@@ -317,6 +325,7 @@ impl<'a> Builder<'a> {
         self.m.data.extend_from_slice(bytes);
         at
     }
+    #[inline(never)]
     fn text(&mut self, bytes: &[u8]) -> View {
         let at = self.data(bytes);
         let d = self.reg(U64);
@@ -412,6 +421,7 @@ impl<'a> Builder<'a> {
         let skip = self.bin(Bin::Mul, U64, k, Src::K(self.records.layout(ty).1));
         self.bin(Bin::Add, U64, base, skip)
     }
+    #[inline(never)]
     fn value(&self, ty: Ty, parts: &[Src]) -> Val {
         Val {
             ty,
@@ -454,6 +464,7 @@ impl<'a> Builder<'a> {
     fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
+    #[inline(never)]
     fn bind(&mut self, id: &'a Node<'a>, local: Local) -> R<()> {
         let Ok(name) = id.name() else {
             return self.no("name", id);
@@ -1150,6 +1161,7 @@ impl<'a> Builder<'a> {
     }
 
     // Expressions.
+    #[inline(never)]
     fn typed(&mut self, n: &'a Node<'a>, ty: Ty) -> R<Val> {
         let v = self.expr(n, Some(ty))?;
         if v.ty != ty {

@@ -39,6 +39,7 @@ impl Map {
         self.place(key).ok().map(|i| &self.0[i].1)
     }
     /// The value of a key, which starts as null.
+    #[inline(never)]
     pub fn slot(&mut self, key: impl Into<Key>) -> &mut Value {
         let key = key.into();
         let i = self.place(&key).unwrap_or_else(|i| {
@@ -47,6 +48,7 @@ impl Map {
         });
         &mut self.0[i].1
     }
+    #[inline(never)]
     pub fn insert(&mut self, key: impl Into<Key>, v: Value) {
         *self.slot(key) = v;
     }
