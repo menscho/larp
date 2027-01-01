@@ -1,0 +1,10 @@
+; Hamming distance between pairs of packed fingerprints.
+(buf fingerprints u64 262144) (var seed 123)
+(for i 0 (len fingerprints)
+  (set seed (+ (* seed 6364136223846793005) 1))
+  (put fingerprints i seed))
+(var distance 0)
+(for gap 1 101
+  (for j gap (len fingerprints)
+    (+= distance (popcnt (^ (get fingerprints j) (get fingerprints (- j gap)))))))
+(print distance)

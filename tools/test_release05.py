@@ -1,5 +1,7 @@
 """Windows integration checks. All data files are temporary. Key-store test is opt-in."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 import argparse
 import ctypes as ct
 import http.server
@@ -160,9 +162,12 @@ def exercise(path,name):
     startup.dwFlags|=sp.STARTF_USESHOWWINDOW
     startup.wShowWindow=sp.SW_HIDE
     p=sp.Popen([path],startupinfo=startup,stdout=sp.PIPE,stderr=sp.PIPE)
+    def alive():
+        if p.poll() is not None:
+            raise ChildProcessError(f"{name} exited before WM_CLOSE: {p.returncode}, {p.communicate()!r}")
     def wait(fn):
         for i in range(250):
-            assert p.poll() is None,(p.returncode,p.communicate())
+            alive()
             if value:=fn():return value
             time.sleep(.02)
         raise TimeoutError(name)
@@ -180,12 +185,17 @@ def exercise(path,name):
         assert ct.windll.user32.SetWindowPos(w.HWND(h),None,0,0,850,680,0x16)
         wait(lambda:size()>old)
         if name=="studio":
+            # An accelerator is not a list selection with control ID zero.
+            assert post(h,0x111,1<<16,0)
             assert post(item(h,104),245,0,0)
             wait(lambda:get(106)=="20736")
         else:
+            # Other users of WM_APP+1 must not synthesize a close action.
+            assert post(h,0x8001,0,0)
             wait(lambda:get(102).isdigit() and get(105).isdigit())
             assert 0<=int(get(102))<=100 and 0<=int(get(105))<=100
         result={"exe_bytes":path.stat().st_size,**idle(p)}
+        alive()
         assert post(h,16,0,0)
         out,err=p.communicate(timeout=5)
         assert not p.returncode and not out and not err
@@ -194,10 +204,41 @@ def exercise(path,name):
         if p.poll() is None:p.kill();p.wait()
         p.stdout.close();p.stderr.close()
 
+def stress(compiler,tmp,runs):
+    expected={"parallel":b"338350\n","json":"Hello, \u03bb".encode(),"sealed":b"abc"}
+    failures={}
+    for name in ("dashboard",*expected,"studio"):
+        exe=tmp/f"{name}.exe"
+        sp.check_output([compiler,"build",ROOT/f"examples/{name}.larp","--fresh","-o",exe])
+        def once(i):
+            try:
+                if name in expected:
+                    p=sp.run([exe],input=b"",capture_output=True,timeout=10)
+                    result=p.returncode,p.stdout,p.stderr
+                    assert result==(0,expected[name],b""),result
+                else:
+                    exercise(exe,name)
+                return "ok"
+            except Exception as e:
+                print(name,i,repr(e),flush=True)
+                return "invalid HWND" if getattr(e,"winerror",None)==1400 else type(e).__name__
+        with ThreadPoolExecutor(4) as pool:
+            counts=Counter(pool.map(once,range(1,runs+1)))
+        print(name,dict(counts),flush=True)
+        if counts["ok"]!=runs:
+            failures[name]=counts
+    assert not failures,failures
+
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--compiler",type=Path,default=ROOT/"larp.exe")
+    cli.add_argument("--stress",type=int,metavar="N",help="build five examples once and exercise each N times")
     cli.add_argument("--vault",action="store_true",help="write and remove one random test credential")
     args=cli.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT/"target") as work:
-        test(args.compiler.resolve(),Path(work),args.vault)
+        if args.stress is None:
+            test(args.compiler.resolve(),Path(work),args.vault)
+        elif args.stress<1:
+            cli.error("--stress needs a positive count")
+        else:
+            stress(args.compiler.resolve(),Path(work),args.stress)

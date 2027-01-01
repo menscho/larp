@@ -1,0 +1,13 @@
+; Lower bound in a sorted timestamp index.
+(buf keys u64 131072)
+(for i 0 (len keys) (put keys i (+ (* i 100) (% (* i 31) 100))))
+(var total 0) (var seed 7)
+(for q 0 400000
+  (set seed (+ (* seed 1664525) 1013904223))
+  (let key (% (>> seed 16) 13107200))
+  (var lo 0) (var hi (len keys))
+  (while (< lo hi)
+    (let mid (>> (+ lo hi) 1))
+    (if (< (get keys mid) key) (set lo (+ mid 1)) (set hi mid)))
+  (+= total lo))
+(print total)

@@ -1,0 +1,7 @@
+; Distribution of the sum of two six-sided dice.
+(buf hits u32 13) (var seed (u32 71))
+(for i 0 10000000
+  (^= seed (<< seed 13)) (^= seed (>> seed 17)) (^= seed (<< seed 5))
+  (let roll (+ 2 (% (u64 (& seed 65535)) 6) (% (u64 (>> seed 16)) 6)))
+  (+= (get hits roll) 1))
+(print (get hits 7) " " (sum i 2 13 (* i (u64 (get hits i)))))

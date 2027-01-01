@@ -20,6 +20,15 @@ uint64_t host_more[2];
 /* A program inside the compiler's process gets its own command line. */
 const uint16_t *host_command;
 
+#ifdef L_MAC_X64
+void host_start(uint64_t limit, uint64_t args) { l_spent = ~limit; }
+#elif defined(L_ARM)
+void host_start(uint64_t argc, char **argv, uint64_t limit) {
+    l_spent = ~limit;
+    l_argc = (int)argc;
+    l_argv = argv;
+}
+#else
 void host_start(uint64_t limit, uint64_t args) {
     l_spent = ~limit;
 #ifdef L_LINUX
@@ -41,6 +50,10 @@ void host_start(uint64_t limit, uint64_t args) {
 #endif
 }
 
+#endif
+#ifdef L_MAC_X64
+#include "unix_io.c"
+#endif
 void host_write(uint64_t fd, const uint8_t *p, uint64_t n) { l_write((int)fd, p, n); }
 void host_put_u(uint64_t fd, uint64_t v, uint64_t last) { l_print_u((int)fd, v, last != 0); }
 void host_put_i(uint64_t fd, int64_t v, uint64_t last) { l_print_i((int)fd, v, last != 0); }
@@ -75,7 +88,7 @@ uint64_t host_json_unquote(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t 
 #ifdef _WIN32
 #pragma clang attribute pop
 #endif
-#ifndef L_WASI
+#if defined(__x86_64__) && !defined(L_MAC_X64)
 #define L_HOST_AVX2 __attribute__((target("avx2")))
 #ifdef L_LINUX
 static int has_avx2(void) {
@@ -113,14 +126,14 @@ typedef char block32 __attribute__((vector_size(32)));
 #include "../dict.c"
 #include "../cut.c"
 
-#ifndef L_WASI
+#if defined(__x86_64__) && !defined(L_MAC_X64)
 L_HOST_AVX2 static int scan256(l_digits *s, unsigned bits, _Bool sign) {
     return l_scan_mode(s, host_more, bits, sign, 1);
 }
 #endif
 static uint64_t digits(l_digits *s, uint8_t *p, uint64_t cap, unsigned bits, _Bool is_signed) {
     if (!s->buf) { s->buf = p; s->cap = cap; }
-#ifdef L_WASI
+#ifndef L_HOST_AVX2
     const int status = l_scan(s, host_more, bits, is_signed);
 #else
     const int status = avx2() ? scan256(s, bits, is_signed) :
@@ -132,7 +145,7 @@ uint64_t host_digits(l_digits *s, uint8_t *p, uint64_t cap) { return digits(s, p
 uint64_t host_digits_u(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 0); }
 uint64_t host_digits_i(l_digits *s, uint8_t *p, uint64_t cap, uint64_t bits) { return digits(s, p, cap, (unsigned)bits, 1); }
 
-#ifndef L_WASI
+#if defined(__x86_64__) && !defined(L_MAC_X64)
 /* Sum a whole unchecked stream. Only a token split across reads needs
    a decimal carry. A separator can terminate an arbitrarily long token. */
 L_HOST_AVX2 static uint64_t sum256(uint8_t *p, uint64_t cap, uint64_t total) {
@@ -220,7 +233,7 @@ uint64_t host_arg(uint64_t i) { return (uint64_t)l_arg(i, host_more); }
 uint64_t host_count8(const uint8_t *p, uint64_t n, uint64_t key) { return l_count_u8(p, n, (uint8_t)key); }
 uint64_t host_find8(const uint8_t *p, uint64_t n, uint64_t key) { return l_find_u8(p, n, (uint8_t)key); }
 uint64_t host_sum8(const uint8_t *p, uint64_t n) { return l_sum_u8(p, n); }
-#ifdef L_WASI
+#ifndef L_HOST_AVX2
 void host_zero(uint8_t *p, uint64_t n) { l_zero(p,n); }
 void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) { (void)l_copy(from,n,to,n); }
 #else
@@ -236,7 +249,75 @@ void host_copy(const uint8_t *from, uint64_t n, uint8_t *to) {
 }
 #endif
 uint64_t host_equal(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m) { return l_equal(a, n, b, m); }
-#ifndef L_WASI
+#if defined(__x86_64__) && !defined(L_MAC_X64)
+static inline __attribute__((always_inline))
+uint64_t popcounts(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < n; ++i)
+        total += (unsigned)__builtin_popcountll(a[i] ^ (b ? b[i] : 0));
+    return total;
+}
+L_HOST_AVX2 static uint64_t popcounts256(const uint64_t *a, const uint64_t *b, uint64_t n) {
+    return popcounts(a,b,n);
+}
+uint64_t host_popcounts(const uint64_t *a, const uint64_t *b, uint64_t n, uint64_t lag) {
+    return avx2() ? popcounts256(a+lag,b,n-lag) : popcounts(a+lag,b,n-lag);
+}
+
+/* One view, naturally aligned. Find compares a block before visiting
+   the tail. A floating sum starts at the caller's value and stays ordered. */
+#define LANES(name, T, Sum) \
+uint64_t name(T *p, uint64_t n, uint64_t bits, uint64_t mode) { \
+    T key; \
+    __builtin_memcpy(&key,&bits,sizeof(key)); \
+    uint64_t count = 0, i = 0; \
+    switch (mode) { \
+    case 0: for (; i < n; ++i) p[i] = key; break; \
+    case 1: for (; i < n; ++i) p[i] += key; break; \
+    case 2: for (; i < n; ++i) p[i] -= key; break; \
+    case 3: for (; i < n; ++i) p[i] *= key; break; \
+    case 4: for (; i < n; ++i) count += p[i] == key; break; \
+    case 5: \
+        for (; i+16/sizeof(T) <= n; i += 16/sizeof(T)) { \
+            T v __attribute__((vector_size(16))); \
+            __builtin_memcpy(&v,p+i,16); \
+            unsigned hits = (unsigned)__builtin_ia32_pmovmskb128((l_bytes)(v == key)); \
+            if (hits) return i + (unsigned)__builtin_ctz(hits)/sizeof(T); \
+        } \
+        while (i < n && p[i] != key) ++i; \
+        return i; \
+    case 6: { \
+        Sum sum; \
+        __builtin_memcpy(&sum,&bits,8); \
+        for (; i < n; ++i) sum += p[i]; \
+        __builtin_memcpy(&count,&sum,8); \
+        break; \
+    } \
+    } \
+    return count; \
+}
+LANES(host_u32, uint32_t, uint64_t)
+LANES(host_u64, uint64_t, uint64_t)
+LANES(host_f32, float, double)
+LANES(host_f64, double, double)
+#undef LANES
+
+uint64_t host_compare8(const uint8_t *p, uint64_t n, uint64_t key, uint64_t mode) {
+    if (mode == 4) return n - l_count_u8(p,n,(uint8_t)key);
+    key += mode & 1;
+    if (key == 256) return mode & 2 ? 0 : n;
+    typedef unsigned char bytes __attribute__((vector_size(16)));
+    l_lanes acc = {0};
+    uint64_t i = 0;
+    for (; i+16 <= n; i += 16) {
+        bytes v = (bytes)l_load(p+i);
+        acc += (l_lanes)L_SAD((l_bytes)(v < (uint8_t)key), (l_bytes){0});
+    }
+    uint64_t count = l_horizontal(acc) / 255;
+    for (; i < n; ++i) count += p[i] < key;
+    return mode & 2 ? n-count : count;
+}
+
 /* The low five index bits repeat every vector. At most 2*31*255
    per pair, so the signed saturating add is exact. */
 L_HOST_AVX2 static uint64_t weighted256(const uint8_t *p, uint64_t n, uint64_t mask, uint64_t total) {
@@ -385,7 +466,7 @@ uint64_t host_cut(const uint8_t *p, uint64_t n, uint64_t sep, uint64_t i) {
     return (uint64_t)l_cut(p, n, (unsigned)sep, i, host_more);
 }
 uint64_t host_key(uint64_t *d, uint64_t i) { return (uint64_t)l_key_at(d, i, host_more); }
-#ifdef L_WASI
+#ifndef L_HOST_AVX2
 uint64_t host_utf8(const uint8_t *p, uint64_t n) { return l_utf8(p,n); }
 #else
 L_HOST_AVX2 static uint64_t utf256(const uint8_t *p, uint64_t n) {

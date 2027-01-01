@@ -20,7 +20,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 | `src/driver.rs`, `src/storage.rs` | Builds for every target, reuse of buffer bytes |
 | `src/*.c` | C sources of the runtime, compiled ahead by `tools/host.py` |
 | `src/agent.rs`, `src/observe.rs`, `src/diagnose.rs` | `serve`, `diff`, `gentests`, hints |
-| `tools/reference.py`, `tools/fuzz.py` | Independent model and random programs |
+| `tools/reference.py`, `tools/fuzz.py`, `tools/mutate.py` | Independent model, random programs, random edits of real programs |
 | `bench/codegen.py` | Score of the generator against Clang, lower is better |
 | `bench/race.py`, `bench/release06.py`, `bench/agents/` | Peers, edit loop, pilot with a model |
 
@@ -40,6 +40,7 @@ cargo build --release --locked; Copy-Item target/release/larp.exe larp.exe   # a
 cargo test --release --locked
 cargo fmt; cargo clippy --release --all-targets --locked -- -D warnings
 python tools/fuzz.py --backend eval fast --count 5000 --seed N --jobs 4      # use a new N each time
+python tools/mutate.py --count 20000 --seed N --jobs 4
 python bench/codegen.py steps chacha                                         # some programs, or all
 python tools/host.py                                                         # after a change of the C runtime, needs zig
 ```

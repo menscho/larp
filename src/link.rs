@@ -1,4 +1,4 @@
-//! A small static linker for x64 COFF objects. It keeps what the entry point
+//! A small static linker for x64 and ARM64 COFF objects. It keeps what the entry point
 //! reaches and writes a PE image, or places the same layout in memory. An
 //! object it does not fully understand is an error, and the caller falls back.
 use crate::memory::HashMap;
@@ -114,7 +114,7 @@ impl<'a> Object<'a> {
     }
 
     pub fn parse(b: &'a [u8]) -> Option<Self> {
-        if u16_at(b, 0)? != 0x8664 {
+        if !matches!(u16_at(b, 0)?, 0x8664 | 0xaa64) {
             return None;
         }
         let (count, table, symbols) = (u16_at(b, 2)?, u32_at(b, 8)? as usize, u32_at(b, 12)?);
@@ -299,7 +299,7 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     names: Vec<(String, u32)>,
     pub size: u32,
     /// Address space for the stack. Windows commits it page by page.
@@ -307,6 +307,89 @@ pub struct Image {
 }
 
 pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
+    layout(
+        objects,
+        entry,
+        if elf { Format::Elf } else { Format::Pe },
+        false,
+    )
+}
+
+pub const ARM_PAGE: u32 = 65536;
+pub const MAC_PAGE: u32 = 16384;
+pub fn arm(code: Object, linux: bool) -> Option<Image> {
+    let common = Object::parse(include_bytes!("ir/arm.obj"))?;
+    let (io, entry) = if linux {
+        (&include_bytes!("ir/arm_linux.obj")[..], "linux_start")
+    } else {
+        (&include_bytes!("ir/arm_mac.obj")[..], "mac_start")
+    };
+    layout(
+        &[code, common, Object::parse(io)?],
+        entry,
+        if linux { Format::Elf } else { Format::Mac },
+        true,
+    )
+}
+
+// ARM64 COFF carries the addend inside the instruction. ADRP always
+// addresses 4 KiB pages, independently of the loader's page size.
+fn relocate(ins: u32, kind: u16, here: u32, target: u32) -> Option<u32> {
+    Some(match kind {
+        3 => {
+            let delta = target.wrapping_sub(here);
+            if delta & 3 != 0 || !(-(1 << 27)..1 << 27).contains(&(delta as i32)) {
+                return None;
+            }
+            ins | (delta >> 2 & 0x3ffffff)
+        }
+        4 => {
+            let add = (ins >> 29 & 3) | (ins >> 3 & 0x1ffffc);
+            let delta = ((target + add) >> 12).wrapping_sub(here >> 12);
+            (ins & 0x9f00001f) | (delta & 3) << 29 | (delta & 0x1ffffc) << 3
+        }
+        6 | 7 => {
+            let shift = if kind == 6 { 0 } else { ins >> 30 };
+            let off = (target + (((ins >> 10) & 4095) << shift)) & 4095;
+            if off & ((1 << shift) - 1) != 0 {
+                return None;
+            }
+            (ins & !(4095 << 10)) | (off >> shift) << 10
+        }
+        _ => return None,
+    })
+}
+
+pub fn mac_x64(mut code: Object) -> Option<Image> {
+    code.symbols.push(Symbol {
+        name: "start",
+        section: Some(0),
+        value: 0,
+        public: true,
+    });
+    layout(
+        &[code, Object::parse(include_bytes!("ir/mac.obj"))?],
+        "mac_start",
+        Format::Mac,
+        false,
+    )
+}
+
+enum Format {
+    Pe,
+    Elf,
+    Mac,
+}
+fn layout(objects: &[Object], entry: &str, format: Format, arm: bool) -> Option<Image> {
+    let mac = matches!(format, Format::Mac);
+    let elf = matches!(format, Format::Elf);
+    let page = if mac {
+        MAC_PAGE
+    } else if arm {
+        ARM_PAGE
+    } else {
+        PAGE
+    };
     let mut globals = HashMap::default();
     for (o, object) in objects.iter().enumerate() {
         for (i, s) in object.symbols.iter().enumerate() {
@@ -343,7 +426,9 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
                     let name = objects[o].symbols[r.symbol as usize]
                         .name
                         .strip_prefix("__imp_")?;
-                    library(name)?;
+                    if !mac {
+                        library(name)?;
+                    }
                     if !imports.contains(&name) {
                         imports.push(name);
                     }
@@ -377,15 +462,33 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
     };
     let mut place: Vec<Vec<u32>> = objects.iter().map(|o| vec![0; o.sections.len()]).collect();
     let mut parts: Vec<(u32, Vec<u8>, u32, u32)> = Vec::new();
-    let mut end = if elf { 0 } else { PAGE };
+    let mut end = if elf {
+        0
+    } else if mac {
+        2048
+    } else {
+        PAGE
+    };
     let mut directories = [(0, 0); 16];
     let mut slots = HashMap::default();
     let mut table = Vec::new();
     for (groups, flags) in [(0..1, TEXT), (1..3, RDATA), (3..5, 0xc000_0040)] {
+        if mac && flags != TEXT && flags != RDATA {
+            end = end.next_multiple_of(page);
+        }
         let base = end;
         let (mut data, mut size) = (Vec::new(), 0u64);
         if elf && flags == TEXT {
             size = crate::elf::HEADERS;
+        }
+        if mac && flags != TEXT && flags != RDATA {
+            for &name in &imports {
+                let at = base + size as u32;
+                slots.insert(name, at);
+                table.push(("/usr/lib/libSystem.B.dylib", name.to_owned(), at));
+                data.extend([0; 8]);
+                size += 8;
+            }
         }
         for g in groups {
             let from = size as u32;
@@ -412,7 +515,7 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
                 directories[3] = (base + from, size as u32 - from);
             }
         }
-        if flags == RDATA {
+        if flags == RDATA && !mac {
             data.resize(data.len().next_multiple_of(8), 0);
             if imports.contains(&"CreateDialogIndirectParamW") {
                 directories[2] = manifest(&mut data, base);
@@ -427,9 +530,11 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
             // ELF maps a shared file page at distinct virtual pages for each mode.
             end = base + size as u32;
             end = if elf {
-                end + PAGE
+                end + page
+            } else if mac && flags == TEXT {
+                end.next_multiple_of(16)
             } else {
-                end.next_multiple_of(PAGE)
+                end.next_multiple_of(page)
             };
         }
     }
@@ -455,6 +560,10 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
                 let at = from + r.at as usize;
                 let old = u32_at(&part.1, at)?;
                 let here = base + r.at;
+                if arm {
+                    put(&mut part.1, at, relocate(old, r.kind, here, target)?);
+                    continue;
+                }
                 match r.kind {
                     1 => {
                         // A preferred base of zero is fixed up at load time.
@@ -488,7 +597,7 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -505,7 +614,7 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
         imports: table,
         absolute,
         directories,
-        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+        #[cfg(larp_jit)]
         names,
         size: end,
         stack: 1 << 20,
@@ -717,11 +826,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
-    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[cfg(larp_jit)]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

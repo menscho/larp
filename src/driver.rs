@@ -14,11 +14,33 @@ pub fn io_error(e: io::Error) -> Error {
 }
 
 /// The targets of `--target` besides this computer.
-pub const TARGETS: [&str; 2] = ["linux-x64", "wasm32-wasi"];
+pub const TARGETS: [&str; 5] = [
+    "linux-x64",
+    "linux-arm64",
+    "macos-x64",
+    "macos-arm64",
+    "wasm32-wasi",
+];
 
 fn linux(target: &str) -> bool {
-    target == "linux-x64"
-        || (target == "host" && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+    matches!(target, "linux-x64" | "linux-arm64")
+        || (target == "host"
+            && cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))
+}
+fn mac(target: &str) -> bool {
+    matches!(target, "macos-arm64" | "macos-x64")
+        || (target == "host"
+            && cfg!(all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )))
+}
+fn arm(target: &str) -> bool {
+    matches!(target, "linux-arm64" | "macos-arm64")
+        || (target == "host" && cfg!(target_arch = "aarch64"))
 }
 
 /// The register program, without work that its result does not need.
@@ -30,7 +52,7 @@ fn module(p: &Program, opt: &Options) -> Result<Module> {
             "selected platform features require Windows 10 or later",
         ));
     }
-    if !windows && !linux(&opt.target) && opt.target != "wasm32-wasi" {
+    if !windows && !linux(&opt.target) && !mac(&opt.target) && opt.target != "wasm32-wasi" {
         return Err(failure("E_BACKEND", "no code generator for this computer"));
     }
     let mut m = match &p.module {
@@ -95,10 +117,21 @@ fn image(m: &Module, buffered: bool, opt: &Options, popcnt: bool) -> Result<Imag
         max_output: opt.max_output,
         buffered,
         linux: linux(&opt.target),
+        mac: mac(&opt.target),
         popcnt,
     };
-    ir::x64::compile(m, &config)
-        .ok_or_else(|| failure("E_LIMIT", "the program needs too much stack"))
+    if (arm(&opt.target) || config.mac) && m.grows() {
+        return Err(failure(
+            "E_BACKEND",
+            "this target does not support recursion and growing memory yet",
+        ));
+    }
+    if arm(&opt.target) {
+        ir::arm64::compile(m, opt.max_output).and_then(|code| crate::link::arm(code, config.linux))
+    } else {
+        ir::x64::compile(m, &config)
+    }
+    .ok_or_else(|| failure("E_LIMIT", "the program needs too much stack"))
 }
 
 fn popcnt() -> bool {
@@ -137,7 +170,9 @@ pub fn build(p: &Program, dest: &Path, opt: &Options) -> Result<(u64, bool, &'st
     } else {
         let image = image(&m, buffered, opt, opt.native && popcnt())?;
         if linux(&opt.target) {
-            crate::elf::file(&image)
+            crate::elf::file(&image, arm(&opt.target))
+        } else if mac(&opt.target) {
+            crate::macho::file(&image, arm(&opt.target))
         } else {
             image.file(p.gui)
         }

@@ -84,6 +84,8 @@ const FIELDS: &[(&str, &[&str])] = &[
 const PLAIN: &[&str] = &["id", "op", "source", "max_bytes", "max_storage"];
 const RUN: &[&str] = &["stdin", "args", "tests", "fuel", "max_output", "encoding"];
 
+#[cold]
+#[inline(never)]
 fn bad(text: impl Into<String>) -> syntax::Error {
     failure("E_REQUEST", text)
 }
@@ -242,7 +244,7 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
         }
     }
     // Insertions before the script come ahead of a replacement of it.
-    changes.sort_by_key(|c| (c.0, c.1));
+    crate::memory::sort_by(&mut changes, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let mut out = String::with_capacity(source.len() + 256);
     let mut at = 0;
     for (start, stop, text) in changes {
@@ -401,7 +403,12 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
                     match trap(&o.err, source) {
                         Some(t) => r["trap"] = t,
                         None if o.end != eval::End::Exit(0) => {
-                            r["status"] = json!(format!("{:?}", o.end).to_lowercase())
+                            r["status"] = match o.end {
+                                eval::End::Exit(code) => json!(format!("exit({code})")),
+                                eval::End::Fuel => json!("fuel"),
+                                eval::End::Output => json!("output"),
+                                eval::End::Storage => json!("storage"),
+                            }
                         }
                         None => {}
                     }

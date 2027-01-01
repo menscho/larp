@@ -1,0 +1,10 @@
+; Encode packets in lowercase hex and sum the ASCII bytes.
+(fn digit ((x u8)) u8 (if (< x 10) (+ x '0') (+ x 87)))
+(buf out u8 2097152) (var check 0)
+(for block (chunks)
+  (for i 0 (len block)
+    (let b (get block i))
+    (put out (* i 2) (digit (>> b 4)))
+    (put out (+ (* i 2) 1) (digit (& b 15))))
+  (+= check (sum c (slice out 0 (* (len block) 2)) (u64 c))))
+(print check)

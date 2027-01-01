@@ -1,5 +1,4 @@
-//! Forms added in 0.6, each through the evaluator, the built-in generator and
-//! the C backend, plus the editing protocol.
+//! Forms added in 0.6, through the evaluator, the generator and the editing protocol.
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
@@ -27,9 +26,12 @@ impl Program {
     fn all(&self, input: &[u8], args: &[&str]) -> Output {
         let path = self.0.path().to_str().unwrap();
         let mut modes = vec![vec!["eval", path]];
-        if cfg!(all(
-            any(windows, target_os = "linux"),
-            target_arch = "x86_64"
+        if cfg!(any(
+            larp_jit,
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
         )) {
             modes.push(vec!["run", path, "--backend", "fast"]);
         }

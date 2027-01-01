@@ -122,10 +122,16 @@ static intptr_t l_hook(HWND h,unsigned msg,uintptr_t w,intptr_t l){
         ShowWindow(h,SW_RESTORE);SetForegroundWindow(h);return 1;
     }
     if(msg==WM_TIMER&&w==17){l_notify(h,2);return 1;}
-    if(msg==WM_COMMAND&&HIWORD(w)==LBN_SELCHANGE){l_notify(h,LOWORD(w));return 1;}
+    /* Accelerators also use high word 1. Only controls have a child HWND.
+       IDs below 100 are reserved for the message loop. */
+    if(msg==WM_COMMAND&&l&&HIWORD(w)==LBN_SELCHANGE&&LOWORD(w)>=100){
+        l_notify(h,LOWORD(w));return 1;
+    }
     if(msg==WM_NOTIFY&&l){
         NMHDR *m=(NMHDR *)l;
-        if(m->code==TCN_SELCHANGE||m->code==TVN_SELCHANGEDW||m->code==NM_CLICK)l_notify(h,(unsigned)m->idFrom);
+        if((unsigned)m->idFrom>=100 &&
+           (m->code==TCN_SELCHANGE||m->code==TVN_SELCHANGEDW||m->code==NM_CLICK))
+            l_notify(h,(unsigned)m->idFrom);
     }
     if(msg==WM_DROPFILES){
         WCHAR path[1025];HDROP d=(HDROP)w;
@@ -236,7 +242,7 @@ static HWND l_next_any(HWND *windows,int n,unsigned *event){
         int handled=0;
         for(int i=0;i<n;++i){
             HWND h=windows[i];if(!h)continue;
-            if(m.hwnd==h&&m.message==L_EVENT){*event=(unsigned)m.wParam;return h;}
+            if(l_event(h,&m)){*event=(unsigned)m.wParam;return h;}
             if(IsDialogMessageW(h,&m)){handled=1;break;}
         }
         if(!handled){TranslateMessage(&m);DispatchMessageW(&m);}

@@ -1,0 +1,10 @@
+; Best value at each capacity, one copy of each item.
+(buf value u32 40001)
+(for item 1 601
+  (let weight (+ 1 (% (* item 719) 500)))
+  (let price (u32 (+ 10 (% (* item 1213) 1500))))
+  (var cap 40000)
+  (while (>= cap weight)
+    (put value cap (max (get value cap) (+ price (get value (- cap weight)))))
+    (-= cap 1)))
+(print (get value 40000))

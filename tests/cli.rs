@@ -1077,6 +1077,8 @@ fn ui_checks_layout_handlers_and_effects() {
         "(window \"x\"(button b \"A\"))",
         "(window \"x\"(label a \"A\")(label a \"B\"))",
         "(window \"x\"(row))",
+        "(window \"x\"(button \"A\"))",
+        "(window \"x\"(print 1))",
         "(window \"x\"(input a \"\")(on start (show a 42)))",
         "(window \"x\"(label a \"\")(on start (show b 42)))",
         "(window \"x\"(button a \"\")(on a(close))(on a(close)))",
