@@ -114,13 +114,15 @@ impl Memory {
         }
         let data = &mut list[i];
         if data.len() < from + n {
-            let more = (from + n - data.len()) as u64;
+            // The end of a struct can be padding, which copies read.
+            let end = (from + n).next_multiple_of(8);
+            let more = (end - data.len()) as u64;
             if more > self.left {
                 self.full = true;
                 return &mut [];
             }
             self.left -= more;
-            data.resize(from + n, 0);
+            data.resize(end, 0);
         }
         &mut data[from..from + n]
     }
@@ -499,11 +501,11 @@ impl<'a> Machine<'a> {
                 work = a[1] / 16;
                 self.memory.copy(a[0], a[1] as usize, a[2]);
             }
-            Host::Equal => {
+            Host::Equal | Host::Less => {
                 work = a[1] / 16;
                 let [x, y] =
                     [(a[0], a[1]), (a[2], a[3])].map(|(at, n)| self.memory.bytes(at, n as usize));
-                r[0] = (x == y).into();
+                r[0] = if h == Host::Less { x < y } else { x == y }.into();
             }
             Host::Dict => {
                 self.memory
@@ -560,6 +562,7 @@ impl<'a> Machine<'a> {
             }
             Host::Sys(_) => unreachable!(),
             Host::Flush => {}
+            Host::Vector(_) => unreachable!("native loop kernel"),
         }
         (work, r)
     }

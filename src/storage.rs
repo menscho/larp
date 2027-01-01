@@ -76,9 +76,13 @@ impl<'a> Lifetimes<'a> {
             Form::List(items) => {
                 if let [head, id, init] = items.as_ref()
                     && head.is("let")
-                    && let (Ok(name), Some(root)) = (id.atom(), viewed(init))
+                    && let Ok(name) = id.atom()
                 {
-                    views.entry(name).or_default().push(root);
+                    let roots = match crate::types::choices(init) {
+                        Some(choices) => choices.into_iter().filter_map(viewed).collect(),
+                        None => Vec::from_iter(viewed(init)),
+                    };
+                    views.entry(name).or_default().extend(roots);
                 }
                 for item in items.iter() {
                     Self::note(last, views, item, i);

@@ -73,6 +73,19 @@ def bound(n, binds):
     return Node("list", [bound(x, binds) for x in n.value], n.start) if n.kind == "list" else n
 
 
+def written(n):
+    """(get b i f) is a field of an element, and (put b i f v) changes it."""
+    if not (n.head == "get" and len(n.value) > 3 or n.head == "put" and len(n.value) > 4):
+        return n
+    def form(head, *parts):
+        return Node("list", [Node("atom", head, n.start), *parts], n.start)
+    path = n.args if n.head == "get" else n.args[:-1]
+    place = form("get", *path[:2])
+    for key in path[2:]:
+        place = form("field", place, key)
+    return place if n.head == "get" else form("set", place, n.args[-1])
+
+
 def parse(source):
     raw = source.encode("utf-8")
     pos = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
@@ -90,7 +103,7 @@ def parse(source):
             pos += 1
         elif c == b")":
             items, (out, start) = out, stack.pop()
-            out.append(Node("list", items, start))
+            out.append(written(Node("list", items, start)))
             pos += 1
         elif c == b'"':
             end = pos + 1
@@ -443,6 +456,8 @@ class Machine:
             return bool(a) and self.leaves(a[-1])
         if op == "if":
             return len(a) == 3 and self.leaves(a[1]) and self.leaves(a[2])
+        if op == "match":
+            return all(self.leaves(c.value[-1]) for c in a[1:])
         if op == "cond":
             return a[-1].value[0].is_("else") and all(self.leaves(c.value[-1]) for c in a)
         if op == "while":
@@ -577,7 +592,8 @@ class Machine:
                     raise Trap("R_BOUNDS", n.args[1].start)
                 return View(keys[k], 0, len(keys[k]), "u8")
             return "u8", pick
-        assert n.head == "slice"
+        if n.head != "slice":
+            return self.chosen(n, s)
         t, source = self.buffer(n.args[0], s)
         lo, hi = self.typed(n.args[1], "u64", s), self.typed(n.args[2], "u64", s)
         def go(e):
@@ -590,8 +606,54 @@ class Machine:
 
     def is_view(self, n, s):
         if n.kind == "atom":
-            return not self.is_number(n.value) and n.value not in ("true", "false") and self.find(s, n.value)[0] in ("buf", "list")
+            return any(scope[n.value][0] in ("buf", "list") for scope in s if n.value in scope)
+        if n.head in ("if", "cond", "match"):
+            return any(self.is_view(x, s) for x in self.choices(n))
         return n.kind == "text" or n.head == "slice" or n.head in ("arg", "key", "word", "part") and n.head not in self.fns
+
+    @staticmethod
+    def choices(n):
+        """The forms that a condition selects from, if each is a single one."""
+        if n.head == "if":
+            return n.args[1:] if len(n.args) == 3 else []
+        clauses = n.args[n.head == "match":]
+        return [c.value[1] for c in clauses] if all(len(c.value) == 2 for c in clauses) else []
+
+    def chosen(self, n, s):
+        types, rows = set(), []
+        def row(x):
+            if self.leaves(x):
+                return self.expr(x, "void", s)[1]
+            t, f = self.buffer(x, s)
+            types.add(t)
+            return f
+        if n.head == "if":
+            test = self.typed(n.args[0], "bool", s)
+            rows = [(test, row(n.args[1])), (None, row(n.args[2]))]
+        else:
+            tests = self.cases(n.args[0], n.args[1:], s) if n.head == "match" else \
+                [None if c.value[0].is_("else") else self.typed(c.value[0], "bool", s) for c in n.args]
+            rows = [(test, row(x)) for test, x in zip(tests, self.choices(n))]
+        t, = types
+        return t, lambda e: next(f for test, f in rows if test is None or test(e))(e)
+
+    def cases(self, x, clauses, s):
+        """One test for each clause of a match, which evaluates x once."""
+        t, f = self.expr(x, None, s)
+        kept, out = [None], []
+        for i, clause in enumerate(clauses):
+            head = clause.value[0]
+            many = [self.typed(c, t, s) for c in (head.value if head.kind == "list" else [head])
+                    if not head.is_("else")]
+            def test(e, i=i, many=many):
+                if i == 0:
+                    kept[0] = f(e)
+                return not many or any(c(e) == kept[0] for c in many)
+            out.append(test)
+        return out
+
+    def do_match(self, a, want, s, at):
+        return self.rows(self.cases(a[0], a[1:], s), [c.value[1:] for c in a[1:]], want, s)
 
     def table(self, n, s):
         assert self.find(s, n.value)[0] == "dict", n.value
@@ -627,6 +689,9 @@ class Machine:
                 return "bool", lambda e: raw == "true"
             if self.is_number(raw):
                 return self.literal(raw, want)
+            if self.types.get(want, [""])[0] == "enum" and not any(raw in scope for scope in s):
+                i = self.types[want][1].index(raw)
+                return want, lambda e: i
             kind, t = self.find(s, raw)
             assert kind not in ("buf", "dict", "list"), raw
             return t, self.load(raw)
@@ -1022,11 +1087,45 @@ class Machine:
 
     def do_sort(self, a, want, s, at):
         t, b = self.buffer(a[0], s)
+        if len(a) == 4:
+            return self.merge(t, b, a, s, at)
         def order(v):
             return (math.isnan(v), v, math.copysign(1, v)) if t in FLOATS else v
         def go(e):
             view = b(e)
             view.data[view.at:view.at + view.len] = sorted(view.items(), key=order)
+        return "void", go
+
+    def merge(self, t, b, a, s, at):
+        """Merge runs from the bottom up. The order of comparisons counts."""
+        x, y = a[1].value, a[2].value
+        s.append({x: ("let", t), y: ("let", t)})
+        less = self.typed(a[3], "bool", s)
+        s.pop()
+        owner, size = self.current, self.layout(t)[0]
+        def go(e):
+            view = b(e)
+            n, run = view.len, 1
+            if n > (32 << 20 if owner in self.group else 1 << 30) // size:
+                raise Trap("R_LIST", at)
+            one, two = view, View([None] * n, 0, n, t)
+            while run < n:
+                high = 0
+                while high < n:
+                    i = k = high
+                    j = mid = min(i + run, n)
+                    high = min(mid + run, n)
+                    while k < high:
+                        right = i == mid
+                        if not right and j < high:
+                            self.spend()
+                            e.append({x: one.data[one.at + j], y: one.data[one.at + i]})
+                            right = less(e)
+                            e.pop()
+                        two.data[two.at + k] = one.data[one.at + (j if right else i)]
+                        i, j, k = i + (not right), j + right, k + 1
+                one, two, run = two, one, 2 * run
+            view.data[view.at:view.at + n] = one.data[one.at:one.at + n]
         return "void", go
 
     def do_parse(self, a, want, s, at):
@@ -1067,10 +1166,12 @@ class Machine:
         return t, lambda e: yes(e) if test(e) else no(e)
 
     def do_cond(self, a, want, s, at):
+        tests = [None if c.value[0].is_("else") else self.typed(c.value[0], "bool", s) for c in a]
+        return self.rows(tests, [c.value[1:] for c in a], want, s)
+
+    def rows(self, tests, bodies, want, s):
         rows, t = [], None
-        for clause in a:
-            test, *body = clause.value
-            check = None if test.is_("else") else self.typed(test, "bool", s)
+        for check, body in zip(tests, bodies):
             if want == "void" and len(body) == 1 and self.idle(body[0]):
                 f = lambda e: None
             elif self.leaves(body[-1]):
@@ -1360,6 +1461,10 @@ class Machine:
         (_, x), (_, y) = self.buffer(a[0], s), self.buffer(a[1], s)
         return "bool", lambda e: (lambda p, q: p.bytes() == q.bytes())(x(e), y(e))
 
+    def do_text_lt(self, a, want, s, at):
+        (_, x), (_, y) = self.buffer(a[0], s), self.buffer(a[1], s)
+        return "bool", lambda e: (lambda p, q: p.bytes() < q.bytes())(x(e), y(e))
+
     def do_utf8_len(self, a, want, s, at):
         _, b = self.buffer(a[0], s)
         def go(e):
@@ -1408,7 +1513,8 @@ class Machine:
                 fs.append((f, lambda v, n=number(x.args[1].value): (f"{v:.{n}f}" if v == v else "nan").encode()))
             else:
                 t, f = self.expr(x, None, s)
-                fs.append((f, lambda v, t=t: show(v, t).encode()))
+                names = self.types[t][1] if t in self.types else None
+                fs.append((f, lambda v, t=t, names=names: (names[v] if names else show(v, t)).encode()))
         return fs
 
     def do_print(self, a, want, s, at, error=False):

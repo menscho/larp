@@ -19,7 +19,7 @@ The compiler keeps the existing prefix syntax. Type declarations come first, fol
 (if (is_ok r) (print (unwrap r)) (print (error r)))
 ```
 
-Structs are values with up to 64 fields, each a scalar or an earlier named type. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
+Structs are values with up to 64 fields, each a scalar or an earlier named type. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type, and `match` selects by them. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
 
 A source file can begin with `(import "library.larp")`. Resolution is relative to each importing file. Canonical files stay under the entry directory, load once and share one namespace. There are limits of 32 levels including the entry file, 256 files and 4 MiB combined. Cycles, missing files and imported top-level actions fail. Use trusted source directories. Commands taking stdin and the JSON Lines server accept self-contained programs only. `larp compact examples/imports.larp` emits the combined program. A diagnostic inside an imported file names that file, its line and its column. Runtime positions after import expansion refer to the combined UTF-8 bytes.
 
@@ -123,13 +123,13 @@ Larp has three ways to produce machine code.
 
 | Backend | Used by | Needs Zig |
 | --- | --- | --- |
-| Built-in x64 generator | `run`, `build --backend fast`, on Windows x64 | No |
-| Optimizer, C11 through Clang | `build`, and `run` for programs that the generator does not cover | Yes |
-| Direct writer | `build` for closed programs with constant output | No |
+| Built-in x64 generator | `run` and `build --backend fast` on Windows and Linux x64, default `build` on Linux x64 | No |
+| Optimizer, C11 through Clang | Optimized builds and programs that the generator does not cover | On Windows |
+| Direct writer | Windows x64 `build` for closed programs with constant output | No |
 
 The generator turns a typed program into x64 code in the compiler's process. It checks the same errors, prints the same bytes and traps at the same positions as the optimizer, and its code is slower. It covers the portable core. Windows services, UI, encryption and workers go to the optimizer. `larp test` uses the evaluator where it can.
 
-The direct x64 writer evaluates a bounded subset of closed unsigned and Boolean expressions, single-expression functions, range sums, tests and literal output. Eligibility follows type and effect checking. Evaluation stops after 32,768 expression visits or unsupported syntax. Traps fall back to the ordinary backend. `--backend direct` requires eligibility. `--backend cc` forces the optimizer. The direct writer uses separate code and read-only sections with [PE metadata](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) and [x64 unwind records](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64). The general Windows backend needs a full Zig distribution, including its Windows headers.
+On Windows x64, automatic builds can embed the output and exit status of a closed program. `--backend fast` always generates code, so that tests reach the generator. After type and effect checking the evaluator gets 200,000 steps, 1 MiB of storage and 64 KiB of output. Input, external services, stderr, traps or exceeded limits keep the ordinary code path. `--backend direct` requires eligibility. `--backend cc` forces the optimizer. The built-in linker writes separate code and read-only sections with [PE metadata](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) and an [x64 unwind record](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64) for the entry point. The general Windows backend needs a full Zig distribution, including its Windows headers.
 
 ```powershell
 .\larp.exe optimize examples/ratio.larp --json
@@ -138,7 +138,9 @@ The direct x64 writer evaluates a bounded subset of closed unsigned and Boolean 
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. Non-host targets require Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`. Linux and WASI examples have been executed. macOS images have been cross-built and their file headers checked.
+Host, `linux-x64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets. The compiler writes static Linux x64 ELF files and WASI modules directly. Both macOS targets require Zig. The portable core includes numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+
+On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits. For `--backend cc`, `--native`, `--opt` and the full test suite, set `CC=clang`. GCC can reject the AVX-512 decimal scanner with `--native`.
 
 - `--max-bytes` limits reachable declarations before reuse and narrowing. `--max-storage` limits planned buffer payload including optional stdout staging. Use `static_bytes` for this combined estimate. System-managed allocations, stack, thread resources, alignment, code and metadata are outside both limits.
 - Consecutive safe element-wise maps can share a pass. Literal stores can narrow unsigned storage. A complete constant overwrite can avoid zeroing. A private copy immediately written to stdout can use the original bytes. All transformations have conservative eligibility rules.

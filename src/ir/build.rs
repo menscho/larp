@@ -204,7 +204,11 @@ pub fn build<'a>(
         let f = b.first(j);
         b.m.funcs.push(f);
     }
-    if goal != Goal::Probe {
+    if goal == Goal::Build
+        && let [main] = roots
+    {
+        b.m.entry = *main as u32;
+    } else if goal != Goal::Probe {
         b.entry(roots, matches!(goal, Goal::Test | Goal::Run(true)));
     }
     b.settle()?;
@@ -924,6 +928,19 @@ impl<'a> Builder<'a> {
                 len,
             });
         }
+        if choices(n).is_some() {
+            let to = [self.reg(U64), self.reg(U64)];
+            let end = self.label();
+            self.scopes.push(HashMap::default());
+            let ty = self.choose(n, to, end)?;
+            self.scopes.pop();
+            self.mark(end);
+            return Ok(View {
+                ty,
+                base: Src::R(to[0]),
+                len: Src::R(to[1]),
+            });
+        }
         match n.name().ok().and_then(|s| self.lookup(s)) {
             Some(Local::Buf(v)) => Ok(*v),
             Some(&Local::List(List { ty, base, head })) => {
@@ -932,6 +949,44 @@ impl<'a> Builder<'a> {
             }
             _ => self.no("buffer", n),
         }
+    }
+    /// Put the view that a condition selects into two registers.
+    fn choose(&mut self, n: &'a Node<'a>, to: [Reg; 2], end: u32) -> R<Ty> {
+        let pairs: Vec<(Option<&'a Node<'a>>, &'a Node<'a>)> = match n.call() {
+            Ok(("do", [keep, x])) => {
+                let Ok((_, [id, init])) = keep.call() else {
+                    return self.no("do", n);
+                };
+                let v = self.expr(init, None)?;
+                let v = self.copy(&v);
+                self.bind(id, Local::Val(v, false))?;
+                return self.choose(x, to, end);
+            }
+            Ok(("if", [test, a, b])) => vec![(Some(test), a), (None, b)],
+            Ok((_, clauses)) => (clauses.iter())
+                .filter_map(|c| c.list().ok())
+                .map(|c| ((!c[0].is("else")).then_some(&c[0]), &c[1]))
+                .collect(),
+            _ => return self.no("buffer", n),
+        };
+        let mut ty = Ty::U(8);
+        for (test, x) in pairs {
+            let next = self.label();
+            if let Some(test) = test {
+                self.when(test, false, next)?;
+            }
+            if self.leaves(x) {
+                self.expr(x, Some(Ty::Unit))?;
+            } else {
+                let b = self.buffer(x)?;
+                ty = b.ty;
+                self.set(to[0], b.base);
+                self.set(to[1], b.len);
+            }
+            self.jump(end);
+            self.mark(next);
+        }
+        Ok(ty)
     }
     fn list(&self, n: &Node) -> R<List> {
         match n.name().ok().and_then(|s| self.lookup(s)) {
@@ -1034,7 +1089,9 @@ impl<'a> Builder<'a> {
                 matches!(self.lookup(s), Some(Local::Buf(_) | Local::List(_)))
             }
             (_, Ok((op, _))) => {
-                op == "slice" || matches!(op, "arg" | "key" | "word" | "part") && !self.user(op)
+                op == "slice"
+                    || matches!(op, "arg" | "key" | "word" | "part") && !self.user(op)
+                    || choices(n).is_some_and(|v| v.iter().any(|n| self.is_view(n)))
             }
             _ => false,
         }
@@ -1132,7 +1189,10 @@ impl<'a> Builder<'a> {
                     v.live = *mutable;
                     Ok(v)
                 }
-                _ => self.no(*s, n),
+                _ => match want.and_then(|t| Some((t, self.records.tag(t, s)?))) {
+                    Some((ty, i)) => Ok(Val::new(ty, Src::K(i as u64))),
+                    None => self.no(*s, n),
+                },
             };
         }
         let Ok((op, args)) = n.call() else {
@@ -1254,6 +1314,8 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 self.host(Host::Sort(b.ty), &[b.base, b.len], []);
             }
+            ("sort", [a, x, y, less]) => self.arrange(a, [x, y], less, n)?,
+            (crate::expand::COVERED, _) => {}
             ("arg_count", []) => {
                 let [n] = self.host(Host::ArgCount, &[], [U64]);
                 return Ok(Val::new(U64, n));
@@ -1537,9 +1599,14 @@ impl<'a> Builder<'a> {
                 self.host(Host::Copy, &[a.base, a.len, b.base], []);
                 return Ok(Val::new(U64, a.len));
             }
-            ("text_eq", [a, x]) => {
+            ("text_eq" | "text_lt", [a, x]) => {
                 let (a, b) = (self.buffer(a)?, self.buffer(x)?);
-                let [same] = self.host(Host::Equal, &[a.base, a.len, b.base, b.len], [Ty::Bool]);
+                let h = if op == "text_eq" {
+                    Host::Equal
+                } else {
+                    Host::Less
+                };
+                let [same] = self.host(h, &[a.base, a.len, b.base, b.len], [Ty::Bool]);
                 return Ok(Val::new(Ty::Bool, same));
             }
             ("utf8_len" | "utf8_valid", [a]) => {
@@ -2086,11 +2153,133 @@ impl<'a> Builder<'a> {
                 _ if self.is_view(x) => Item::View(self.buffer(x)?),
                 _ => {
                     let v = self.expr(x, None)?;
-                    Item::Value(self.pin(v, later))
+                    if let Some(Shape::Enum(tags)) = self.records.shape(v.ty) {
+                        Item::View(self.spelled(v.one, tags))
+                    } else {
+                        Item::Value(self.pin(v, later))
+                    }
                 }
             });
         }
         Ok(out)
+    }
+    /// The name of a variant, found through a table of ends.
+    fn spelled(&mut self, tag: Src, tags: &[String]) -> View {
+        let names = self.text(tags.concat().as_bytes()).base;
+        let mut ends = vec![0; 4];
+        for s in tags {
+            let end = u32::from_le_bytes(*ends.last_chunk().unwrap()) + s.len() as u32;
+            ends.extend(end.to_le_bytes());
+        }
+        // Loads from the table need its alignment.
+        let pad = self.m.data.len().next_multiple_of(4) - self.m.data.len();
+        self.data(&[0; 4][..pad]);
+        let ends = self.text(&ends).base;
+        let from = self.load(Ty::U(32), ends, tag);
+        let next = self.bin(Bin::Add, U64, tag, Src::K(1));
+        let to = self.load(Ty::U(32), ends, next);
+        View {
+            ty: Ty::U(8),
+            base: self.bin(Bin::Add, U64, names, from),
+            len: self.bin(Bin::Sub, U64, to, from),
+        }
+    }
+    /// A stable merge sort from the bottom up with one place that compares.
+    fn arrange(
+        &mut self,
+        a: &'a Node<'a>,
+        names: [&'a Node<'a>; 2],
+        less: &'a Node<'a>,
+        n: &Node,
+    ) -> R<()> {
+        let b = self.buffer(a)?;
+        let saved = self.active;
+        let size = self.records.layout(b.ty).1;
+        let spare = if let Src::K(len) = b.len {
+            self.storage(len * size, false, n)?
+        } else {
+            let recursive = self.groups[self.index] != 0;
+            let most = if recursive { LOCAL } else { GROWTH };
+            let fits = Src::K(most / size);
+            self.guard(Bin::Le, U64, b.len, fits, "R_LIST", n.span.start);
+            self.grown(&[most], n)?
+        };
+        let [from, to, width, low, mid, high, i, j, k] = [U64; 9].map(|t| self.reg(t));
+        let r = Src::R;
+        let (pass, run, step, left, right, done, back) = (
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+            self.label(),
+        );
+        for (d, s) in [(from, b.base), (to, spare), (width, Src::K(1))] {
+            self.set(d, s);
+        }
+        self.mark(pass);
+        self.branch(Bin::Lt, U64, r(width), b.len, false, done);
+        self.set(high, Src::K(0));
+        // Merge the next two runs into the other buffer.
+        self.mark(run);
+        let swap = self.label();
+        self.branch(Bin::Lt, U64, r(high), b.len, false, swap);
+        for (d, s) in [(low, r(high)), (i, r(high)), (k, r(high))] {
+            self.set(d, s);
+        }
+        for (d, s) in [(mid, low), (high, mid)] {
+            let end = self.bin(Bin::Add, U64, r(s), r(width));
+            let end = self.bin(Bin::Min, U64, end, b.len);
+            self.set(d, end);
+        }
+        self.set(j, r(mid));
+        self.mark(step);
+        self.branch(Bin::Lt, U64, r(k), r(high), false, run);
+        self.branch(Bin::Lt, U64, r(i), r(mid), false, right);
+        self.branch(Bin::Lt, U64, r(j), r(high), false, left);
+        let second = self.take(b.ty, r(from), r(j));
+        let first = self.take(b.ty, r(from), r(i));
+        let pair = names.into_iter().zip([second, first]);
+        let mut scope = HashMap::default();
+        for (id, v) in pair {
+            let Ok(name) = id.name() else {
+                return self.no("sort", id);
+            };
+            scope.insert(name, Local::Val(v, false));
+        }
+        self.scopes.push(scope);
+        // Buffers inside the condition are not fresh.
+        self.loops.push(Loop {
+            stop: done,
+            next: step,
+        });
+        self.when(less, true, right)?;
+        self.loops.pop();
+        self.scopes.pop();
+        for (place, side) in [(left, i), (right, j)] {
+            self.mark(place);
+            let v = self.take(b.ty, r(from), r(side));
+            self.give(b.ty, r(to), r(k), &v);
+            self.add(side, Src::K(1));
+            self.add(k, Src::K(1));
+            self.jump(step);
+        }
+        self.mark(swap);
+        let other = self.reg(U64);
+        for (d, s) in [(other, from), (from, to), (to, other)] {
+            self.set(d, r(s));
+        }
+        let wider = self.bin(Bin::Add, U64, r(width), r(width));
+        self.set(width, wider);
+        self.jump(pass);
+        self.mark(done);
+        self.branch(Bin::Ne, U64, r(from), b.base, false, back);
+        let bytes = self.element(b.ty, Src::K(0), b.len);
+        self.host(Host::Copy, &[r(from), bytes, b.base], []);
+        self.mark(back);
+        self.active = saved;
+        Ok(())
     }
     fn print(&mut self, fd: u64, items: &'a [Node<'a>]) -> R<()> {
         let out = self.items(items)?;

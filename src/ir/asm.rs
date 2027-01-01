@@ -39,6 +39,7 @@ pub mod cc {
 pub enum Alu {
     Add = 0,
     Or = 1,
+    Adc = 2,
     And = 4,
     Sub = 5,
     Xor = 6,
@@ -47,6 +48,7 @@ pub enum Alu {
 
 #[derive(Clone, Copy)]
 pub enum Shift {
+    Rol = 0,
     Shl = 4,
     Shr = 5,
     Sar = 7,
@@ -56,6 +58,7 @@ pub enum Shift {
 pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
+    edges: Vec<(u64, u64)>,
 }
 
 impl Asm {
@@ -196,6 +199,13 @@ impl Asm {
     pub fn alu(&mut self, wide: bool, op: Alu, d: u8, s: Rm) {
         self.op(wide, &[(op as u8) << 3 | 3], d, s);
     }
+    pub fn cmp_byte(&mut self, src: Rm, value: u8) {
+        self.raw(0, false, &[0x80], 7, src, false, 1);
+        self.code.push(value);
+    }
+    pub fn add_byte(&mut self, d: u8, src: Rm) {
+        self.raw(0, false, &[2], d, src, true, 0);
+    }
     pub fn alu_imm(&mut self, wide: bool, op: Alu, d: Rm, v: i32) {
         if let Ok(small) = i8::try_from(v) {
             self.raw(0, wide, &[0x83], op as u8, d, false, 1);
@@ -236,6 +246,7 @@ impl Asm {
     pub fn shift(&mut self, wide: bool, op: Shift, d: u8, by: Option<u8>) {
         match by {
             Some(0) => {}
+            Some(1) => self.op(wide, &[0xd1], op as u8, Rm::Reg(d)),
             Some(n) => {
                 self.op(wide, &[0xc1], op as u8, Rm::Reg(d));
                 self.code.push(n);
@@ -333,9 +344,60 @@ impl Asm {
         });
     }
     pub fn point(&mut self, at: usize, to: usize) {
-        let v = (to as i64 - at as i64 - 4) as i32;
-        self.code[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        self.edges.push((at as u64, to as u64));
     }
+    /// Shorten local branches once all destinations are known. Removing
+    /// bytes can only reduce the distance. Calls still use rel32.
+    pub fn finish(&mut self, code: u32) {
+        super::arrange(&mut self.edges);
+        let mut cuts = Vec::new();
+        let mut removed = 0;
+        for &(at, to) in &self.edges {
+            let at = at as usize;
+            let op = self.code[at - 1];
+            if op != 0xe8 && i8::try_from(to as i64 - at as i64 - 4).is_ok() {
+                let n = if op == 0xe9 { 3 } else { 4 };
+                removed += n;
+                cuts.push((at + 4, removed));
+            }
+        }
+        let pos = |at: usize| {
+            let i = cuts.partition_point(|&(end, _)| end <= at);
+            if i == 0 { at } else { at - cuts[i - 1].1 }
+        };
+        for r in &mut self.relocs {
+            let at = r.at as usize;
+            if r.symbol == code {
+                // A worker's address is an offset in this same section.
+                let v = &mut self.code[at..at + 4];
+                let target = u32::from_le_bytes(v[..].try_into().unwrap());
+                v.copy_from_slice(&(pos(target as usize) as u32).to_le_bytes());
+            }
+            r.at = pos(at) as u32;
+        }
+        let mut from = 0;
+        let mut saved = 0;
+        for &(at, to) in &self.edges {
+            let at = at as usize;
+            let next = pos(at + 4);
+            let d = (pos(to as usize) as i64 - next as i64) as i32;
+            let n = at + 4 - saved - next;
+            if n > 0 {
+                let start = at + 2 - n;
+                let op = self.code[at - 1];
+                self.code.copy_within(from..start, from - saved);
+                self.code[next - 2] = if op == 0xe9 { 0xeb } else { op - 0x10 };
+                self.code[next - 1] = d as u8;
+                saved += n;
+                from = at + 4;
+            } else {
+                self.code[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        self.code.copy_within(from.., from - saved);
+        self.code.truncate(self.code.len() - saved);
+    }
+
     /// Make a distance lead to the next instruction.
     pub fn here(&mut self, at: usize) {
         self.point(at, self.code.len());

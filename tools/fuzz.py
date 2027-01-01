@@ -68,7 +68,7 @@ class Generator:
         for _ in range(r.randrange(4)):
             if r.random() < .3:
                 name = self.name("E")
-                self.enums[name] = [f"k{i}" for i in range(r.randint(1, 5))]
+                self.enums[name] = [f"q{i}" for i in range(r.randint(1, 5))]
                 text.append(f"(enum {name} {' '.join(self.enums[name])})")
             else:
                 name = self.name("S")
@@ -77,7 +77,7 @@ class Generator:
                 text.append(f"(struct {name} {' '.join(f'({f} {t})' for f, t in fields)})")
         return " ".join(text)
 
-    def named(self, t, d):
+    def named(self, t, d, known=False):
         """A value of a named type."""
         r, names = self.r, self.variables(t)
         if names and r.random() < .5:
@@ -86,7 +86,8 @@ class Generator:
         if found and r.random() < .4:
             return r.choice(found)
         if t in self.enums:
-            return f"(variant {t} {r.choice(self.enums[t])})"
+            tag = r.choice(self.enums[t])
+            return tag if known and r.random() < .8 else f"(variant {t} {tag})"
         lists = [n for n, u, _ in self.lists if u == t]
         if lists and d > 0 and r.random() < .5:
             xs = r.choice(lists)
@@ -119,8 +120,9 @@ class Generator:
     def inside(self, place, t):
         """Every field inside a struct at a place, with its type."""
         for f, u in self.structs.get(t, []):
-            yield f"(field {place} {f})", u
-            yield from self.inside(f"(field {place} {f})", u)
+            inner = f"{place[:-1]} {f})" if place[:5] == "(get " and self.r.random() < .6 else f"(field {place} {f})"
+            yield inner, u
+            yield from self.inside(inner, u)
 
     def fields(self, mutable=False):
         return [x for n, kind, t in self.scope if kind == "var" or not mutable for x in self.inside(n, t)]
@@ -171,6 +173,12 @@ class Generator:
     def piece(self):
         """A word or part of a text, often of another part."""
         r, b = self.r, self.view("u8")
+        if r.random() < .2:
+            one, fixed = self.piece(), json.dumps(r.choice(TEXTS))
+            pair = r.sample([one, fixed], 2)
+            return r.choice([f"(if {self.expr('bool', 1, True)} {' '.join(pair)})",
+                             f"(cond ({self.expr('bool', 1, True)} {pair[0]}) (else {pair[1]}))",
+                             f"(match {self.expr('u64', 1, False)} ((1 2) {pair[0]}) (else {pair[1]}))"])
         text = b[0] if b and r.random() < .6 else json.dumps(r.choice(["a b  c", " x\ty\n", "1,2,,3,", ",", "", "7 8", *TEXTS]))
         if r.random() < .2:
             text = f"(part {text} ' ' {r.randrange(3)})"
@@ -216,11 +224,13 @@ class Generator:
         if t in ("T", "N"):
             return self.generic(t, d, known)
         if t in self.structs or t in self.enums:
-            return self.named(t, d)
+            if d > 0 and r.random() < .15:
+                return self.match(t, d, known)
+            return self.named(t, d, known)
         if d <= 0 or r.random() < .12:
             names = self.variables(t)
             return r.choice(names) if names and r.random() < .7 else self.literal(t, known)
-        kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond"]
+        kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond", "match"]
         kinds += ["field", "field"] * bool(self.structs) + ["element"] * 2 * bool(self.lists)
         if t != "bool" and r.random() < .15:
             kinds = ["parse"]
@@ -237,8 +247,12 @@ class Generator:
                 xs, other = r.choice(found), self.expr(t, d - 1, known)
                 pick = r.choice([f"(get {xs} (% {self.expr('u64', d - 1, True)} (len {xs})))", f"(pop {xs})"])
                 return f"(if (== (len {xs}) 0) (do {other}) {pick})"
+        if kind == "match":
+            return self.match(t, d, known)
         if kind == "if":
             return f"(if {self.expr('bool', d - 1, True)} {self.expr(t, d - 1, known)} {self.expr(t, d - 1, True)})"
+        if t == "bool" and r.random() < .08:
+            return f"(text_{r.choice(['lt', 'lt', 'eq'])} {self.piece()} {self.piece()})"
         if kind == "parse":
             text = r.choice(TEXTS)
             if r.random() < self.traps * 4:
@@ -335,6 +349,36 @@ class Generator:
         else:
             b = self.expr(t, d - 1, True)
         return f"({op} {a} {b})"
+
+    def match(self, t, d, known):
+        """Choose by a variant, a number or a bool."""
+        r = self.r
+        u = r.choice([*self.enums] * 3 + ["u8", "i32", "u64", "bool"])
+        value = self.expr(u, d - 1, False)
+        pool = self.enums[u] if u in self.enums else ["true", "false"] if u == "bool" else \
+            ["0", "1", "2", "3", "7", *(["'a'", "' '"] if u == "u8" else ["100"])]
+        pool, rows = r.sample(pool, len(pool)), []
+        complete = len(pool) < 6 and u not in INTS and r.random() < .6
+        while pool and (complete or len(rows) < 3):
+            n = r.randint(1, 2) if len(rows) < 4 else len(pool)
+            case, pool = pool[:n], pool[n:]
+            head = case[0] if len(case) == 1 and r.random() < .9 else f"({' '.join(case)})"
+            rows.append(f"({head} {self.expr(t, d - 1, known)})")
+            known = True
+        if not complete:
+            rows.append(f"(else {self.expr(t, d - 1, known)})")
+        return f"(match {value} {' '.join(rows)})"
+
+    def order(self, x, y, t):
+        """A condition that puts x before y."""
+        r, inner = self.r, [("", u) for u in [t] if u in NUMBERS]
+        if t in self.structs:
+            inner = [(f, u) for f, u in self.structs[t] if u in NUMBERS]
+        if not inner:
+            return self.expr("bool", 2, True)
+        f, _ = r.choice(inner)
+        a, b = (f"(field {v} {f})" if f else v for v in (x, y))
+        return f"({r.choice('<<>')} {a} {b})"
 
     def invoke(self, t, d, fits):
         """A call of some function with that result, if the arguments exist."""
@@ -453,6 +497,8 @@ class Generator:
             if found:
                 place, t = r.choice(found)
                 if t in (*self.structs, *self.enums, "bool") or r.random() < .5:
+                    if place[:5] == "(get " and r.random() < .5:
+                        return f"(put {place[5:-1]} {self.expr(t, 2, True)})"
                     return f"(set {place} {self.expr(t, 2, True)})"
                 return f"({r.choice('+-*')}= {place} {self.expr(t, 2, True)})"
         if kind == "push" and not self.lists:
@@ -467,6 +513,8 @@ class Generator:
             return self.grow(*r.choice(self.lists)[:2])
         if kind in ("if", "for", "while", "each", "items") and (d <= 0 or self.loops > 2):
             kind = "set"
+        if kind == "let" and r.random() < .1:
+            return f"(let _ {self.expr(self.type(), 2, False)})"
         if kind in ("let", "var"):
             t, v = self.type(), self.name("v")
             text = f"({kind} {v} {self.expr(t, 3, False)})"
@@ -498,7 +546,7 @@ class Generator:
                 elif pick < .6 and self.floats:
                     parts.append(f"(fixed {self.expr(r.choice(FLOATS), 2, False)} {r.randrange(18)})")
                 else:
-                    parts.append(self.expr(self.type(), 2, False))
+                    parts.append(self.expr(r.choice([*self.enums, self.type()]), 2, False))
             return f"({r.choice(['print', 'print', 'print', 'eprint'])} {' '.join(parts)})"
         if kind == "view" and r.random() < .3:
             v, text = self.name("v"), self.piece()
@@ -527,11 +575,19 @@ class Generator:
             self.bufs.append((v, t, n, True))
             return f"(buf {v} {t} {n})"
         if kind in ("put", "map", "filter", "each", "sort", "items"):
-            t = self.type() if kind in ("sort", "items", "each") else self.stored()
+            t = self.type() if kind in ("items", "each") else self.stored()
             b = self.view(t, write=kind not in ("each", "items"))
             if b:
-                if kind == "sort":
+                if kind == "sort" and t in (*NUMBERS, "bool") and r.random() < .5:
                     return f"(sort {b[0]})"
+                if kind == "sort":
+                    x, y = self.name("x"), self.name("y")
+                    self.scope += [(x, "let", t), (y, "let", t)]
+                    self.loops, loops = 9, self.loops
+                    less = self.order(x, y, t) if r.random() < .8 else self.expr("bool", 2, True)
+                    self.loops = loops
+                    del self.scope[-2:]
+                    return f"(sort {b[0]} {x} {y} {less})"
                 if kind == "items":
                     x = self.name("x")
                     self.scope.append((x, "let", t))
@@ -835,7 +891,7 @@ def main():
     cli.add_argument("--seed", type=int, default=1)
     cli.add_argument("--jobs", type=int, default=os.cpu_count() // 2)
     cli.add_argument("--no-floats", action="store_true")
-    cli.add_argument("--compiler", type=Path, default=ROOT / "larp.exe")
+    cli.add_argument("--compiler", type=Path, default=ROOT / ("larp.exe" if os.name == "nt" else "target/release/larp"))
     opt = cli.parse_args()
     seen, bad, lock = {}, [], threading.Lock()
 
@@ -843,13 +899,17 @@ def main():
         g = Generator(seed, floats=not opt.no_floats)
         source, stdin, args = g.program(), g.stdin(), g.args()
         try:
-            want = run(source, stdin, args)
+            model = run(source, stdin, args)
         except Unsupported:
             with lock:
                 seen["model declined"] = seen.get("model declined", 0) + 1
             return
         for mode in opt.backend:
             got = backends.run(mode, source, stdin, args)
+            # POSIX wait reports only the low byte. Keep all 32 bits for serve
+            # and compare the actual return code unchanged so signals still fail.
+            posix = mode == "linux" or (os.name == "posix" and mode not in ("eval", "wasm"))
+            want = (model[0] & 255, *model[1:]) if posix else model
             kind = "equal" if got == want else got[0] if isinstance(got[0], str) else "DIFFERENT"
             with lock:
                 key = f"{mode} {kind}" + (" (trap)" if kind == "equal" and want[0] == 101 else "")

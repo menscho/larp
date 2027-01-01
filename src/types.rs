@@ -528,6 +528,7 @@ pub fn leaves(n: &Node, own: &impl Fn(&str) -> bool) -> bool {
     match (op, args) {
         ("return" | "exit" | "break" | "continue", _) => !own(op),
         ("assert", [x]) => x.is("false"),
+        (crate::expand::COVERED, _) => true,
         ("do", [.., last]) => leaves(last, own),
         ("if", [_, a, b]) => leaves(a, own) && leaves(b, own),
         ("cond", clauses) if !own(op) => {
@@ -536,6 +537,21 @@ pub fn leaves(n: &Node, own: &impl Fn(&str) -> bool) -> bool {
         }
         ("while", [test, body @ ..]) => test.is("true") && !body.iter().any(breaks),
         _ => false,
+    }
+}
+/// What a form can evaluate to, if it only selects between single forms.
+pub fn choices<'a>(n: &'a Node<'a>) -> Option<Vec<&'a Node<'a>>> {
+    match n.call().ok()? {
+        ("if", [_, a, b]) => Some(vec![a, b]),
+        ("cond", clauses) if closed(clauses) => {
+            let last = |c: &'a Node<'a>| match c.list().ok()? {
+                [_, x] => Some(x),
+                _ => None,
+            };
+            clauses.iter().map(last).collect()
+        }
+        ("do", [keep, x]) if crate::expand::kept(keep) => choices(x),
+        _ => None,
     }
 }
 /// Whether one clause always applies.

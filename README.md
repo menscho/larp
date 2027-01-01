@@ -24,7 +24,16 @@ The workspace contains a built `larp.exe` for Windows x64.
 .\larp.exe doc slot
 ```
 
-`run`, `eval`, `test`, `check` and `build --backend fast` work without any other tool as long as a program stays in the portable core. Optimized builds, Windows services, user interfaces and other targets need [Zig](https://ziglang.org/download/) 0.16. Set `LARP_ZIG` to the path of `zig.exe` if it is outside `PATH`. A finished program needs neither Larp nor Zig.
+On Linux x64, build the compiler with Rust and run it from the checkout.
+
+```sh
+cargo build --release --locked
+printf 'b a b c a b\n' | target/release/larp run examples/words.larp
+target/release/larp build examples/lf.larp -o out/lf
+printf 'one\ntwo\n' | out/lf
+```
+
+`run`, `eval`, `test`, `check` and `build --backend fast` work without any other tool for the portable core. Linux x64 builds use the built-in generator by default. For the C backend and the full Linux test suite, use `CC=clang`. Optimized Windows builds and macOS cross-builds need [Zig](https://ziglang.org/download/) 0.16. Set `LARP_ZIG` to the path of `zig.exe` if it is outside `PATH`. A finished program needs neither Larp nor Zig.
 
 ## Working with an agent
 
@@ -100,7 +109,7 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 - Larp is experimental. Version 0.6 changes some results of 0.5, see the [changes](CHANGELOG.md).
 - There are no closures, no generic types and no packages. Memory of a list returns to the system only when the program ends.
 - A dict cannot shrink and has no secret hash seed.
-- The fast backend exists for Windows x64 only, and programs with recursion, lists or buffers of structs need it. Its code is slower than optimized code.
+- The fast backend runs on Windows x64 and Linux x64, and programs with recursion, lists or buffers of structs need it. Its code is slower than optimized code.
 - Linux and WASI programs have been run. macOS programs have only been built.
 - Encryption uses Windows CNG. Larp's bindings have had no independent security review.
 - Byte budgets cover buffers. Code, stacks, graphics objects and system libraries come on top.

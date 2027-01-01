@@ -8,6 +8,11 @@
 - `(fn most ((a T) (b T)) T ...)` works for every type. A single uppercase letter in a signature is enough.
 - `(list xs T)` grows without moving, with `push`, `pop`, `append`, `resize` and `clear`. A `u8` list collects text. `(dict d)` without a size grows too.
 - Lists and dicts can be parameters, as `(xs (list T))` and `(d dict)`.
+- `(match k (num 1) ((add sub) 2))` selects by variant, number or character and reports missing variants.
+- Variants need no prefix where their enum is expected, and print as their name.
+- `(get ns i f)` and `(put ns i f v)` reach a field of an element.
+- `(sort b x y (> (field x n) (field y n)))` sorts by any condition and is stable. `(text_lt a b)` orders texts.
+- `if`, `cond` and `match` select texts: `(print (if ok "yes" "no"))`. `(let _ x)` drops a result.
 - Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
 
 ## 0.6

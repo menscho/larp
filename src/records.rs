@@ -118,6 +118,13 @@ impl Records {
             t.to_string()
         }
     }
+    /// The position of a variant, if the type is an enum that has it.
+    pub fn tag(&self, t: Ty, name: &str) -> Option<usize> {
+        match self.shape(t)? {
+            Shape::Enum(tags) => tags.iter().position(|s| s == name),
+            _ => None,
+        }
+    }
     /// The name in the source.
     pub fn word(&self, t: Ty) -> &str {
         match t {

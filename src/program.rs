@@ -16,6 +16,7 @@ pub struct Program {
     pub ui: bool,
     pub features: u32,
     pub gui: bool,
+    pub buffered: bool,
     pub has_main: bool,
     pub constant: Option<(Vec<u8>, i32)>,
     /// What keeps this program from the C route, if anything.
@@ -223,6 +224,8 @@ pub fn compile_inner(
             "use a source file to resolve local imports",
         ));
     }
+    let expanded = crate::expand::expand(nodes)?;
+    let nodes = expanded.as_deref().unwrap_or(nodes);
     let (records, nodes) = crate::records::Records::parse(nodes)?;
     let testing = matches!(goal, Goal::Test | Goal::Run(true));
     let checking = !matches!(goal, Goal::Build | Goal::Test);
@@ -312,6 +315,14 @@ pub fn compile_inner(
             plan_storage,
         )
         .map_err(|mut e| {
+            // Types only know their number. Ten comes before one.
+            for k in (0..records.items.len()).rev() {
+                if !e.message.contains("type#") {
+                    break;
+                }
+                let name = &records.items[k].0;
+                e.message = e.message.replace(&format!("type#{k}"), name);
+            }
             for (c, ty) in &functions[i].binds {
                 let text = format!(" ({} is {})", *c as char, records.name(*ty));
                 e.message.push_str(&text);
@@ -527,6 +538,7 @@ pub fn compile_inner(
         copies += bodies[i].copies_removed;
         checks += bodies[i].checks_removed;
         repeat |= bodies[i].repeat_output
+            || state[i].group != 0 && state[i].effects & OUTPUT != 0
             || bodies[i]
                 .calls
                 .iter()
@@ -673,6 +685,7 @@ pub fn compile_inner(
             crypto,
             ui,
             gui,
+            buffered: out_bytes != 0,
             has_main,
             constant,
             modern,
@@ -829,6 +842,7 @@ pub fn compile_inner(
         crypto,
         ui,
         gui,
+        buffered: out_bytes != 0,
         features,
         has_main,
         constant,

@@ -65,6 +65,54 @@ impl<'a> Section<'a> {
 }
 
 impl<'a> Object<'a> {
+    /// Resolve the host's I/O calls before marking reachable sections.
+    pub fn io(&mut self, buffered: bool) {
+        // Short runtime functions have no alignment requirement on x64.
+        // Leave the loop alignment of the larger kernels intact.
+        for section in &mut self.sections {
+            if section.flags & CODE != 0 && section.size < 192 {
+                section.align = 1;
+            }
+        }
+        for s in &mut self.symbols {
+            s.name = match (s.name, buffered) {
+                ("io_flush", true) => "io_drain",
+                ("io_flush", false) => "io_idle",
+                ("io_write", true) => "io_line",
+                ("io_put", true) => "io_piece",
+                ("io_write" | "io_put", false) => "io_raw",
+                _ => continue,
+            };
+        }
+    }
+
+    /// The generated entry starts with sub rsp, imm8 and never returns.
+    pub fn entry(&mut self, end: u32, frame: u8) {
+        let start = self.symbols.len() as u32;
+        for (name, section) in [("start", 0), ("", self.sections.len() as u32)] {
+            self.symbols.push(Symbol {
+                name,
+                section: Some(section),
+                value: 0,
+                public: name == "start",
+            });
+        }
+        let info = vec![1, 4, 1, 0, 4, (frame / 8 - 1) << 4 | 2, 0, 0];
+        self.sections.push(Section::new(RDATA, info, 4));
+        let mut row = vec![0; 12];
+        put(&mut row, 4, end);
+        let mut table = Section::new(RDATA, row, 4);
+        table.pdata = true;
+        for (at, symbol) in [(0, start), (4, start), (8, start + 1)] {
+            table.relocs.push(Reloc {
+                at,
+                symbol,
+                kind: 3,
+            });
+        }
+        self.sections.push(table);
+    }
+
     pub fn parse(b: &'a [u8]) -> Option<Self> {
         if u16_at(b, 0)? != 0x8664 {
             return None;
@@ -237,7 +285,7 @@ fn library(name: &str) -> Option<&'static str> {
     })
 }
 
-const PAGE: u32 = 4096;
+pub const PAGE: u32 = 4096;
 const HEADERS: usize = 512;
 
 /// A relocated image. Positions are relative to its load address.
@@ -251,14 +299,14 @@ pub struct Image {
     absolute: Vec<u32>,
     directories: [(u32, u32); 16],
     /// Reachable public symbols.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     names: Vec<(String, u32)>,
     pub size: u32,
     /// Address space for the stack. Windows commits it page by page.
     pub stack: u64,
 }
 
-pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
+pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
     let mut globals = HashMap::default();
     for (o, object) in objects.iter().enumerate() {
         for (i, s) in object.symbols.iter().enumerate() {
@@ -329,13 +377,16 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
     };
     let mut place: Vec<Vec<u32>> = objects.iter().map(|o| vec![0; o.sections.len()]).collect();
     let mut parts: Vec<(u32, Vec<u8>, u32, u32)> = Vec::new();
-    let mut end = PAGE;
+    let mut end = if elf { 0 } else { PAGE };
     let mut directories = [(0, 0); 16];
     let mut slots = HashMap::default();
     let mut table = Vec::new();
     for (groups, flags) in [(0..1, TEXT), (1..3, RDATA), (3..5, 0xc000_0040)] {
         let base = end;
         let (mut data, mut size) = (Vec::new(), 0u64);
+        if elf && flags == TEXT {
+            size = crate::elf::HEADERS;
+        }
         for g in groups {
             let from = size as u32;
             for (o, object) in objects.iter().enumerate() {
@@ -343,7 +394,8 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
                     if !live[o][s] || group(section) != g {
                         continue;
                     }
-                    size = size.next_multiple_of(section.align.into());
+                    let start = u64::from(base);
+                    size = (start + size).next_multiple_of(section.align.into()) - start;
                     place[o][s] = base + size as u32;
                     if g < 4 {
                         // Gaps between functions hold int3.
@@ -372,7 +424,13 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         }
         if size != 0 {
             parts.push((base, data, size as u32, flags));
-            end = base + (size as u32).next_multiple_of(PAGE);
+            // ELF maps a shared file page at distinct virtual pages for each mode.
+            end = base + size as u32;
+            end = if elf {
+                end + PAGE
+            } else {
+                end.next_multiple_of(PAGE)
+            };
         }
     }
 
@@ -430,7 +488,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
             row.copy_from_slice(&old[12 * i as usize..][..12]);
         }
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let names = globals
         .iter()
         .filter_map(|(name, (o, i))| {
@@ -447,7 +505,7 @@ pub fn link(objects: &[Object], entry: &str) -> Option<Image> {
         imports: table,
         absolute,
         directories,
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         names,
         size: end,
         stack: 1 << 20,
@@ -659,11 +717,11 @@ impl Image {
     pub fn entry(&self) -> u32 {
         self.entry
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub fn absolute(&self) -> &[u32] {
         &self.absolute
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub fn find(&self, name: &str) -> Option<u32> {
         self.names.iter().find(|n| n.0 == name).map(|n| n.1)
     }

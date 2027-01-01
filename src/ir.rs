@@ -8,7 +8,7 @@ use crate::types::*;
 mod asm;
 pub mod build;
 pub mod eval;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub mod jit;
 pub mod opt;
 pub mod wasm;
@@ -124,6 +124,7 @@ pub enum Host {
     Copy,
     /// a length b length -> equal
     Equal,
+    Less,
     /// dict keys bytes mask. Prepare an empty dict.
     Dict,
     /// dict address length add -> position
@@ -146,6 +147,8 @@ pub enum Host {
     /// address length
     Hex,
     Flush,
+    /// Native-only loop kernel, introduced after evaluation and checking.
+    Vector(&'static str),
     Sys(build::system::Sys),
 }
 

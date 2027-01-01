@@ -1,0 +1,248 @@
+{
+  "rounds": 5,
+  "cpu": 4,
+  "fast_bytes": 104448,
+  "cc_bytes": 129024,
+  "mean_size_ratio": 0.8405,
+  "mean_cycle_ratio": 1.1764,
+  "programs": {
+    "examples/add.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 8781580,
+      "cc_bytes": 2560,
+      "cc_cycles": 8551070,
+      "cycle_ratio": 1.0682
+    },
+    "examples/bytes.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 7616450,
+      "cc_bytes": 2560,
+      "cc_cycles": 7345240,
+      "cycle_ratio": 0.9158
+    },
+    "examples/copy.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 6936020,
+      "cc_bytes": 3072,
+      "cc_cycles": 6422830,
+      "cycle_ratio": 1.0335
+    },
+    "examples/counter.larp": {
+      "fast_bytes": 3072,
+      "fast_cycles": 83574120,
+      "cc_bytes": 3584,
+      "cc_cycles": 84073250,
+      "cycle_ratio": 0.9814
+    },
+    "examples/dashboard.larp": {
+      "fast_bytes": 8192,
+      "fast_cycles": 93107540,
+      "cc_bytes": 9216,
+      "cc_cycles": 91327840,
+      "cycle_ratio": 1.0697
+    },
+    "examples/filter.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 5951450,
+      "cc_bytes": 3072,
+      "cc_cycles": 6001030,
+      "cycle_ratio": 1.0069
+    },
+    "examples/fingerprint.larp": {
+      "fast_bytes": 4608,
+      "fast_cycles": 106258450,
+      "cc_bytes": 5632,
+      "cc_cycles": 97355140,
+      "cycle_ratio": 1.04
+    },
+    "examples/hello.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 8160350,
+      "cc_bytes": 1536,
+      "cc_cycles": 7661220,
+      "cycle_ratio": 1.0652
+    },
+    "examples/imports.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 7533570,
+      "cc_bytes": 1536,
+      "cc_cycles": 6894210,
+      "cycle_ratio": 1.1009
+    },
+    "examples/json.larp": {
+      "fast_bytes": 3584,
+      "fast_cycles": 7349310,
+      "cc_bytes": 5632,
+      "cc_cycles": 7222770,
+      "cycle_ratio": 1.003
+    },
+    "examples/lf.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 7649750,
+      "cc_bytes": 2560,
+      "cc_cycles": 9111990,
+      "cycle_ratio": 0.9073
+    },
+    "examples/lines.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 6662960,
+      "cc_bytes": 2560,
+      "cc_cycles": 6406920,
+      "cycle_ratio": 1.0512
+    },
+    "examples/numbers.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 6438000,
+      "cc_bytes": 2560,
+      "cc_cycles": 6358820,
+      "cycle_ratio": 1.0045
+    },
+    "examples/parallel.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 6921960,
+      "cc_bytes": 3072,
+      "cc_cycles": 6960810,
+      "cycle_ratio": 0.97
+    },
+    "examples/pipe.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 6270020,
+      "cc_bytes": 3072,
+      "cc_cycles": 6461310,
+      "cycle_ratio": 0.9922
+    },
+    "examples/range.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 6631510,
+      "cc_bytes": 1536,
+      "cc_cycles": 6879040,
+      "cycle_ratio": 0.9633
+    },
+    "examples/ratio.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 5873380,
+      "cc_bytes": 2048,
+      "cc_cycles": 5737590,
+      "cycle_ratio": 1.0235
+    },
+    "examples/scale.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 7779620,
+      "cc_bytes": 5120,
+      "cc_cycles": 8682050,
+      "cycle_ratio": 0.8966
+    },
+    "examples/sealed.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 10706320,
+      "cc_bytes": 2560,
+      "cc_cycles": 10694480,
+      "cycle_ratio": 1.056
+    },
+    "examples/sha256.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 11869600,
+      "cc_bytes": 2048,
+      "cc_cycles": 11275380,
+      "cycle_ratio": 1.0169
+    },
+    "examples/sieve.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 17981260,
+      "cc_bytes": 3072,
+      "cc_cycles": 10732220,
+      "cycle_ratio": 1.6572
+    },
+    "examples/slow.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 8142960,
+      "cc_bytes": 2560,
+      "cc_cycles": 8488540,
+      "cycle_ratio": 1.014
+    },
+    "examples/stats.larp": {
+      "fast_bytes": 8704,
+      "fast_cycles": 8551810,
+      "cc_bytes": 13312,
+      "cc_cycles": 9119020,
+      "cycle_ratio": 0.9697
+    },
+    "examples/studio.larp": {
+      "fast_bytes": 11264,
+      "fast_cycles": 148833240,
+      "cc_bytes": 11776,
+      "cc_cycles": 152018940,
+      "cycle_ratio": 0.979
+    },
+    "examples/sum.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 8113360,
+      "cc_bytes": 2048,
+      "cc_cycles": 8119280,
+      "cycle_ratio": 0.9424
+    },
+    "examples/token.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 11440400,
+      "cc_bytes": 2048,
+      "cc_cycles": 12434590,
+      "cycle_ratio": 0.8753
+    },
+    "examples/words.larp": {
+      "fast_bytes": 6144,
+      "fast_cycles": 11586180,
+      "cc_bytes": 7680,
+      "cc_cycles": 9691780,
+      "cycle_ratio": 1.211
+    },
+    "bench/lines_fast.larp": {
+      "fast_bytes": 2560,
+      "fast_cycles": 10834710,
+      "cc_bytes": 2560,
+      "cc_cycles": 11422640,
+      "cycle_ratio": 0.9844
+    },
+    "bench/sieve.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 160027960,
+      "cc_bytes": 3072,
+      "cc_cycles": 51322330,
+      "cycle_ratio": 2.8731
+    },
+    "bench/sieve_fast.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 39938170,
+      "cc_bytes": 3072,
+      "cc_cycles": 19894160,
+      "cycle_ratio": 2.0214
+    },
+    "bench/sort.larp": {
+      "fast_bytes": 3072,
+      "fast_cycles": 206071130,
+      "cc_bytes": 3072,
+      "cc_cycles": 201741760,
+      "cycle_ratio": 1.0265
+    },
+    "bench/steps.larp": {
+      "fast_bytes": 1536,
+      "fast_cycles": 526961030,
+      "cc_bytes": 2048,
+      "cc_cycles": 261929660,
+      "cycle_ratio": 2.0999
+    },
+    "bench/steps_fast.larp": {
+      "fast_bytes": 2048,
+      "fast_cycles": 185715950,
+      "cc_bytes": 2048,
+      "cc_cycles": 95848500,
+      "cycle_ratio": 1.9374
+    },
+    "bench/words.larp": {
+      "fast_bytes": 4608,
+      "fast_cycles": 7476220,
+      "cc_bytes": 5120,
+      "cc_cycles": 5848590,
+      "cycle_ratio": 1.2388
+    }
+  }
+}

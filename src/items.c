@@ -42,6 +42,9 @@ static int l_next_line(l_items *s) {
 #define L_SPACE(c) ((c) == ' ' || (c) == '\n' || (c) == '\r' || (c) == '\t')
 /* The first white space at or after n, or the end. */
 static inline uint64_t l_word_end(const uint8_t *p, uint64_t n, uint64_t end) {
+#ifdef L_HOST_AVX2
+    if (end - n >= 32 && avx2()) return n + find256(p+n,end-n,' ',1);
+#endif
 #if defined(__SSE2__) && !defined(LARP_SMALL)
     typedef char block __attribute__((vector_size(16)));
     for (; end - n >= 16; n += 16) {
