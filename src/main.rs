@@ -47,7 +47,9 @@ const HELP: &str = concat!(
   larp build FILE [-o EXE] [--json]     build a native executable
   larp run FILE [-- ARG...]             run at once with inherited stdio and status
   larp eval FILE [-- ARG...]            run in the portable evaluator
-  larp test FILE [--json]               run embedded tests and report every failure
+  larp test FILE [--json] [-k TEXT]     run embedded tests and report every failure
+  larp test FILE --list                 list the tests instead of running them
+  --jobs N   run up to N tests at once, 1 to 64, four by default
 
   --backend auto|fast|direct   auto embeds the output of a short program without
                    input, fast never does, direct requires it
@@ -79,6 +81,12 @@ struct Options {
     args: Vec<String>,
     timeout: Option<u64>,
     max_output: Option<u64>,
+    /// Only tests whose name contains this text.
+    filter: Option<String>,
+    /// List test names instead of running them.
+    list: bool,
+    /// Tests to run at once, 1 to 64, four by default.
+    jobs: Option<usize>,
 }
 
 #[cold]
@@ -108,6 +116,22 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             "--json" => opt.json = true,
             "--native" => opt.native = true,
             "--fresh" => opt.fresh = true,
+            "--list" => opt.list = true,
+            "--jobs" => {
+                opt.jobs = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|n: &usize| (1..=64).contains(n))
+                        .ok_or_else(|| invalid("--jobs needs 1 to 64"))?,
+                )
+            }
+            "-k" | "--filter" => {
+                opt.filter = Some(
+                    it.next()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| invalid("-k needs a text"))?,
+                )
+            }
             "--target" => {
                 opt.target = it
                     .next()
@@ -197,6 +221,9 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     if opt.timeout.is_some() && !matches!(opt.cmd.as_str(), "run" | "test") {
         return Err(invalid("--timeout-ms requires run or test"));
     }
+    if (opt.filter.is_some() || opt.list || opt.jobs.is_some()) && opt.cmd != "test" {
+        return Err(invalid("-k, --list and --jobs require test"));
+    }
     if opt.target != "host" && (opt.cmd != "build" || opt.native) {
         return Err(invalid("cross targets require build without --native"));
     }
@@ -238,6 +265,23 @@ fn trap_at(err: &[u8], source: &str, sources: Option<&modules::Sources>) -> Opti
     Some(trap)
 }
 
+/// Show where a trap happened and what it means.
+fn show_trap(at: &Value, file: &str) {
+    let where_ = at["file"]
+        .as_str()
+        .or_else(|| at["module"].as_str())
+        .unwrap_or(file);
+    eprintln!(
+        "  at {where_}:{}:{}  {}",
+        at["line"],
+        at["column"],
+        at["text"].as_str().unwrap_or_default()
+    );
+    if let Some(hint) = at["hint"].as_str() {
+        eprintln!("  hint  {hint}");
+    }
+}
+
 /// Output appears when the program ends, since it runs from a byte buffer.
 fn evaluate(
     p: program::Program,
@@ -270,16 +314,7 @@ fn evaluate(
     io::Write::write_all(&mut io::stderr(), &o.err).map_err(driver::io_error)?;
     // The evaluator can name the line; generated code only prints CODE@BYTE.
     if let Some(t) = trap_at(&o.err, source, sources) {
-        let where_ = t["file"]
-            .as_str()
-            .or_else(|| t["module"].as_str())
-            .unwrap_or(opt.file.as_str());
-        eprintln!(
-            "  at {where_}:{}:{}  {}",
-            t["line"],
-            t["column"],
-            t["text"].as_str().unwrap_or_default()
-        );
+        show_trap(&t, &opt.file);
     }
     match o.end {
         End::Exit(status) => Ok(status),
@@ -354,6 +389,20 @@ fn launch(image: &link::Image, opt: &Options) {
     let _ = ir::jit::run(image, &opt.args);
 }
 
+/// The tests that `-k` selects, as indices into `p.tests`.
+fn selected(p: &program::Program, opt: &Options) -> Vec<usize> {
+    p.tests
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            opt.filter
+                .as_ref()
+                .is_none_or(|f| name.contains(f.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Run tests in the evaluator and report every failure. None when a test
 /// needs more than it offers.
 fn check_tests(
@@ -368,9 +417,48 @@ fn check_tests(
         fuel: 50_000_000,
         ..Limits::default()
     };
+    let pick = selected(p, opt);
+    // Tests are independent and only read the module, so several can run at
+    // once. The results go back into source order below.
+    let mut jobs = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(opt.jobs.unwrap_or(4))
+        .min(pick.len())
+        .max(1);
+    if m.storage > 64 << 20 {
+        // Four fresh stores of a large program would cost too much memory.
+        jobs = 1;
+    }
+    let mut done: Vec<(usize, ir::eval::Outcome)> = Vec::with_capacity(pick.len());
+    if jobs == 1 {
+        for (k, &j) in pick.iter().enumerate() {
+            done.push((k, run(m, p.roots[j] as u32, &[], &[], &limits)));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                let (next, out) = (&next, &out);
+                let (roots, pick, limits) = (&p.roots, &pick, &limits);
+                scope.spawn(move || {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= pick.len() {
+                            break;
+                        }
+                        let o = run(m, roots[pick[k]] as u32, &[], &[], limits);
+                        out.lock().unwrap().push((k, o));
+                    }
+                });
+            }
+        });
+        done = out.into_inner().unwrap();
+    }
+    done.sort_unstable_by_key(|(k, _)| *k);
     let mut failures: Vec<(&String, String, Option<Value>)> = Vec::new();
-    for (name, f) in p.tests.iter().zip(&p.roots) {
-        let o = run(m, *f as u32, &[], &[], &limits);
+    for (k, o) in done {
+        let name = &p.tests[pick[k]];
         match o.end {
             End::Exit(1) if o.err.is_empty() => {}
             End::Exit(_) => {
@@ -380,7 +468,7 @@ fn check_tests(
             _ => return None,
         }
     }
-    let (total, failed) = (p.tests.len(), failures.len());
+    let (total, failed) = (pick.len(), failures.len());
     if opt.json {
         let first = failures.first();
         let list: Vec<_> = failures
@@ -388,7 +476,9 @@ fn check_tests(
             .map(|(name, error, at)| {
                 let mut row = json!({"test":name,"error":error});
                 if let Some(at) = at {
-                    for key in ["code", "file", "module", "start", "line", "column", "text"] {
+                    for key in [
+                        "code", "file", "module", "start", "line", "column", "text", "hint",
+                    ] {
                         if !at[key].is_null() {
                             row[key] = at[key].clone();
                         }
@@ -401,29 +491,20 @@ fn check_tests(
             "{}",
             json!({"ok":failed == 0,"file":opt.file,"passed":total - failed,"total":total,
             "failed":first.map(|f| f.0),"runtime_error":first.map_or("", |f| f.1.as_str()),
-            "failures":list,"tests":p.tests,"version":env!("CARGO_PKG_VERSION")})
+            "failures":list,"tests":pick.iter().map(|&j| p.tests[j].clone()).collect::<Vec<_>>(),
+            "version":env!("CARGO_PKG_VERSION")})
         );
     } else {
-        for name in p
-            .tests
-            .iter()
-            .filter(|n| !failures.iter().any(|f| f.0 == *n))
-        {
-            println!("pass  {name}");
+        for &j in &pick {
+            let name = &p.tests[j];
+            if !failures.iter().any(|f| f.0 == name) {
+                println!("pass  {name}");
+            }
         }
         for (name, error, at) in &failures {
             eprintln!("FAIL  {name}  {error}");
             if let Some(at) = at {
-                let where_ = at["file"]
-                    .as_str()
-                    .or_else(|| at["module"].as_str())
-                    .unwrap_or(opt.file.as_str());
-                eprintln!(
-                    "  at {where_}:{}:{}  {}",
-                    at["line"],
-                    at["column"],
-                    at["text"].as_str().unwrap_or_default()
-                );
+                show_trap(at, &opt.file);
             }
         }
         println!("{}/{total} passed", total - failed);
@@ -523,6 +604,23 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         }
         _ => {}
     }
+    if opt.cmd == "test" && opt.list {
+        let names: Vec<&str> = selected(&p, opt)
+            .iter()
+            .map(|&j| p.tests[j].as_str())
+            .collect();
+        if opt.json {
+            println!(
+                "{}",
+                json!({"ok":true,"file":opt.file,"tests":names,"version":env!("CARGO_PKG_VERSION")})
+            );
+        } else {
+            for name in names {
+                println!("{name}");
+            }
+        }
+        return Ok(0);
+    }
     if opt.cmd == "build" {
         let stem = Path::new(&opt.file)
             .file_stem()
@@ -575,6 +673,12 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         && let Some(status) = check_tests(&p, opt, src, sources)
     {
         return Ok(status);
+    }
+    if goal == program::Goal::Test && opt.filter.is_some() {
+        return Err(failure(
+            "E_TEST",
+            "-k runs only tests that the evaluator can run; remove -k to run every test",
+        ));
     }
     // A window needs the manifest in the resources of a file.
     #[cfg(larp_jit)]
@@ -632,7 +736,9 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
     let mut data = json!({"ok":success,"file":opt.file,"passed":passed,"total":p.tests.len(),
         "failed":failed,"runtime_error":msg.trim(),"tests":p.tests,"version":env!("CARGO_PKG_VERSION")});
     if let Some(at) = &at {
-        for key in ["code", "file", "module", "start", "line", "column", "text"] {
+        for key in [
+            "code", "file", "module", "start", "line", "column", "text", "hint",
+        ] {
             if !at[key].is_null() {
                 data[key] = at[key].clone();
             }
@@ -647,16 +753,7 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         if !success {
             eprintln!("FAIL  {}  {}", failed.unwrap_or("unknown"), msg.trim());
             if let Some(at) = &at {
-                let where_ = at["file"]
-                    .as_str()
-                    .or_else(|| at["module"].as_str())
-                    .unwrap_or(opt.file.as_str());
-                eprintln!(
-                    "  at {where_}:{}:{}  {}",
-                    at["line"],
-                    at["column"],
-                    at["text"].as_str().unwrap_or_default()
-                );
+                show_trap(at, &opt.file);
             }
         }
         println!("{passed}/{} passed", p.tests.len());

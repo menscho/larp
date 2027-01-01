@@ -60,6 +60,15 @@
     "native": "functions declared with extern"
   },
   "modules": {
+    "std/text": [
+      "(text_starts TEXT PREFIX) -> bool",
+      "(text_ends TEXT SUFFIX) -> bool",
+      "(text_find TEXT PART) -> u64 first place, or (len TEXT); an empty PART is at 0",
+      "(text_has TEXT PART) -> bool",
+      "(text_lower TEXT U8_LIST) -> void, appends ASCII lower case",
+      "(text_upper TEXT U8_LIST) -> void, appends ASCII upper case",
+      "(text_trim TEXT U8_LIST) -> void, appends without spaces at both ends"
+    ],
     "std/time": [
       "(time_ms) -> i64, milliseconds since 1970 in UTC",
       "(time_ns) -> i64, nanoseconds of a clock that never goes back, for differences",
@@ -151,6 +160,8 @@
     "return": "(return [VALUE]) -> leave the function with its result. Not inside window actions.",
     "exit": "(exit I32) -> end the program with this status after flushing output. Effect out.",
     "assert": "(assert BOOL) -> void, trap on false",
+    "assert_eq": "(assert_eq A B) -> void, trap R_ASSERT_EQ when A and B differ, as (== A B)",
+    "assert_ne": "(assert_ne A B) -> void, trap R_ASSERT_NE when A and B are equal, as (!= A B)",
     "buf": "(buf NAME ELEMENT POSITIVE_INT_LITERAL) -> void, zeroed, fixed length",
     "dict": "(dict NAME [KEYS [KEY_BYTES]]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Without sizes it grows. Keep values in buffers or lists indexed by slot. Pass it to a parameter of type dict.",
     "push": "(push LIST ELEMENT) -> u64 position of the new last element, can be ignored. R_LIST at the limit.",
@@ -370,7 +381,7 @@
     "larp check FILE [--json] [--max-bytes N] [--max-storage N]",
     "larp run FILE [--timeout-ms N] [--max-output N] [-- ARG...]",
     "larp eval FILE [-- ARG...]",
-    "larp test FILE [--json]",
+    "larp test FILE [--json] [-k TEXT | --list] [--jobs N]",
     "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi]",
     "larp doc [NAME]",
     "larp spec",
@@ -393,13 +404,15 @@
       "apply",
       "patch",
       "get",
+      "list",
       "close",
       "optimize",
       "gentests"
     ],
     "open": "{op, source, [max_bytes], [max_storage], [reply], [run]} -> rev. One document. Limits stay until changed.",
     "apply": "{op, base, edits, [reply], [run], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME}, where extern and import go by the text behind them, or {script: \"statements\"}. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request is safe.",
-    "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, native with the library function in call, fuel, output or storage.",
+    "run": "{op, source, run:{stdin, args, tests, filter, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. tests runs embedded tests and filter keeps only the names that contain it. status is exited, declined with the operation, native with the library function in call, fuel, output or storage.",
+    "list": "{op:list} -> definitions with kind, name, start, end, line, column and, for fn and test, params and result, plus the test names. Works on the open document without compiling it.",
     "diff": "diff:true samples up to 512 inputs for each changed pure function with scalar parameters. same:N agreed on N inputs, which is no proof. Otherwise args is a small input with the old and new result. Callers are listed only if their results changed.",
     "reply": "brief (default for apply) or full",
     "patch": "{op, source} replaces one fn.",

@@ -24,10 +24,14 @@
 - `(sort b x y (> (field x n) (field y n)))` sorts by any condition and is stable. `(text_lt a b)` orders texts.
 - `if`, `cond` and `match` select texts: `(print (if ok "yes" "no"))`. `(let _ x)` drops a result.
 - Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
+- `(import "std/text")` adds `text_starts`, `text_ends`, `text_find`, `text_has`, `text_lower`, `text_upper` and `text_trim` over byte views. It needs no effect and works on every target.
+- `(assert_eq a b)` and `(assert_ne a b)` compare two values with one form and trap with `R_ASSERT_EQ` or `R_ASSERT_NE`, like `(assert (== a b))` and `(assert (!= a b))`.
 
 **Agents**
 
-- `larp eval` and `larp test` name the file, line, column and source of a runtime trap after `CODE@BYTE`. `larp test --json` adds `code`, `start`, `line`, `column`, `text` and, for a module or an imported file, `module` or `file` to each failure.
+- `larp eval` and `larp test` name the file, line, column and source of a runtime trap after `CODE@BYTE`, with a one-line hint that says what the code means. `larp test --json` adds `code`, `start`, `line`, `column`, `text`, `hint` and, for a module or an imported file, `module` or `file` to each failure.
+- `larp test -k TEXT` runs only the tests whose name contains the text, and `larp test --list` prints their names without running them. `serve` takes the same `filter` in `run` with `"tests":true`. Tests are independent, so up to four run at once; `--jobs N` sets that from 1 to 64, and the reply keeps source order.
+- `serve` has `{"op":"list"}`, which returns every definition with its kind, name, position and, for a function or test, its parameters and result.
 
 ## 0.6
 

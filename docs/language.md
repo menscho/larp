@@ -79,6 +79,8 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 | `(return value)` | Leave the function. Without a value in a void function |
 | `(exit status)` | End the program with an `i32` status after writing pending output |
 | `(assert condition)` | False triggers `R_ASSERT` |
+| `(assert_eq a b)` | Traps with `R_ASSERT_EQ` when `a` and `b` differ, as `(assert (== a b))` |
+| `(assert_ne a b)` | Traps with `R_ASSERT_NE` when `a` and `b` are equal, as `(assert (!= a b))` |
 | `(do body...)` | Last value or void for an empty block |
 
 ### Sums
@@ -379,9 +381,26 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, they work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json` and `std/text`, they work on Windows only so far.
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and `larp test` also give the file, line, column and source line, and `larp test --json` adds them to each failure. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
+
+### Text
+
+```larp
+(import "std/text")
+(list lower u8)
+(text_lower "Hello" lower)
+(assert (text_eq (slice lower 0 (len lower)) "hello"))
+(assert (text_has "hello world" "world"))
+```
+
+- `(text_starts text prefix)` and `(text_ends text suffix)` are `bool`.
+- `(text_find text part)` is the first place of `part`, or `(len text)` when it is absent. An empty part is at zero.
+- `(text_has text part)` is `bool`, the same as a place below `(len text)`.
+- `(text_lower text to)` and `(text_upper text to)` append ASCII case folding to a `u8` list.
+- `(text_trim text to)` appends the text without spaces, tabs, carriage returns and newlines at its two ends.
+- These work on every target and need no effect.
 
 ### Time
 

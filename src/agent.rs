@@ -43,6 +43,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("spec", &["id", "op"]),
     ("doc", &["id", "op", "name"]),
     ("get", &["id", "op", "name"]),
+    ("list", &["id", "op"]),
     ("close", &["id", "op"]),
     (
         "run",
@@ -82,7 +83,15 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("gentests", PLAIN),
 ];
 const PLAIN: &[&str] = &["id", "op", "source", "max_bytes", "max_storage"];
-const RUN: &[&str] = &["stdin", "args", "tests", "fuel", "max_output", "encoding"];
+const RUN: &[&str] = &[
+    "stdin",
+    "args",
+    "tests",
+    "fuel",
+    "max_output",
+    "encoding",
+    "filter",
+];
 
 #[cold]
 #[inline(never)]
@@ -269,6 +278,8 @@ struct Run {
     stdin: Vec<u8>,
     args: Vec<String>,
     tests: bool,
+    /// Only tests whose name contains this text.
+    filter: Option<String>,
     script: bool,
     latin: bool,
     limits: eval::Limits,
@@ -302,11 +313,23 @@ impl Run {
             None => false,
             Some(b) => b.as_bool().ok_or_else(|| bad("tests must be boolean"))?,
         };
+        let filter = match v.get("filter") {
+            None => None,
+            Some(f) => Some(
+                f.as_str()
+                    .ok_or_else(|| bad("filter must be a string"))?
+                    .to_owned(),
+            ),
+        };
+        if filter.is_some() && !tests {
+            return Err(bad("filter needs tests:true"));
+        }
         let base = eval::Limits::default();
         Ok(Self {
             stdin,
             args,
             tests,
+            filter,
             // Asking only for tests does not run the script.
             script: !tests || input.is_some(),
             latin,
@@ -389,9 +412,17 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
             None => json!({"passed":0,"failed":[]}),
             Some(Err(u)) => json!({"status":"declined","op":u.op,"at":u.at}),
             Some(Ok(m)) => {
+                let pick: Vec<usize> = p
+                    .tests
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| run.filter.as_ref().is_none_or(|f| n.contains(f.as_str())))
+                    .map(|(i, _)| i)
+                    .collect();
                 let mut failed = Vec::new();
-                for (name, f) in p.tests.iter().zip(&p.roots) {
-                    let o = eval::run(&m, *f as u32, &[], &[], &run.limits);
+                for &j in &pick {
+                    let name = &p.tests[j];
+                    let o = eval::run(&m, p.roots[j] as u32, &[], &[], &run.limits);
                     if o.end == eval::End::Exit(1) && o.err.is_empty() {
                         continue;
                     }
@@ -411,7 +442,7 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
                     }
                     failed.push(r);
                 }
-                json!({"passed":p.tests.len() - failed.len(),"failed":failed})
+                json!({"passed":pick.len() - failed.len(),"failed":failed})
             }
         };
     }
@@ -631,6 +662,40 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     match op {
         "spec" => return Ok(crate::advisor::spec()),
         "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
+        "list" => {
+            let forms = syntax::parse(&doc.source)?;
+            let mut definitions = Vec::new();
+            let mut tests = Vec::new();
+            for n in &forms {
+                let Some((class, name)) = definition(n) else {
+                    continue;
+                };
+                let kind = match (class, n.call().ok().map(|c| c.0)) {
+                    (Class::Fn, _) => "fn",
+                    (Class::Test, _) => "test",
+                    (Class::Library, Some("extern")) => "extern",
+                    (Class::Library, _) => "import",
+                    (Class::Type, Some("struct")) => "struct",
+                    (Class::Type, Some("enum")) => "enum",
+                    (Class::Type, Some("result")) => "result",
+                    _ => "definition",
+                };
+                let (line, column) = syntax::position(&doc.source, n.span.start as usize);
+                let mut row = json!({"kind":kind,"name":name,"start":n.span.start,
+                    "end":n.span.end,"line":line,"column":column});
+                if matches!(class, Class::Fn | Class::Test)
+                    && let Ok((_, [_, params, ret, ..])) = n.call()
+                {
+                    row["params"] = json!(syntax::compact(std::slice::from_ref(params)));
+                    row["result"] = json!(syntax::compact(std::slice::from_ref(ret)));
+                }
+                if class == Class::Test {
+                    tests.push(json!(name));
+                }
+                definitions.push(row);
+            }
+            return Ok(json!({"definitions":definitions,"tests":tests}));
+        }
         "get" => {
             let Some(name) = req.get("name") else {
                 return Ok(json!({"source":doc.source,"rev":doc.rev()}));

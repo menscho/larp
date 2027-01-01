@@ -26,7 +26,7 @@ Prefix forms, `;` comments. Statements at the top level run in order, no main ne
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-**Control** `(if c a b)` is a value, `(if c a)` a statement, `(do ...)` groups, `(cond (c1 ...) (c2 ...) (else ...))`, `(while c ...)`, `(for i 0 n ...)` counts u64 and excludes n, `(for x b ...)` visits a buffer, `(break)`, `(continue)`, `(return v)`, `(exit 2)`, `(assert c)`. A function returns its last form. `(if (is_ok r) (unwrap r) (exit 1))` is fine: a branch that leaves fits any type.
+**Control** `(if c a b)` is a value, `(if c a)` a statement, `(do ...)` groups, `(cond (c1 ...) (c2 ...) (else ...))`, `(while c ...)`, `(for i 0 n ...)` counts u64 and excludes n, `(for x b ...)` visits a buffer, `(break)`, `(continue)`, `(return v)`, `(exit 2)`, `(assert c)`, `(assert_eq a b)`, `(assert_ne a b)`. A function returns its last form. `(if (is_ok r) (unwrap r) (exit 1))` is fine: a branch that leaves fits any type.
 
 **Input** `(for x (ints i64) ...)` checked integers, `(for w (words) ...)`, `(for line (lines) ...)`, `(for c (chunks) ...)` raw bytes. Words and lines are u8 views of at most 1 MiB, `(lines 5000000)` allows more. `(word line 0)` is the first word of a text, `(part line ',' 2)` the third piece between commas, both empty past the end. `(arg_count)`, `(arg i)`. There is one pass over stdin. To keep all of it, copy:
 

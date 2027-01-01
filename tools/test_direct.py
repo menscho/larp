@@ -16,15 +16,20 @@ def integer(depth):
         return f"(if (< {integer(depth-1)} {integer(depth-1)}) {integer(depth-1)} {integer(depth-1)})"
     y=str(rng.randrange(1,64)) if op in ("/","%","<<",">>") else integer(depth-1)
     return f"({op} {integer(depth-1)} {y})"
+def program_err(text):
+    # `eval` adds a location and a hint after a trap. The program's own lines
+    # are the first ones and must match generated code.
+    return b"\n".join(row for row in text.split(b"\n")
+        if not row.startswith((b"  at ",b"  hint ")))
 def compare(src,expected_backend):
     p=sp.run([LARP,"eval","-"],input=src.encode(),capture_output=True,timeout=10)
-    results=[(p.returncode,p.stdout,p.stderr)]
+    results=[(p.returncode,p.stdout,program_err(p.stderr))]
     for mode in ("auto","fast"):
         report=json.loads(sp.check_output([LARP,"build","-","-o",exe,"--fresh","--backend",mode,"--json"],
             input=src.encode(),timeout=60))
         assert report["backend"]==(expected_backend if mode=="auto" else mode)
         p=sp.run([exe],capture_output=True,timeout=10)
-        results.append((p.returncode,p.stdout,p.stderr))
+        results.append((p.returncode,p.stdout,program_err(p.stderr)))
     assert results[0]==results[1]==results[2],(src[:160],*(str(r)[:200] for r in results))
 with tempfile.TemporaryDirectory() as work:
     exe=Path(work)/"number.exe"

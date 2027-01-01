@@ -1284,6 +1284,10 @@ fn eval_names_the_source_of_a_trap() {
     assert!(err.contains("R_ZERO@"), "{err}");
     assert!(err.contains("  at -:1:"), "{err}");
     assert!(err.contains("(/ 100 x)"), "{err}");
+    assert!(
+        err.contains("  hint  division or remainder by zero"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1302,4 +1306,73 @@ fn eval_points_a_trap_at_the_imported_file() {
     assert!(err.contains("  at "), "{err}");
     assert!(err.contains("helper.larp:1:"), "{err}");
     assert!(err.contains("(/ 100 x)"), "{err}");
+}
+
+#[test]
+fn tests_filter_and_list_by_name() {
+    let src = "(test one (== 1 1)) (test two (== 2 3)) (test three (== 3 3))";
+    let listed = invoke(&["test", "-", "--list", "--json"], src.as_bytes());
+    assert!(listed.status.success());
+    let v: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(v["tests"], serde_json::json!(["one", "two", "three"]));
+
+    let one = invoke(&["test", "-", "-k", "one", "--json"], src.as_bytes());
+    assert!(one.status.success());
+    let v: Value = serde_json::from_slice(&one.stdout).unwrap();
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["tests"], serde_json::json!(["one"]));
+
+    let two = invoke(&["test", "-", "-k", "two", "--json"], src.as_bytes());
+    assert_eq!(two.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&two.stdout).unwrap();
+    assert_eq!(v["failed"], "two");
+    assert_eq!(v["total"], 1);
+
+    let jobs = invoke(
+        &["test", "-", "-k", "one", "--jobs", "2", "--json"],
+        src.as_bytes(),
+    );
+    assert!(jobs.status.success());
+    assert!(
+        !invoke(&["test", "-", "--jobs", "0"], src.as_bytes())
+            .status
+            .success()
+    );
+
+    let bad = invoke(&["check", "-", "-k", "x"], b"(print 1)");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("require test"));
+}
+
+#[test]
+fn serve_lists_definitions_with_signatures() {
+    let lines = "{\"id\":1,\"op\":\"open\",\"source\":\"(fn f ((a u64)) u64 (+ a 1)) (test t (== (f 1) 2))\",\"reply\":\"brief\"}\n{\"id\":2,\"op\":\"list\"}\n";
+    let o = invoke(&["serve"], lines.as_bytes());
+    let text = String::from_utf8(o.stdout).unwrap();
+    let v: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["result"]["definitions"][0]["name"], "f");
+    assert_eq!(v["result"]["definitions"][0]["params"], "((a u64))");
+    assert_eq!(v["result"]["definitions"][1]["kind"], "test");
+    assert_eq!(v["result"]["tests"], serde_json::json!(["t"]));
+}
+
+#[test]
+fn serve_filters_tests() {
+    let req = serde_json::json!({
+        "id": 1,
+        "op": "open",
+        "source": "(test a (== 1 1)) (test b (== 2 3))",
+        "reply": "brief",
+        "run": {"tests": true, "filter": "a"},
+    });
+    let o = invoke(&["serve"], format!("{req}\n").as_bytes());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["result"]["run"]["tests"]["passed"], 1, "{v}");
+    assert_eq!(
+        v["result"]["run"]["tests"]["failed"],
+        serde_json::json!([]),
+        "{v}"
+    );
 }

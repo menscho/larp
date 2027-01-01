@@ -20,7 +20,7 @@ fn larp(args: &[&str], input: &[u8]) -> Output {
 fn program_err(bytes: &[u8]) -> Vec<&[u8]> {
     bytes
         .split(|&c| c == b'\n')
-        .filter(|row| !row.starts_with(b"  at "))
+        .filter(|row| !row.starts_with(b"  at ") && !row.starts_with(b"  hint "))
         .collect()
 }
 
@@ -960,6 +960,41 @@ fn standard_import_from_stdin_and_serve() {
             .contains(r#"add (import "std/time")"#),
         "{d}"
     );
+}
+
+#[test]
+fn the_text_module() {
+    let src = r#"(import "std/text")
+(list out u8)
+(text_lower "HeLLo, Welt" out)
+(assert (text_eq (slice out 0 (len out)) "hello, welt"))
+(clear out) (text_upper "aBc" out)
+(assert (text_eq (slice out 0 (len out)) "ABC"))
+(clear out) (text_trim "  hi  " out)
+(assert (text_eq (slice out 0 (len out)) "hi"))
+(assert (text_starts "hello" "he"))
+(assert (not (text_starts "hello" "lo")))
+(assert (text_ends "hello" "lo"))
+(assert (not (text_ends "hello" "he")))
+(assert (text_has "hello world" "world"))
+(assert (not (text_has "hello" "xyz")))
+(assert (== (text_find "abcabc" "bc") 1))
+(assert (== (text_find "abc" "zz") (len "abc")))
+(assert (== (text_find "abc" "") 0))
+(assert (text_has "x" ""))
+(print "ok")"#;
+    prints(src, "", "ok\n");
+}
+
+#[test]
+fn assertions_compare_two_values() {
+    prints(
+        "(assert_eq 1 1) (assert_ne 1 2) (let x 3) (assert_eq x 3) (print \"ok\")",
+        "",
+        "ok\n",
+    );
+    traps("(assert_eq 1 2)", "", "R_ASSERT_EQ");
+    traps("(assert_ne 1 1)", "", "R_ASSERT_NE");
 }
 
 #[test]

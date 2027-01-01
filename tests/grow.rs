@@ -21,7 +21,7 @@ fn larp(args: &[&str], input: &[u8]) -> Output {
 fn program_err(bytes: &[u8]) -> Vec<&[u8]> {
     bytes
         .split(|&c| c == b'\n')
-        .filter(|row| !row.starts_with(b"  at "))
+        .filter(|row| !row.starts_with(b"  at ") && !row.starts_with(b"  hint "))
         .collect()
 }
 
@@ -60,8 +60,11 @@ fn traps(src: &str, code: &str, form: &str) {
         want,
         "{src}"
     );
-    if let Some(row) = lines.next() {
-        assert!(row.starts_with(b"  at "), "{src}");
+    for row in lines.filter(|row| !row.is_empty()) {
+        assert!(
+            row.starts_with(b"  at ") || row.starts_with(b"  hint "),
+            "{src}"
+        );
     }
     assert_eq!(o.status.code(), Some(101));
 }

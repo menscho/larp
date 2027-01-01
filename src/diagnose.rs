@@ -91,6 +91,46 @@ const ALIASES: &[(&str, &str)] = &[
     ("float", "f64"),
     ("double", "f64"),
     ("boolean", "bool"),
+    ("push_back", "push"),
+    ("pop_back", "pop"),
+    ("append_all", "append"),
+    ("extend", "append"),
+    ("push_str", "append"),
+    ("contains_key", "find"),
+    ("get_or_insert", "slot"),
+    ("entry", "slot"),
+    ("substring", "slice"),
+    ("substr", "slice"),
+    ("slice_from", "slice"),
+    ("index_of", "find_eq"),
+    ("find_index", "find_eq"),
+    ("parse_int", "parse"),
+    ("parseInt", "parse"),
+    ("parse_float", "parse"),
+    ("parseFloat", "parse"),
+    ("to_int", "i64"),
+    ("to_i64", "i64"),
+    ("to_u64", "u64"),
+    ("to_float", "f64"),
+    ("expect", "unwrap"),
+    ("expect_err", "error"),
+    ("unwrap_err", "error"),
+    ("Some", ".Some"),
+    ("None", ".None"),
+    ("Ok", ".Ok"),
+    ("Err", ".Err"),
+    ("mut", "var"),
+    ("++", "+="),
+    ("--", "-="),
+    ("//", "/"),
+    ("println!", "print"),
+    ("print!", "print"),
+    ("sprintf", "print"),
+    ("fmt", "print"),
+    ("dbg", "print"),
+    ("len_of", "len"),
+    ("length_of", "len"),
+    ("array_len", "len"),
 ];
 
 /// Edits to turn one name into the other, counting a swap of neighbors once.
@@ -380,6 +420,35 @@ pub fn all(e: &Diagnostic, src: &str) -> Vec<Value> {
         .collect()
 }
 
+/// What a runtime trap means and how to avoid it, when that is not obvious
+/// from the source line.
+fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "R_ASSERT" => "an assert is false",
+        "R_ASSERT_EQ" => "assert_eq found two values that differ; see the line",
+        "R_ASSERT_NE" => "assert_ne found two values that are equal; see the line",
+        "R_BOUNDS" => "the index is outside the buffer or slice; check (len b) and the index",
+        "R_CAST" => "the number does not fit the type; check the range or use another cast",
+        "R_DECIMAL" => "the input is not a number of this type; use (parse)",
+        "R_DICT" => "the dict is full; give it a larger size, or (dict d) to grow",
+        "R_DIV_OVERFLOW" => "i64::MIN / -1 does not fit; check the divisor",
+        "R_LINE" => "the line is longer than the limit; (lines N) raises it",
+        "R_LIST" => "the list is at its limit; (list name T limit) raises it",
+        "R_MEMORY" => "the system has no memory left",
+        "R_OUTPUT" => "stdout is over --max-output; (flush) or raise the limit",
+        "R_OVERFLOW" => "+! -! *! overflow; + - * wrap, so use them when wrapping is fine",
+        "R_RESULT" => "unwrap on a failed result, or error on a success",
+        "R_SHIFT" => "the shift count is at least the bit width",
+        "R_SQLITE" => "a SQLite call failed; check the statement and the path",
+        "R_STACK" => "the recursion limit is reached; use a loop or pass a buffer",
+        "R_TASK" => "a part used an effect or a buffer that parts may not use",
+        "R_UI" => "an invalid window or control operation",
+        "R_WORD" => "the word is longer than the limit; (words N) raises it",
+        "R_ZERO" => "division or remainder by zero",
+        _ => return None,
+    })
+}
+
 /// The last runtime trap in the stderr of a program, as its code, source
 /// position and line. The generator writes `CODE@[MODULE:]BYTE`; a module
 /// places its byte in the text of that module, the rest in the entry.
@@ -409,6 +478,9 @@ pub fn trap(err: &[u8], source: &str) -> Option<Value> {
         let (row, column) = syntax::position(text, at as usize);
         let mut found = json!({"code":code,"start":at,"line":row,"column":column,
             "text":syntax::line(text, at as usize)});
+        if let Some(hint) = hint(code) {
+            found["hint"] = json!(hint);
+        }
         if let Some(m) = module {
             found["module"] = json!(m);
         }

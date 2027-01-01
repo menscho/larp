@@ -459,6 +459,11 @@ impl<'a> Check<'a> {
             ("assert", [x]) => {
                 self.typed(x, Ty::Bool)?;
             }
+            (op @ ("assert_eq" | "assert_ne"), [a, b]) => {
+                let cmp = if op == "assert_eq" { "==" } else { "!=" };
+                let ty = self.scalar(a, None)?;
+                self.combine(cmp, ty, a.span, b)?;
+            }
             ("len", [a]) => {
                 if self.as_dict(a).is_none() {
                     self.buffer(a, false)?;

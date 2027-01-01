@@ -1,0 +1,63 @@
+; Text helpers over UTF-8 byte views. Case folding changes ASCII only.
+
+; True for a space, tab, carriage return or newline.
+(fn _text_space ((c u8)) bool
+  (or (== c ' ') (== c '\t') (== c '\r') (== c '\n')))
+
+; True when the text starts with the prefix.
+(fn text_starts ((text (ro u8)) (prefix (ro u8))) bool
+  (if (> (len prefix) (len text)) (return false))
+  (var same true)
+  (for i 0 (len prefix)
+    (if (!= (get text i) (get prefix i))
+      (do
+        (set same false)
+        (break))))
+  same)
+
+; True when the text ends with the suffix.
+(fn text_ends ((text (ro u8)) (suffix (ro u8))) bool
+  (if (> (len suffix) (len text)) (return false))
+  (let from (- (len text) (len suffix)))
+  (var same true)
+  (for i 0 (len suffix)
+    (if (!= (get text (+ from i)) (get suffix i))
+      (do
+        (set same false)
+        (break))))
+  same)
+
+; The first place of the part in the text, or (len text) when it is not there.
+; An empty part is at zero.
+(fn text_find ((text (ro u8)) (part (ro u8))) u64
+  (let n (len part))
+  (if (== n 0) (return 0))
+  (if (> n (len text)) (return (len text)))
+  (let last (- (len text) n))
+  (for i 0 (+ last 1)
+    (if (text_starts (slice text i (+ i n)) part) (return i)))
+  (len text))
+
+; True when the text contains the part.
+(fn text_has ((text (ro u8)) (part (ro u8))) bool
+  (< (text_find text part) (len text)))
+
+; Append the text in lower case.
+(fn text_lower ((text (ro u8)) (to (list u8))) void
+  (for i 0 (len text)
+    (let c (get text i))
+    (push to (if (and (>= c 'A') (<= c 'Z')) (+ c 32) c))))
+
+; Append the text in upper case.
+(fn text_upper ((text (ro u8)) (to (list u8))) void
+  (for i 0 (len text)
+    (let c (get text i))
+    (push to (if (and (>= c 'a') (<= c 'z')) (- c 32) c))))
+
+; Append the text without the spaces at its two ends.
+(fn text_trim ((text (ro u8)) (to (list u8))) void
+  (var from 0)
+  (var to_at (len text))
+  (while (and (< from to_at) (_text_space (get text from))) (+= from 1))
+  (while (and (< from to_at) (_text_space (get text (- to_at 1)))) (-= to_at 1))
+  (for i from to_at (push to (get text i))))

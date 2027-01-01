@@ -555,7 +555,8 @@ class Generator:
     def statement(self, d):
         r = self.r
         kind = r.choice(["let", "let", "var", "var", "set", "set", "add", "print", "print", "if", "for", "while",
-                         "put", "put", "buf", "map", "filter", "each", "assert", "sort", "copy", "write",
+                         "put", "put", "buf", "map", "filter", "each", "assert", "assert_eq",
+                         "assert_ne", "sort", "copy", "write",
                          "items", "line", "view", "update", "leave", "total", "stop",
                          "dict", "slot", "slot", "slot", "element", "element",
                          "list", "push", "push", "push", "push", "push", "field", "field", "record",
@@ -768,8 +769,11 @@ class Generator:
             body = self.block(2, d - 1)
             self.loops -= 1
             return f"(var {v} 0) (while (< {v} {r.randrange(1, 7)}) (+= {v} 1) {body})"
-        if kind == "assert" and r.random() < self.traps * 3:
-            return f"(assert {self.expr('bool', 2, True)})"
+        if kind in ("assert", "assert_eq", "assert_ne") and r.random() < self.traps * 3:
+            if kind == "assert":
+                return f"(assert {self.expr('bool', 2, True)})"
+            t = self.type()
+            return f"({kind} {self.expr(t, 2, False)} {self.expr(t, 2, False)})"
         return f"(print {self.expr(self.type(), 3, False)})"
 
     def root(self, operand):

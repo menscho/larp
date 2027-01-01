@@ -1274,6 +1274,22 @@ class Machine:
                 raise Trap("R_ASSERT", at)
         return "void", go
 
+    def do_assert_eq(self, a, want, s, at):
+        t, x = self.expr(a[0], None, s)
+        y = self.typed(a[1], t, s)
+        def go(e):
+            if x(e) != y(e):
+                raise Trap("R_ASSERT_EQ", at)
+        return "void", go
+
+    def do_assert_ne(self, a, want, s, at):
+        t, x = self.expr(a[0], None, s)
+        y = self.typed(a[1], t, s)
+        def go(e):
+            if x(e) == y(e):
+                raise Trap("R_ASSERT_NE", at)
+        return "void", go
+
     def do_neg(self, a, want, s, at):
         t, f = self.expr(a[0], want, s)
         return t, (lambda e: -f(e)) if t in FLOATS else (lambda e: wrap(-f(e), t))

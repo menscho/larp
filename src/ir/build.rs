@@ -1505,6 +1505,27 @@ impl<'a> Builder<'a> {
                 self.ops.push(Op::Trap { trap });
                 self.mark(good);
             }
+            (op @ ("assert_eq" | "assert_ne"), [a, b]) => {
+                let good = self.label();
+                let x = self.expr(a, None)?;
+                let x = self.pin(x, std::slice::from_ref(b));
+                let y = self.typed(b, x.ty)?;
+                let ty = if matches!(x.ty, Ty::Named(_)) {
+                    Ty::U(8)
+                } else {
+                    x.ty
+                };
+                let cmp = Bin::parse(if op == "assert_eq" { "==" } else { "!=" }).unwrap();
+                self.branch(cmp, ty, x.one, y.one, true, good);
+                let code = if op == "assert_eq" {
+                    "R_ASSERT_EQ"
+                } else {
+                    "R_ASSERT_NE"
+                };
+                let trap = self.trap(code, at);
+                self.ops.push(Op::Trap { trap });
+                self.mark(good);
+            }
             ("sum", [a]) if !self.stream(a) => {
                 let b = self.buffer(a)?;
                 return self.total(b);
