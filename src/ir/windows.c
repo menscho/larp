@@ -1,6 +1,7 @@
 /* Windows SDK services, linked by reachable section. */
 #define L_WINSDK
 #define L_FILES
+#define L_SQL
 #define L_NET
 #define L_PACK
 #include "../runtime.c"
@@ -13,7 +14,14 @@ IMPORT(Compress);
 IMPORT(Decompress);
 IMPORT(CloseCompressor);
 IMPORT(CloseDecompressor);
+__declspec(noreturn) void host_trap(const uint8_t *, uint64_t);
+#undef L_TRAP
+#define L_TRAP(msg) host_trap((const uint8_t *)msg "\n", sizeof(msg))
 #include "../services.c"
+
+int64_t win_sql(const char *file, const char *sql, int bind, int64_t arg) {
+    return l_sql(file,sql,bind,arg);
+}
 #define L_JSON
 #include "../text.c"
 

@@ -93,3 +93,15 @@ fn xpress_round_trip() {
         b"256\n19712\n",
     );
 }
+
+#[test]
+fn sqlite_bind_and_trap() {
+    run(
+        r#"(print (sql_i64 ":memory:" "select ?" -1234))"#,
+        b"-1234\n",
+    );
+    let o = native(r#"(print 42)(print (sql_i64 ":memory:" "invalid"))"#);
+    assert_eq!(o.status.code(), Some(101));
+    assert_eq!(o.stdout, b"42\n");
+    assert_eq!(o.stderr, b"R_SQLITE\n");
+}

@@ -20,6 +20,7 @@ services! {
     JsonQuote => "win_json_quote",
     JsonUnquote => "win_json_unquote",
     Get => "win_get",
+    Sql => "win_sql",
     Pack => "win_pack",
     FileRead => "win_file_read",
     FileWrite => "win_file_write",
@@ -35,6 +36,12 @@ impl<'a> Builder<'a> {
     fn service(&mut self, f: Sys, args: &[Src], ty: Ty) -> R<Val> {
         let [v] = self.host(Host::Sys(f), args, [ty]);
         Ok(Val::new(ty, v))
+    }
+
+    fn cstr(&mut self, s: &str) -> Src {
+        let p = self.text(s.as_bytes()).base;
+        self.m.data.push(0);
+        p
     }
 
     fn wide(&mut self, s: &str) -> Src {
@@ -118,6 +125,23 @@ impl<'a> Builder<'a> {
                         out.len,
                     ],
                     U64,
+                );
+            }
+            ("sql_i64", [file, stmt, tail @ ..]) => {
+                let (Form::Text(file), Form::Text(sql)) = (&file.form, &stmt.form) else {
+                    return self.no(op, n);
+                };
+                let file = self.cstr(file);
+                let sql = self.cstr(sql);
+                let arg = if let [v] = tail {
+                    self.typed(v, Ty::I(64))?.one
+                } else {
+                    Src::K(0)
+                };
+                return self.service(
+                    Sys::Sql,
+                    &[file, sql, Src::K(tail.len() as u64), arg],
+                    Ty::I(64),
                 );
             }
             ("dir_create", [path]) => {
