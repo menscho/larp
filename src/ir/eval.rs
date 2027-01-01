@@ -1,4 +1,4 @@
-//! Run a register program inside the compiler, with fixed memory, bounded
+﻿//! Run a register program inside the compiler, with fixed memory, bounded
 //! work and no access to the system. Input and output are byte buffers.
 use super::*;
 
@@ -42,6 +42,8 @@ pub struct Outcome {
 
 pub struct Machine<'a> {
     m: &'a Module,
+    /// Copies of the function programs without redundant register moves.
+    ops: Vec<Vec<Op>>,
     regs: Vec<u64>,
     /// The registers of each function that can call itself, and their values
     /// in the activations that wait for such a call.
@@ -171,7 +173,17 @@ impl<'a> Machine<'a> {
         if !m.areas.is_empty() {
             memory[m.data.len()..][..8].copy_from_slice(&HIGH.to_le_bytes());
         }
-        let own = m.funcs.iter().map(registers).collect();
+        let ops: Vec<_> = m
+            .funcs
+            .iter()
+            .map(|f| prepare(&f.ops, m.regs.len()))
+            .collect();
+        let own = m
+            .funcs
+            .iter()
+            .zip(&ops)
+            .map(|(f, ops)| registers(f, ops))
+            .collect();
         let mut places = Vec::new();
         if !args.is_empty() {
             places.push(memory.len() as u64);
@@ -182,6 +194,7 @@ impl<'a> Machine<'a> {
         }
         Some(Self {
             m,
+            ops,
             regs: vec![0; m.regs.len()],
             own,
             kept: Vec::new(),
@@ -288,9 +301,10 @@ impl<'a> Machine<'a> {
         if m.funcs[entry as usize].ops.is_empty() {
             return self.trap("empty@0");
         }
+        let ops_all = std::mem::take(&mut self.ops);
         let mut stack: Vec<(usize, usize, &[Reg])> = Vec::new();
         let mut here = entry as usize;
-        let mut ops: &[Op] = &m.funcs[entry as usize].ops;
+        let mut ops: &[Op] = &ops_all[entry as usize];
         let mut pc = 0;
         let mut left = fuel;
         self.result = None;
@@ -397,7 +411,7 @@ impl<'a> Machine<'a> {
                         }
                     }
                     stack.push((here, pc, d));
-                    (here, ops, pc) = (to, &f.ops, 0);
+                    (here, ops, pc) = (to, &ops_all[to], 0);
                 }
                 Op::Ret { v } => {
                     let Some((to, at, d)) = stack.pop() else {
@@ -423,7 +437,7 @@ impl<'a> Machine<'a> {
                             self.set(*d, self.get(*v));
                         }
                     }
-                    (here, ops, pc) = (to, &f.ops, at);
+                    (here, ops, pc) = (to, &ops_all[to], at);
                 }
                 Op::Trap { trap } => break self.trap(&m.traps[*trap as usize]),
                 Op::Exit { v } => break End::Exit(self.get(*v) as i32),
@@ -454,6 +468,7 @@ impl<'a> Machine<'a> {
             }
         };
         self.o.steps = fuel - left;
+        self.ops = ops_all;
         end
     }
 
@@ -1047,13 +1062,121 @@ fn valid(m: &Module) -> bool {
 }
 
 /// The registers that calls must keep for a function in a group.
-fn registers(f: &Func) -> Vec<Reg> {
+fn registers(f: &Func, ops: &[Op]) -> Vec<Reg> {
     if f.group == 0 {
         return Vec::new();
     }
     let mut all = f.params.clone();
-    f.ops.iter().for_each(|op| writes(op, |r| all.push(r)));
+    ops.iter().for_each(|op| writes(op, |r| all.push(r)));
     all.sort_unstable();
     all.dedup();
     all
+}
+
+/// The registers read by one instruction.
+fn reads(op: &Op, mut f: impl FnMut(Reg)) {
+    let mut src = |s: &Src| {
+        if let Src::R(r) = s {
+            f(*r);
+        }
+    };
+    match op {
+        Op::Set { s, .. } | Op::Un { a: s, .. } | Op::Cast { a: s, .. } | Op::Exit { v: s } => {
+            src(s)
+        }
+        Op::Bin { a, b, .. }
+        | Op::Branch { a, b, .. }
+        | Op::Guard { a, b, .. }
+        | Op::Load { base: a, i: b, .. } => {
+            src(a);
+            src(b);
+        }
+        Op::Store { base, i, v, .. } => {
+            src(base);
+            src(i);
+            src(v);
+        }
+        Op::Call { args, .. } | Op::Host { args, .. } => {
+            for a in args.iter() {
+                src(a);
+            }
+        }
+        Op::Ret { v } => {
+            for a in v.iter() {
+                src(a);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dest(prev: &Op) -> Option<Reg> {
+    match prev {
+        Op::Set { d, .. }
+        | Op::Bin { d, .. }
+        | Op::Un { d, .. }
+        | Op::Cast { d, .. }
+        | Op::Load { d, .. }
+        | Op::Addr { d, .. } => Some(*d),
+        _ => None,
+    }
+}
+
+fn set_out(prev: &mut Op, d: Reg) -> bool {
+    match prev {
+        Op::Set { d: x, .. }
+        | Op::Bin { d: x, .. }
+        | Op::Un { d: x, .. }
+        | Op::Cast { d: x, .. }
+        | Op::Load { d: x, .. }
+        | Op::Addr { d: x, .. } => {
+            *x = d;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Drop moves that copy a register into another one where the producing
+/// instruction can write the target directly.
+fn prepare(ops: &[Op], nregs: usize) -> Vec<Op> {
+    let mut uses = vec![0u32; nregs];
+    for op in ops {
+        reads(op, |r| uses[r as usize] += 1);
+    }
+    let mut target = vec![false; ops.len()];
+    for op in ops {
+        match op {
+            Op::Branch { to, .. } | Op::Jump { to } => target[*to as usize] = true,
+            _ => {}
+        }
+    }
+    let mut map = vec![0u32; ops.len()];
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        if let Op::Set { d, s: Src::R(t) } = op {
+            if !target[i] {
+                if d == t {
+                    map[i] = out.len() as u32;
+                    continue;
+                }
+                if uses[*t as usize] == 1 && out.last().is_some_and(|p| dest(p) == Some(*t)) {
+                    let p = out.last_mut().unwrap();
+                    if set_out(p, *d) {
+                        map[i] = out.len() as u32;
+                        continue;
+                    }
+                }
+            }
+        }
+        map[i] = out.len() as u32;
+        out.push(op.clone());
+    }
+    for op in &mut out {
+        match op {
+            Op::Branch { to, .. } | Op::Jump { to } => *to = map[*to as usize],
+            _ => {}
+        }
+    }
+    out
 }

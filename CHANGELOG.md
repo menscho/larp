@@ -8,7 +8,7 @@
 - `--opt`, `--backend cc`, `larp emit` and `LARP_ZIG` are gone, and so are the macOS targets, which only Zig could build.
 - The build index is gone. A build leaves the output alone if it already has the right bytes.
 - `storage_bytes` is exact: it includes alignment, the state of streams and one byte per `bool`. Buffers of any type can take over each other's bytes. The report no longer counts transformations of the C route.
-- The evaluator checks registers, jumps and traps of a module once instead of on every instruction, and handles 64-bit integer operations, comparisons, loads, fixed stores and output without temporary strings. Loops and prints under `eval`, `test` and `serve` run faster.
+- The evaluator checks registers, jumps and traps of a module once instead of on every instruction, drops redundant register copies from its copy of a program, and handles 64-bit integer operations, comparisons, loads, fixed stores and output without temporary strings. Loops and prints under `eval`, `test` and `serve` run faster.
 
 **Language**
 
