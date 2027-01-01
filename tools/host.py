@@ -38,6 +38,15 @@ def compile_host():
 def test_host():
     larp = ROOT / "larp.exe"
     cases = [
+        ("""(for step 1 133
+              (buf a bool 26013)
+              (var i (% (* step 13) 37))
+              (while (< i (len a)) (put a i true) (set i (+ i step)))
+              (var n 0)
+              (for j 0 (len a)
+                (if (get a j) (continue))
+                (set n (+ n j)))
+              (print i (count_eq a true) n))""", b""),
         ("(for x (lines 1024) (print (len x)))", b"x"*65 + b"\\r\\n" + b"z"*32),
         ("(for x (words 1024) (print (len x)))", b"x"*63 + b"\\t" + b"z"*32),
         ("(print (sum (ints)))", b"42 111111111111111 1 "*100),

@@ -153,8 +153,45 @@ uint64_t host_mark_bytes(uint8_t *p, uint64_t i, uint64_t end, uint64_t step) {
     return i;
 }
 uint64_t host_mark(uint8_t *p, uint64_t i, uint64_t end, uint64_t step) {
-    if (i < end) {
-        i = l_fill_words(p,i,end,step,1);
+    if (step && step <= 64 && i < end && end-i >= 16384) {
+        /* A tile covers a whole number of periods, including at the seam. */
+        while ((i & 7) >= step) {
+            l_bit_put(p,i,1);
+            i += step;
+        }
+        uint64_t tile[64];
+        unsigned words = (unsigned)step * (64 / (unsigned)step);
+        l_zero(tile,words*8);
+        uint64_t span = 64 * words, base = i & ~7ULL;
+        for (uint64_t k = i-base; k < span; k += step)
+            tile[k>>6] |= 1ULL << (k & 63);
+        while (end-base >= span) {
+            for (unsigned k = 0; k < words; ++k) {
+                uint64_t v;
+                __builtin_memcpy(&v,p+(base>>3)+8*k,8);
+                v |= tile[k];
+                __builtin_memcpy(p+(base>>3)+8*k,&v,8);
+            }
+            base += span;
+            i += span;
+        }
+        if (i >= end) return i;
+    }
+    if (step > 32 && step <= 0x7fffffff && i < end) {
+        /* Eight strides preserve every bit position. Compute the eight
+           masks once, then advance only the byte address. */
+        uint64_t off[8];
+        uint8_t mask[8];
+#pragma clang loop unroll(full)
+        for (unsigned k = 0; k < 8; ++k) {
+            off[k] = (i+k*step)>>3;
+            mask[k] = (uint8_t)(1U << ((i+k*step)&7));
+        }
+        uint64_t j = 0;
+        for (; end-i >= 8*step; i += 8*step, j += step) {
+#pragma clang loop unroll(full)
+            for (unsigned k = 0; k < 8; ++k) p[j+off[k]] |= mask[k];
+        }
         if (i >= end) return i;
     }
     do {
