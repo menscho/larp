@@ -112,6 +112,13 @@ pub(super) fn bounds(m: &mut Module) {
             }
             let op = &mut ops[i];
             let get = |s| upper(&high, epoch, s);
+            if let Op::Cast { from, to, a, .. } = op
+                && *from == U64
+                && to.float()
+                && get(*a) < (1u64 << 63)
+            {
+                *from = Ty::I(64);
+            }
             let available = match *op {
                 Op::Addr { at, data, .. } => {
                     let n = if data {
@@ -136,6 +143,12 @@ pub(super) fn bounds(m: &mut Module) {
             };
             let max = match *op {
                 Op::Set { s, .. } => get(s),
+                Op::Cast {
+                    from: Ty::U(n),
+                    to: Ty::U(_),
+                    a,
+                    ..
+                } => get(a).min(u64::MAX >> (64 - n)),
                 Op::Bin { op, ty, a, b, .. } if !ty.float() => {
                     let (x, y) = (get(a), get(b));
                     match op {
@@ -306,5 +319,58 @@ mod tests {
         bounds(&mut m);
         assert_eq!(m.funcs[0].ops.len(), 7);
         assert!(matches!(m.funcs[0].ops[3], Op::Guard { trap: 2, .. }));
+    }
+
+    #[test]
+    fn narrow_u64_to_float_cast_drops_sign_branch() {
+        let mut m = Module {
+            regs: vec![U64, Ty::F(64), U64],
+            funcs: vec![Func {
+                params: vec![0],
+                ops: vec![
+                    Op::Bin {
+                        op: And,
+                        ty: U64,
+                        d: 2,
+                        a: R(0),
+                        b: K(65535),
+                    },
+                    Op::Cast {
+                        from: U64,
+                        to: Ty::F(64),
+                        d: 1,
+                        a: R(2),
+                    },
+                    Op::Cast {
+                        from: U64,
+                        to: Ty::F(64),
+                        d: 1,
+                        a: R(0),
+                    },
+                    Op::Ret {
+                        v: Box::new([R(1)]),
+                    },
+                ],
+                ..Func::default()
+            }],
+            ..Module::default()
+        };
+        bounds(&mut m);
+        assert!(matches!(
+            m.funcs[0].ops[1],
+            Op::Cast {
+                from: Ty::I(64),
+                to: Ty::F(64),
+                ..
+            }
+        ));
+        assert!(matches!(
+            m.funcs[0].ops[2],
+            Op::Cast {
+                from: Ty::U(64),
+                to: Ty::F(64),
+                ..
+            }
+        ));
     }
 }

@@ -38,19 +38,26 @@ const ALIASES: &[(&str, &str)] = &[
     ("when", "if"),
     ("switch", "cond"),
     ("case", "cond"),
-    ("match", "cond"),
+    ("elif", "cond"),
     ("println", "print"),
+    ("println!", "print"),
     ("printf", "print"),
     ("echo", "print"),
     ("puts", "print"),
     ("display", "print"),
     ("eprintln", "eprint"),
+    ("eprintln!", "eprint"),
     ("length", "len"),
+    ("strlen", "len"),
     ("size", "len"),
     ("array", "buf"),
     ("vec", "buf"),
     ("buffer", "buf"),
     ("alloc", "buf"),
+    ("push_back", "push"),
+    ("pop_back", "pop"),
+    ("extend", "append"),
+    ("clear_list", "clear"),
     ("map", "dict"),
     ("hashmap", "dict"),
     ("hash_map", "dict"),
@@ -60,15 +67,30 @@ const ALIASES: &[(&str, &str)] = &[
     ("insert", "slot"),
     ("lookup", "find"),
     ("contains", "find"),
+    ("contains_key", "find"),
     ("split", "part"),
     ("field_at", "part"),
+    ("substr", "slice"),
+    ("substring", "slice"),
     ("nth", "get"),
     ("aref", "get"),
     ("at", "get"),
     ("store", "put"),
     ("aset", "put"),
+    ("memcpy", "copy"),
+    ("memset", "map"),
+    ("strcmp", "text_eq"),
+    ("streq", "text_eq"),
+    ("equals", "text_eq"),
+    ("atoi", "parse"),
+    ("parse_int", "parse"),
+    ("parse_float", "parse"),
+    ("to_int", "parse"),
+    ("to_float", "parse"),
     ("loop", "while"),
     ("foreach", "for"),
+    ("range", "for"),
+    ("enumerate", "for"),
     ("define", "let"),
     ("def", "let"),
     ("const", "let"),
@@ -77,6 +99,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("func", "fn"),
     ("function", "fn"),
     ("popcount", "popcnt"),
+    ("sqrtf", "sqrt"),
     ("ret", "return"),
     ("quit", "exit"),
     ("readline", "lines"),
@@ -88,6 +111,10 @@ const ALIASES: &[(&str, &str)] = &[
     ("isize", "i64"),
     ("byte", "u8"),
     ("char", "u8"),
+    ("chr", "u8"),
+    ("ord", "u8"),
+    ("str", "u8"),
+    ("string", "u8"),
     ("float", "f64"),
     ("double", "f64"),
     ("boolean", "bool"),
@@ -161,7 +188,7 @@ fn names<'a>(n: &'a Node<'a>, out: &mut Vec<&'a str>) {
     if let Ok((op, args)) = n.call() {
         let binds = matches!(
             op,
-            "let" | "var" | "buf" | "dict" | "for" | "sum" | "count" | "for_u64"
+            "let" | "var" | "buf" | "list" | "dict" | "for" | "sum" | "count" | "for_u64"
         );
         let id = match (op, args) {
             ("map", [_, _, id, ..]) => Some(id),
@@ -287,13 +314,27 @@ fn repair(
             let start = binding(nodes?, text, e.span.start)? as usize;
             (start, start + 3, "var".into())
         }
-        "E_FN" => {
-            // The span covers the whole call.
-            let head = a + text.find(|c: char| c != '(' && !c.is_whitespace())?;
-            let end = src[head..].find(|c: char| c.is_whitespace() || "();\"".contains(c))?;
-            (head, head + end, similar?.into())
+        "E_FN" | "E_BUFFER" => {
+            // For E_FN the span covers the whole call; for E_BUFFER it is the name.
+            if e.code == "E_BUFFER" {
+                (a, b, similar?.into())
+            } else {
+                let head = a + text.find(|c: char| c != '(' && !c.is_whitespace())?;
+                let end = src[head..].find(|c: char| c.is_whitespace() || "();\"".contains(c))?;
+                (head, head + end, similar?.into())
+            }
         }
         "E_NAME" => (a, b, similar?.into()),
+        "E_TYPE" => {
+            if let Some(rest) = e.message.split(", convert with (").nth(1)
+                && let Some(ty) = rest.split_whitespace().next()
+                && !text.is_empty()
+            {
+                (a, b, format!("({ty} {text})"))
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     })
 }
@@ -318,7 +359,24 @@ fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Va
                 diag["usage"] = json!(text);
             }
         }
-        ("E_FN", Some(nodes), Some(op)) => guess = similar(nodes, e, op),
+        ("E_FN", Some(nodes), Some(op)) => {
+            if matches!(op, "buf" | "list" | "dict") {
+                diag["usage"] = json!(
+                    "declare buffers, lists and dicts as statements: (buf NAME TYPE SIZE), (list NAME TYPE), (dict NAME)"
+                );
+            } else {
+                guess = similar(nodes, e, op);
+            }
+        }
+        ("E_TYPE", Some(_), _) if e.message.starts_with("expected void, found ") => {
+            diag["usage"] = json!(
+                "wrap an ignored value with (let _ EXPR), or omit the dummy else branch of (if cond body)"
+            );
+        }
+        ("E_BUFFER", Some(nodes), _) => {
+            let name = src.get(e.span.start as usize..e.span.end as usize);
+            guess = name.and_then(|name| similar(nodes, e, name));
+        }
         ("E_NAME", Some(nodes), _) if e.message.starts_with("unknown binding") => {
             let name = src.get(e.span.start as usize..e.span.end as usize);
             let outer = |n: &Node| {
@@ -389,4 +447,30 @@ pub fn mismatch(expected: Ty, found: Ty) -> String {
         text.push_str(&format!(", convert with ({expected} VALUE)"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_conversion_fix_and_list_typo() {
+        let src = "(fn f ((x u64)) i64 x)";
+        let nodes = syntax::parse(src).unwrap();
+        let err = program::compile(&nodes, program::Goal::Validate, None, None)
+            .err()
+            .unwrap();
+        let diags = all(&err, src);
+        assert_eq!(diags[0]["fix"]["replacement"].as_str(), Some("(i64 x)"));
+
+        let src2 = "(list items u64) (push itemz 1)";
+        let nodes2 = syntax::parse(src2).unwrap();
+        let err2 = program::compile(&nodes2, program::Goal::Validate, None, None)
+            .err()
+            .unwrap();
+        let diags2 = all(&err2, src2);
+        assert_eq!(diags2[0]["similar"].as_str(), Some("items"));
+
+        assert!(!ALIASES.iter().any(|&(k, _)| k == "match"));
+    }
 }

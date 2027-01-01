@@ -366,6 +366,125 @@ void host_map8(uint8_t *p, uint64_t n, uint64_t key, uint64_t add) {
     else for (uint64_t i = 0; i < n; ++i) p[i] = (add ? p[i] : 0) + key;
 }
 
+static inline void hex_scalar(const uint8_t *src, uint64_t n, uint8_t *dst, uint8_t lo, uint8_t hi) {
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint8_t b = src[i], h = b >> 4, l = b & 15;
+        dst[2 * i] = (uint8_t)(h < 10 ? h + lo : h + hi);
+        dst[2 * i + 1] = (uint8_t)(l < 10 ? l + lo : l + hi);
+    }
+}
+/* Encode each byte as two ASCII characters using two affine ranges over 0..15. */
+void host_hex_encode(const uint8_t *src, uint64_t n, uint8_t *dst, uint64_t offsets) {
+    const uint8_t lo = (uint8_t)offsets, hi = (uint8_t)(offsets >> 8);
+#if defined(__SSE2__) && !defined(LARP_SMALL)
+    if (n >= 16 && n <= (1ULL << 60) &&
+        ((uintptr_t)dst >= (uintptr_t)src + n || (uintptr_t)src >= (uintptr_t)dst + 2 * n)) {
+        typedef char bytes16 __attribute__((vector_size(16)));
+        typedef short words8 __attribute__((vector_size(16)));
+        const bytes16 v0f = (bytes16){0} + 15;
+        const bytes16 v9 = (bytes16){0} + 9;
+        const bytes16 vlo = (bytes16){0} + (char)lo;
+        const bytes16 vdelta = (bytes16){0} + (char)(uint8_t)(hi - lo);
+        uint64_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            bytes16 b;
+            __builtin_memcpy(&b, src + i, 16);
+            bytes16 h = (bytes16)__builtin_ia32_psrlwi128((words8)b, 4) & v0f;
+            bytes16 l = b & v0f;
+            h += vlo + ((h > v9) & vdelta);
+            l += vlo + ((l > v9) & vdelta);
+            bytes16 p0 = __builtin_shufflevector(h, l, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+            bytes16 p1 = __builtin_shufflevector(h, l, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+            __builtin_memcpy(dst + 2 * i, &p0, 16);
+            __builtin_memcpy(dst + 2 * i + 16, &p1, 16);
+        }
+        hex_scalar(src + i, n - i, dst + 2 * i, lo, hi);
+        return;
+    }
+#endif
+    hex_scalar(src, n, dst, lo, hi);
+}
+
+static inline void box3_scalar(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2,
+                               uint8_t *dst, uint64_t n, uint64_t div) {
+    for (uint64_t x = 0; x < n; ++x) {
+        uint32_t s = (uint32_t)r0[x] + r0[x + 1] + r0[x + 2]
+                   + r1[x] + r1[x + 1] + r1[x + 2]
+                   + r2[x] + r2[x + 1] + r2[x + 2];
+        dst[x] = (uint8_t)(s / (uint32_t)div);
+    }
+}
+#if defined(__SSE2__) && !defined(LARP_SMALL)
+static void box3_div9(const uint8_t *__restrict r0, const uint8_t *__restrict r1,
+                      const uint8_t *__restrict r2, uint8_t *__restrict dst, uint64_t n) {
+    typedef unsigned char u8x16 __attribute__((vector_size(16)));
+    typedef unsigned short u16x8 __attribute__((vector_size(16)));
+    typedef short i16x8 __attribute__((vector_size(16)));
+    const u8x16 zero = {0};
+    const i16x8 mult = {7282, 7282, 7282, 7282, 7282, 7282, 7282, 7282};
+    uint64_t x = 0;
+    for (; x + 8 <= n; x += 8) {
+        u8x16 a0 = {0}, a1 = {0}, a2 = {0}, b0 = {0}, b1 = {0}, b2 = {0}, c0 = {0}, c1 = {0}, c2 = {0};
+        __builtin_memcpy(&a0, r0 + x, 8); __builtin_memcpy(&a1, r0 + x + 1, 8); __builtin_memcpy(&a2, r0 + x + 2, 8);
+        __builtin_memcpy(&b0, r1 + x, 8); __builtin_memcpy(&b1, r1 + x + 1, 8); __builtin_memcpy(&b2, r1 + x + 2, 8);
+        __builtin_memcpy(&c0, r2 + x, 8); __builtin_memcpy(&c1, r2 + x + 1, 8); __builtin_memcpy(&c2, r2 + x + 2, 8);
+        #define W16(v) ((u16x8)__builtin_shufflevector((v), zero, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23))
+        u16x8 s = (W16(a0) + W16(a1) + W16(a2)) + (W16(b0) + W16(b1) + W16(b2)) + (W16(c0) + W16(c1) + W16(c2));
+        #undef W16
+        u16x8 q = (u16x8)__builtin_ia32_pmulhuw128((i16x8)s, mult);
+        u8x16 p = __builtin_shufflevector((u8x16)q, zero, 0,2,4,6,8,10,12,14, 16,16,16,16,16,16,16,16);
+        __builtin_memcpy(dst + x, &p, 8);
+    }
+    for (; x < n; ++x) {
+        uint32_t s = (uint32_t)r0[x] + r0[x + 1] + r0[x + 2]
+                   + r1[x] + r1[x + 1] + r1[x + 2]
+                   + r2[x] + r2[x + 1] + r2[x + 2];
+        dst[x] = (uint8_t)((s * 7282u) >> 16);
+    }
+}
+#ifdef L_HOST_AVX2
+L_HOST_AVX2 static void box3_div9_256(const uint8_t *__restrict r0, const uint8_t *__restrict r1,
+                                      const uint8_t *__restrict r2, uint8_t *__restrict dst, uint64_t n) {
+    typedef unsigned char u8x16 __attribute__((vector_size(16)));
+    typedef unsigned short u16x16 __attribute__((vector_size(32)));
+    typedef short i16x16 __attribute__((vector_size(32)));
+    const i16x16 mult = {7282,7282,7282,7282,7282,7282,7282,7282, 7282,7282,7282,7282,7282,7282,7282,7282};
+    uint64_t x = 0;
+    for (; x + 16 <= n; x += 16) {
+        u8x16 a0, a1, a2, b0, b1, b2, c0, c1, c2;
+        __builtin_memcpy(&a0, r0 + x, 16); __builtin_memcpy(&a1, r0 + x + 1, 16); __builtin_memcpy(&a2, r0 + x + 2, 16);
+        __builtin_memcpy(&b0, r1 + x, 16); __builtin_memcpy(&b1, r1 + x + 1, 16); __builtin_memcpy(&b2, r1 + x + 2, 16);
+        __builtin_memcpy(&c0, r2 + x, 16); __builtin_memcpy(&c1, r2 + x + 1, 16); __builtin_memcpy(&c2, r2 + x + 2, 16);
+        #define W32(v) ((u16x16)__builtin_convertvector((v), u16x16))
+        u16x16 s = (W32(a0) + W32(a1) + W32(a2)) + (W32(b0) + W32(b1) + W32(b2)) + (W32(c0) + W32(c1) + W32(c2));
+        #undef W32
+        u16x16 q = (u16x16)__builtin_ia32_pmulhuw256((i16x16)s, mult);
+        u8x16 p = __builtin_convertvector(q, u8x16);
+        __builtin_memcpy(dst + x, &p, 16);
+    }
+    box3_div9(r0 + x, r1 + x, r2 + x, dst + x, n - x);
+}
+#endif
+#endif
+/* 3x3 box sum divided by div over one output row. src points to (y-1, x-1). */
+void host_box3_u8(const uint8_t *src, uint8_t *dst, uint64_t n, uint64_t stride, uint64_t div) {
+    if (!n || !div) return;
+    const uint8_t *r0 = src, *r1 = src + stride, *r2 = src + 2 * stride;
+#if defined(__SSE2__) && !defined(LARP_SMALL)
+    if (div == 9 && n >= 16 && n <= (1ULL << 60) && stride <= (1ULL << 58)) {
+        const uint64_t span = 2 * stride + n + 2;
+        if ((uintptr_t)dst >= (uintptr_t)src + span || (uintptr_t)src >= (uintptr_t)dst + n) {
+#ifdef L_HOST_AVX2
+            if (n >= 32 && avx2()) { box3_div9_256(r0, r1, r2, dst, n); return; }
+#endif
+            box3_div9(r0, r1, r2, dst, n);
+            return;
+        }
+    }
+#endif
+    box3_scalar(r0, r1, r2, dst, n, div);
+}
+
 uint64_t host_bit(const uint8_t *p, uint64_t i) { return l_bit_get(p,i); }
 void host_put_bit(uint8_t *p, uint64_t i, uint64_t v) { l_bit_put(p,i,v!=0); }
 uint64_t host_count_bits(const uint8_t *p, uint64_t n, uint64_t key) {

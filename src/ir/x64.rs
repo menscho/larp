@@ -178,6 +178,7 @@ fn range(ops: &[Op], k: usize) -> Option<(Src, i32, i32, usize, bool)> {
 enum Arm {
     Shift(Src, u8),
     Lea(Src, u8, i32),
+    Add(Src, i32, Ty),
     Copy(Src),
 }
 impl Arm {
@@ -196,6 +197,22 @@ impl Arm {
                     b: Src::K(n @ 1..=63),
                 },
             ] => Some((*d, Self::Shift(*a, *n as u8))),
+            [
+                Op::Bin {
+                    op: Bin::Add | Bin::Sub,
+                    ty,
+                    d,
+                    a,
+                    b,
+                },
+            ] if !ty.float() => {
+                let (x, k) = match (op_is_add(&ops[0]), a, b) {
+                    (true, x, Src::K(k)) | (true, Src::K(k), x) => (*x, *k as i64),
+                    (false, x, Src::K(k)) => (*x, (*k as i64).checked_neg()?),
+                    _ => return None,
+                };
+                Some((*d, Self::Add(x, i32::try_from(k).ok()?, *ty)))
+            }
             [Op::Set { d, s }] => Some((*d, Self::Copy(*s))),
             [_, _] => {
                 let (d, x, scale, off, true) = scaled(ops, single)? else {
@@ -206,6 +223,9 @@ impl Arm {
             _ => None,
         }
     }
+}
+fn op_is_add(op: &Op) -> bool {
+    matches!(op, Op::Bin { op: Bin::Add, .. })
 }
 impl Gen<'_> {
     // A branch around a single increment. Unsigned comparisons can
@@ -248,12 +268,20 @@ impl Gen<'_> {
         true
     }
 
-    fn arm(&mut self, arm: Arm, t: u8) {
+    fn arm(&mut self, arm: Arm, t: u8, truncate: bool) {
         match arm {
             Arm::Copy(x) => self.load(t, self.src(x)),
             Arm::Lea(x, scale, off) => {
                 let x = self.int(x, t);
                 self.a.lea(true, t, Rm::Mem(x, Some((x, scale)), off));
+            }
+            Arm::Add(x, off, ty) => {
+                let (bits, signed) = (ty.bits(), matches!(ty, Ty::I(_)));
+                let x = self.int(x, t);
+                self.a.lea(bits == 64, t, Rm::Mem(x, None, off));
+                if truncate && (bits < 32 || (signed && bits < 64)) {
+                    self.a.extend(t, Rm::Reg(t), bits, signed);
+                }
             }
             Arm::Shift(x, n) => {
                 self.load(t, self.src(x));
@@ -341,6 +369,18 @@ impl Gen<'_> {
         } else {
             (d, end)
         };
+        let byte_store = self.m.regs[d as usize] == Ty::U(8)
+            && matches!(
+                ops.get(end),
+                Some(Op::Store {
+                    ty: Ty::U(8),
+                    base,
+                    i,
+                    v: Src::R(r),
+                }) if *r == d && *base != Src::R(d) && *i != Src::R(d)
+            )
+            && incoming[end] == 0
+            && matches!(uses[self.regs.local[d as usize] as usize], 17 | 33);
         let mut out = RAX;
         let c = if let Some((tmp, x)) = bit {
             if !matches!(left,Arm::Shift(v,1) if v==x)
@@ -351,13 +391,13 @@ impl Gen<'_> {
             {
                 return None;
             }
-            self.arm(right, RDX);
+            self.arm(right, RDX, !byte_store);
             out = self.out(d);
-            self.arm(left, out);
+            self.arm(left, out, !byte_store);
             if op == Bin::Eq { cc::AE } else { cc::B }
         } else {
-            self.arm(left, RAX);
-            self.arm(right, RDX);
+            self.arm(left, RAX, !byte_store);
+            self.arm(right, RDX, !byte_store);
             self.compare(op, ty, a, b)
         };
         self.a.cmov(c ^ u8::from(!when), out, Rm::Reg(RDX));
@@ -2203,5 +2243,50 @@ mod tests {
         ];
         assert_eq!(scaled(&ops, |r| r == 1), Some((2, Src::R(0), 1, 7, true)));
         assert_eq!(scaled(&ops, |_| false), None);
+    }
+
+    #[test]
+    fn branchless_add_arm_for_narrow_and_wide_types() {
+        let add = Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(8),
+            d: 1,
+            a: Src::R(0),
+            b: Src::K(48),
+        };
+        let sub = Op::Bin {
+            op: Bin::Sub,
+            ty: Ty::U(64),
+            d: 1,
+            a: Src::K(0),
+            b: Src::K(4),
+        };
+        assert!(matches!(
+            Arm::parse(&[add], |_| true),
+            Some((1, Arm::Add(Src::R(0), 48, Ty::U(8))))
+        ));
+        assert!(matches!(
+            Arm::parse(&[sub], |_| true),
+            Some((1, Arm::Add(Src::K(0), -4, Ty::U(64))))
+        ));
+    }
+
+    #[test]
+    fn negative_index_displacement() {
+        let sub = Op::Bin {
+            op: Bin::Sub,
+            ty: Ty::U(64),
+            d: 1,
+            a: Src::R(0),
+            b: Src::K(1),
+        };
+        let mut load = Op::Load {
+            ty: Ty::U(32),
+            d: 2,
+            base: Src::R(3),
+            i: Src::R(1),
+        };
+        assert_eq!(displacement(&sub, &mut load, |r| r == 1), Some(-4));
+        assert!(matches!(load, Op::Load { i: Src::R(0), .. }));
     }
 }

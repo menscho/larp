@@ -163,6 +163,27 @@ def test_host():
               (let s (slice c i (- n i)))
               (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
          b"a"*96 + b"\n" + b"a"*33 + b"\xf0\x9f\x90\x88" + b"x"*64 + b"\xff"),
+        ("""(fn digit ((x u8)) u8 (if (< x 10) (+ x '0') (+ x 87)))
+            (buf src u8 256) (buf dst u8 512)
+            (for n (chunks 256)
+              (for i 0 (len n)
+                (let b (get n i))
+                (put dst (* i 2) (digit (>> b 4)))
+                (put dst (+ (* i 2) 1) (digit (& b 15))))
+              (print (sum (slice dst 0 (* (len n) 2)))))""",
+         bytes(range(256)) + bytes(range(17))),
+        ("""(buf image u8 1024) (buf out u8 1024)
+            (for i 0 1024 (put image i (u8 (* i 7))))
+            (for y 1 15
+              (for x 1 63
+                (let p (+ (* y 64) x))
+                (var total 0)
+                (for row 0 3
+                  (let j (+ (- p 64) (* row 64)))
+                  (+= total (+ (u64 (get image (- j 1))) (u64 (get image j)) (u64 (get image (+ j 1))))))
+                (put out p (u8 (/ total 9)))))
+            (print (sum v out (u64 v)))""",
+         b""),
     ]
     for ty in ("u32", "u64", "f32", "f64"):
         cases.append((f"""(buf a {ty} 263)

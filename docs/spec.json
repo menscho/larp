@@ -127,6 +127,10 @@
       "(json_i64 TEXT NODES NODE) -> JsonI64, (json_f64 ...) -> JsonF64, results for is_ok and unwrap",
       "(json_text TEXT NODES NODE U8_LIST) -> bool, appends the decoded text",
       "(json_append U8_LIST TEXT) -> void, appends a text in quotes"
+    ],
+    "std/process": [
+      "(env_get NAME U8_LIST) -> bool, appends the UTF-8 environment variable value",
+      "(process_run CMD U8_LIST) -> i64 exit code or -1. Appends stdout and stderr to the list"
     ]
   },
   "forms": {

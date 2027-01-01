@@ -11,7 +11,7 @@ pub mod build;
 pub mod eval;
 #[cfg(larp_jit)]
 pub mod jit;
-mod native;
+pub(crate) mod native;
 pub mod opt;
 pub mod wasm;
 pub mod x64;
