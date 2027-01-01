@@ -171,8 +171,8 @@ const HEADERS: usize = 512;
 /// A relocated image. Positions are relative to its load address.
 pub struct Image {
     /// Position, contents, size in memory and flags of each part.
-    parts: Vec<(u32, Vec<u8>, u32, u32)>,
-    entry: u32,
+    pub parts: Vec<(u32, Vec<u8>, u32, u32)>,
+    pub entry: u32,
     /// The library, the function and the position of its pointer.
     pub imports: Vec<(&'static str, String, u32)>,
     /// Positions of absolute addresses.

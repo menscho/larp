@@ -1609,6 +1609,7 @@ pub struct Config {
     pub max_output: Option<u64>,
     /// Use the population count instruction.
     pub popcnt: bool,
+    pub linux: bool,
 }
 
 /// None when the program needs more stack than a default thread offers, or
@@ -1756,5 +1757,10 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
         value: 0,
         public: true,
     });
-    link::link(&[object, Object::parse(HOST)?], "start")
+    let (host, entry) = if config.linux {
+        (&include_bytes!("linux.obj")[..], "linux_start")
+    } else {
+        (HOST, "start")
+    };
+    link::link(&[object, Object::parse(host)?], entry)
 }

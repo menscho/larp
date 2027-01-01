@@ -24,7 +24,12 @@ const uint16_t *host_command;
 
 void host_start(uint64_t limit, uint64_t args) {
     l_remaining = limit;
+#ifdef L_LINUX
+    l_argc = (int)*linux_stack;
+    l_argv = (char **)(linux_stack + 1);
+#else
     if (args) l_split_args(host_command ? host_command : GetCommandLineW());
+#endif
 }
 
 void host_write(uint64_t fd, const uint8_t *p, uint64_t n) { l_write((int)fd, p, n); }

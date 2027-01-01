@@ -13,7 +13,7 @@ SOURCE = ROOT / "src/ir/host.c"
 OBJECT = SOURCE.with_suffix(".obj")
 
 
-def compile_host():
+def compile_host(*flags):
     zig = shutil.which("zig")
     if not zig:
         sys.exit("zig is not on PATH")
@@ -25,7 +25,7 @@ def compile_host():
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "x86-64",
          "-tune-cpu", "generic", "-O2", "-vectorize-loops", "-vectorize-slp",
          "-ffunction-sections", "-fdata-sections", "-main-file-name", "host.c",
-         "-x", "c", SOURCE.name, "-o", "-"],
+         *flags, "-x", "c", SOURCE.name, "-o", "-"],
         cwd=SOURCE.parent, capture_output=True)
     if done.returncode:
         sys.exit(done.stderr.decode(errors="replace"))
@@ -34,11 +34,12 @@ def compile_host():
 
 
 if __name__ == "__main__":
-    new = compile_host()
-    if "--check" in sys.argv[1:]:
-        if OBJECT.read_bytes() != new:
-            sys.exit("src/ir/host.obj is out of date, run python tools/host.py")
-        print("ok  host.obj")
-    else:
-        OBJECT.write_bytes(new)
-        print(f"{len(new)} bytes  {OBJECT}")
+    for path, new in [(OBJECT, compile_host()),
+                      (SOURCE.with_name("linux.obj"), compile_host("-DL_LINUX", "-U_WIN32", "-U_WIN64"))]:
+        if "--check" in sys.argv[1:]:
+            if path.read_bytes() != new:
+                sys.exit(f"{path.name} is out of date, run python tools/host.py")
+            print("ok ", path.name)
+        else:
+            path.write_bytes(new)
+            print(f"{len(new)} bytes  {path}")

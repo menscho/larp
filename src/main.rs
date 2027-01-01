@@ -6,6 +6,8 @@ mod diagnose;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod direct;
 mod driver;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod elf;
 mod ir;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod link;

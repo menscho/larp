@@ -114,6 +114,7 @@ pub fn generate(p: &Program, opt: &crate::Options, here: bool) -> Result<crate::
     }
     let config = crate::ir::x64::Config {
         max_output: opt.max_output,
+        linux: opt.target == "linux-x64",
         popcnt: here && std::arch::is_x86_feature_detected!("popcnt"),
     };
     crate::ir::x64::compile(m, &config).ok_or_else(|| no("this much stack".into()))
@@ -309,10 +310,18 @@ pub fn build(
         ));
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let fast = if fast && windows && !direct {
+    let linux = opt.target == "linux-x64" && opt.backend == "auto";
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let fast = if linux || fast && windows && !direct {
         match generate(p, opt, false) {
             Err(e) if opt.backend == "fast" => return Err(e),
-            image => image.ok(),
+            image => image.ok().map(|image| {
+                if linux {
+                    crate::elf::file(image)
+                } else {
+                    image.file(false)
+                }
+            }),
         }
     } else {
         None
@@ -352,7 +361,7 @@ pub fn build(
             let (payload, status) = p.constant.as_ref().unwrap();
             Some(crate::direct::image(payload, *status))
         } else if let Some(image) = fast {
-            Some(image.file(false))
+            Some(image)
         } else if plain && env::var_os("LARP_ZIG").is_none() && env::var_os("ZIG_LIB_DIR").is_none()
         {
             compile(p, Path::new(cc.get_program()), small)
