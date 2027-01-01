@@ -74,8 +74,13 @@ impl Records {
                     Shape::Result(r.stored(t)?)
                 }
             };
-            r.ids.insert(name.into(), Ty::Named(r.items.len() as u16));
+            let t = Ty::Named(r.items.len() as u16);
+            r.ids.insert(name.into(), t);
             r.items.push((name.into(), shape));
+            // Nested types can double with each level.
+            if r.layout(t).0.len() > 1024 {
+                return Err(id.span.err("E_LIMIT", "maximum 1024 scalars in one value"));
+            }
         }
         Ok(nodes.len())
     }

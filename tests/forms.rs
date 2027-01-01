@@ -412,7 +412,7 @@ fn floats_print_the_shortest_exact_text() {
     // The upper half of a computed f32 is not defined and must not show.
     prints(
         "(result R f32) (let r (parse R \"1e10\"))
-         (list a u8) (append a 1 (min (unwrap r) 3)) (append a (max (unwrap r) 3)) (print a)",
+         (list a u8 99) (append a 1 (min (unwrap r) 3)) (append a (max (unwrap r) 3)) (print a)",
         "",
         "1310000000000\n",
     );

@@ -267,7 +267,10 @@ mod tests {
             ("(print (handle_at (handle_open)))", "ok"),
             ("(print (field (handle_open) size))", "ok"),
             ("(buf hs Handle 2) (put hs 0 (handle_open))", "ok"),
-            ("(struct Own (_at u64)) (print (field (new Own 1) _at))", "ok"),
+            (
+                "(struct Own (_at u64)) (print (field (new Own 1) _at))",
+                "ok",
+            ),
             ("(fn _own () u64 1) (print (_own))", "ok"),
             ("(sleep 0)", "E_FN"),
             ("(print (_close (handle_open)))", "E_FN"),
