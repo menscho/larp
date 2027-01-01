@@ -374,7 +374,7 @@ impl Parser<'_> {
                     m.push((Cow::Owned(key), self.value(depth + 1)?));
                 }
                 // The sort is stable. Of equal keys keep the last.
-                m.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::memory::sort_by(&mut m, |a, b| a.0.cmp(&b.0));
                 m.reverse();
                 m.dedup_by(|a, b| a.0 == b.0);
                 m.reverse();

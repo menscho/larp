@@ -290,11 +290,12 @@ impl<'s> Parser<'s> {
 /// statements. Each keeps its place in the source.
 pub fn parse(src: &str) -> Result<Vec<Node<'_>>> {
     let mut nodes = forms(src)?;
-    nodes.sort_by_key(|n| match n.call() {
+    let rank = |n: &Node| match n.call() {
         Ok(("struct" | "enum" | "result", _)) => 0,
         Ok(("fn" | "test", _)) => 1,
         _ => 2,
-    });
+    };
+    crate::memory::sort_by(&mut nodes, |a, b| rank(a).cmp(&rank(b)));
     Ok(nodes)
 }
 

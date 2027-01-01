@@ -244,7 +244,7 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
         }
     }
     // Insertions before the script come ahead of a replacement of it.
-    changes.sort_by_key(|c| (c.0, c.1));
+    crate::memory::sort_by(&mut changes, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let mut out = String::with_capacity(source.len() + 256);
     let mut at = 0;
     for (start, stop, text) in changes {

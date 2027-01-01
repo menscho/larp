@@ -478,7 +478,7 @@ pub fn gentests(forms: &[Node]) -> String {
         }
         // Inputs next to a literal notice shifted limits, and short ones read
         // best. Take one for each path, then new results, then the first.
-        rows.sort_by_key(|r| r.0);
+        crate::memory::sort_by(&mut rows, |a, b| a.0.cmp(&b.0));
         let mut picked: Vec<usize> = Vec::new();
         for (most, rule) in [(4, 0), (6, 1), (8, 2)] {
             for (k, row) in rows.iter().enumerate() {

@@ -157,3 +157,44 @@ impl Hasher for Quick {
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Quick>>;
 pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Quick>>;
+
+/// Sort small lists in place. For larger ones share a single stable
+/// sort and move each (possibly large) value only along its permutation.
+pub fn sort_by<T>(items: &mut [T], cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if items.len() <= 16 {
+        for i in 1..items.len() {
+            let mut j = i;
+            while j > 0 && cmp(&items[j], &items[j - 1]).is_lt() {
+                items.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    #[inline(never)]
+    fn order(n: usize, cmp: &dyn Fn(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..n).collect();
+        indices.sort_by(|&a, &b| cmp(a, b));
+        indices
+    }
+    let mut from = order(items.len(), &|a, b| cmp(&items[a], &items[b]));
+    for i in 0..items.len() {
+        let mut j = i;
+        while from[j] != i {
+            let next = std::mem::replace(&mut from[j], j);
+            items.swap(j, next);
+            j = next;
+        }
+        from[j] = j;
+    }
+}
+
+#[test]
+fn stable_order() {
+    for n in [0, 1, 16, 17, 257] {
+        let mut pairs: Vec<_> = (0..n).map(|i| (i * 13 % 9, i)).collect();
+        sort_by(&mut pairs, |a, b| a.0.cmp(&b.0));
+        assert!(pairs.is_sorted());
+        assert_eq!(pairs.len(), n);
+    }
+}
