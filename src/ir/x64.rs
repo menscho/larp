@@ -272,6 +272,114 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+// A private zeroed array of flags can use one bit per element. Restrict
+// this to a single allocation with no escaping address or byte observers.
+fn bit_array(ops: &[Op], bytes: u32) -> Option<Src> {
+    if bytes < 4096 || !bytes.is_multiple_of(64) {
+        return None;
+    }
+    let [
+        Op::Addr {
+            d,
+            at: 0,
+            data: false,
+        },
+        rest @ ..,
+    ] = ops
+    else {
+        return None;
+    };
+    let p = Src::R(*d);
+    for op in rest {
+        let mut uses = 0;
+        reads(op, |r| uses += usize::from(r == *d));
+        writes(op, |r| {
+            if r == *d {
+                uses += 2
+            }
+        });
+        match op {
+            Op::Call { .. }
+            | Op::Host {
+                h: Host::Sys(_), ..
+            }
+            | Op::Addr { data: false, .. } => return None,
+            Op::Load {
+                ty: Ty::Bool, base, ..
+            }
+            | Op::Store {
+                ty: Ty::Bool,
+                base,
+                v: Src::K(1),
+                ..
+            } if *base == p && uses == 1 => {}
+            Op::Host {
+                h: Host::Zero,
+                args,
+                ..
+            } if matches!(&**args,[a,Src::K(n)] if *a==p && n.is_multiple_of(64)) && uses == 1 => {}
+            Op::Host {
+                h: Host::Count8,
+                args,
+                d: results,
+            } if results.len() == 1
+                && matches!(&**args,[a,Src::K(n),Src::K(0|1)] if *a==p && *n>0 && n.is_multiple_of(64))
+                && uses == 1 => {}
+            _ if uses == 0 => {}
+            _ => return None,
+        }
+    }
+    Some(p)
+}
+
+// If a set bit goes straight to the next iteration, look for the
+// next clear bit in the same word. A full word skips to its last bit.
+fn scan_flags(ops: &[Op], k: usize, i: Src, limit: u32) -> Option<usize> {
+    let Op::Load { d, .. } = ops[k] else {
+        return None;
+    };
+    let Op::Branch {
+        op: Bin::Ne,
+        ty: Ty::Bool,
+        a: Src::R(x),
+        b: Src::K(0),
+        when: true,
+        to,
+    } = ops[k + 1]
+    else {
+        return None;
+    };
+    let end = to as usize;
+    let [
+        Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d: r,
+            a,
+            b: Src::K(1),
+        },
+        Op::Branch {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: y,
+            b: Src::K(n),
+            when: true,
+            to: back,
+        },
+        ..,
+    ] = &ops[end..]
+    else {
+        return None;
+    };
+    (x == d
+        && i == Src::R(*r)
+        && *a == i
+        && *y == i
+        && *n == u64::from(limit)
+        && *back as usize == k)
+        .then_some(end)
+}
+
 fn indexed_after(add: &Op, ops: &[Op]) -> bool {
     let Op::Bin { d, .. } = add else { return false };
     let op = match ops {
@@ -1256,32 +1364,124 @@ impl Gen<'_> {
                 self.a
                     .alu_imm(true, Alu::Add, Rm::Reg(RAX), i32::from(bits) - 1);
             }
-            _ if self.popcnt => self.a.popcnt(RAX, Rm::Reg(RDX)),
-            _ => {
-                // Add neighboring fields of 1, 2 and 4 bits, then all bytes.
-                let mask = |g: &mut Self, r: u8, m: u64| {
-                    g.a.imm(RCX, m);
-                    g.a.alu(true, Alu::And, r, Rm::Reg(RCX));
-                };
-                self.a.load(RAX, Rm::Reg(RDX));
-                self.a.shift(true, Shift::Shr, RAX, Some(1));
-                mask(self, RAX, 0x5555_5555_5555_5555);
-                self.a.alu(true, Alu::Sub, RDX, Rm::Reg(RAX));
-                self.a.load(RAX, Rm::Reg(RDX));
-                self.a.shift(true, Shift::Shr, RDX, Some(2));
-                mask(self, RAX, 0x3333_3333_3333_3333);
-                mask(self, RDX, 0x3333_3333_3333_3333);
-                self.a.alu(true, Alu::Add, RDX, Rm::Reg(RAX));
-                self.a.load(RAX, Rm::Reg(RDX));
-                self.a.shift(true, Shift::Shr, RAX, Some(4));
-                self.a.alu(true, Alu::Add, RAX, Rm::Reg(RDX));
-                mask(self, RAX, 0x0f0f_0f0f_0f0f_0f0f);
-                self.a.imm(RCX, 0x0101_0101_0101_0101);
-                self.a.imul(true, RAX, Rm::Reg(RCX));
-                self.a.shift(true, Shift::Shr, RAX, Some(56));
-            }
+            _ => self.count_bits(),
         }
         self.done(d, RAX);
+    }
+    fn count_bits(&mut self) {
+        if self.popcnt {
+            self.a.popcnt(RAX, Rm::Reg(RDX));
+        } else {
+            // Add neighboring fields of 1, 2 and 4 bits, then all bytes.
+            let mask = |g: &mut Self, r: u8, m: u64| {
+                g.a.imm(RCX, m);
+                g.a.alu(true, Alu::And, r, Rm::Reg(RCX));
+            };
+            self.a.load(RAX, Rm::Reg(RDX));
+            self.a.shift(true, Shift::Shr, RAX, Some(1));
+            mask(self, RAX, 0x5555_5555_5555_5555);
+            self.a.alu(true, Alu::Sub, RDX, Rm::Reg(RAX));
+            self.a.load(RAX, Rm::Reg(RDX));
+            self.a.shift(true, Shift::Shr, RDX, Some(2));
+            mask(self, RAX, 0x3333_3333_3333_3333);
+            mask(self, RDX, 0x3333_3333_3333_3333);
+            self.a.alu(true, Alu::Add, RDX, Rm::Reg(RAX));
+            self.a.load(RAX, Rm::Reg(RDX));
+            self.a.shift(true, Shift::Shr, RAX, Some(4));
+            self.a.alu(true, Alu::Add, RAX, Rm::Reg(RDX));
+            mask(self, RAX, 0x0f0f_0f0f_0f0f_0f0f);
+            self.a.imm(RCX, 0x0101_0101_0101_0101);
+            self.a.imul(true, RAX, Rm::Reg(RCX));
+            self.a.shift(true, Shift::Shr, RAX, Some(56));
+        }
+    }
+
+    fn flag_word(&mut self, base: Src, i: Src) -> Rm {
+        let b = self.int(base, RDX);
+        self.load(RCX, self.src(i));
+        self.a.load(RAX, Rm::Reg(RCX));
+        self.a.shift(true, Shift::Shr, RAX, Some(6));
+        Rm::Mem(b, Some((RAX, 3)), 0)
+    }
+
+    fn set_bit(&mut self, base: Src, i: Src) {
+        let mem = self.flag_word(base, i);
+        // RDX can hold a spilled base. Use the memory bit instruction there.
+        if !matches!(self.src(base), Loc::R(_)) {
+            self.a.bit_set(Rm::Mem(RDX, None, 0), RCX);
+        } else {
+            self.a.imm(RDX, 1);
+            self.a.shift(true, Shift::Shl, RDX, None);
+            self.a.alu_to(Alu::Or, mem, RDX);
+        }
+    }
+
+    // For stride s <= 64 the pattern repeats every s words. Fill
+    // the partial first word once, then reuse each mask to the end.
+    fn mark_bits(&mut self, base: u8, i: u8, step: u8, limit: i32) -> [usize; 3] {
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(step), 64);
+        let big = self.a.branch(cc::A);
+        self.a.test(step, step);
+        let zero = self.a.branch(cc::E);
+        let mask = |a: &mut Asm, end: u8| {
+            a.load(end, Rm::Reg(i));
+            a.alu_imm(true, Alu::Or, Rm::Reg(end), 63);
+            a.imm(RAX, 0);
+            let start = a.code.len();
+            a.bit_set(Rm::Reg(RAX), i);
+            a.alu(true, Alu::Add, i, Rm::Reg(step));
+            a.alu(true, Alu::Cmp, i, Rm::Reg(end));
+            a.back(cc::BE, start);
+            a.shift(true, Shift::Shr, end, Some(6));
+        };
+        mask(&mut self.a, RDX);
+        self.a
+            .alu_to(Alu::Or, Rm::Mem(base, Some((RDX, 3)), 0), RAX);
+        self.a.lea(true, RDX, Rm::Mem(RDX, Some((step, 0)), 1));
+        self.a.shift(true, Shift::Shl, RDX, Some(6));
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(i), limit);
+        let done = self.a.branch(cc::AE);
+        let outer = self.a.code.len();
+        mask(&mut self.a, RCX);
+        let inner = self.a.code.len();
+        self.a
+            .alu_to(Alu::Or, Rm::Mem(base, Some((RCX, 3)), 0), RAX);
+        self.a.alu(true, Alu::Add, RCX, Rm::Reg(step));
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(RCX), limit / 64);
+        self.a.back(cc::B, inner);
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(i), limit);
+        let tail = self.a.branch(cc::AE);
+        self.a.alu(true, Alu::Cmp, i, Rm::Reg(RDX));
+        self.a.back(cc::B, outer);
+        let end = self.a.jump();
+        self.a.here(zero);
+        self.a.here(big);
+        [done, tail, end]
+    }
+
+    fn count_flags(&mut self, args: &[Src], d: Reg) {
+        let [base, Src::K(n), Src::K(value)] = args else {
+            unreachable!()
+        };
+        // The original host call already reserves volatile registers.
+        self.load(10, self.src(*base));
+        self.a.imm(8, 0);
+        self.a.imm(9, 0);
+        let top = self.a.code.len();
+        self.a.load(RDX, Rm::Mem(10, Some((8, 0)), 0));
+        self.count_bits();
+        self.a.alu(true, Alu::Add, 9, Rm::Reg(RAX));
+        self.a.alu_imm(true, Alu::Add, Rm::Reg(8), 8);
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(8), (*n / 8) as i32);
+        let back = self.a.branch(cc::B);
+        self.a.point(back, top);
+        if *value == 0 {
+            self.a.imm(RAX, *n);
+            self.a.alu(true, Alu::Sub, RAX, Rm::Reg(9));
+            self.done(d, RAX);
+        } else {
+            self.done(d, 9);
+        }
     }
 
     fn cast(&mut self, from: Ty, to: Ty, d: Reg, a: Src) {
@@ -1627,9 +1827,15 @@ impl Gen<'_> {
                 }
             }
         }
+        let packed = if index == self.m.entry as usize && f.params.is_empty() && !self.threaded {
+            bit_array(&ops, self.m.storage)
+        } else {
+            None
+        };
         let mut offsets = vec![0; n];
         for k in 1..n {
-            if !heads[k] && matches!(ops[k], Op::Load { .. } | Op::Store { .. }) {
+            if packed.is_none() && !heads[k] && matches!(ops[k], Op::Load { .. } | Op::Store { .. })
+            {
                 let (prior, rest) = ops.split_at_mut(k);
                 offsets[k] = displacement(&prior[k - 1], &mut rest[0], |r| uses[local(r)] == 17)
                     .unwrap_or(0);
@@ -2102,6 +2308,97 @@ impl Gen<'_> {
             }
 
             let single = |r: Reg| uses[self.local[r as usize] as usize] == 17;
+            if let Op::Load {
+                ty: Ty::Bool,
+                d,
+                i,
+                base,
+            } = ops[k]
+                && packed == Some(base)
+            {
+                let once = single(d);
+                let mem = self.flag_word(base, i);
+                self.a.load(RAX, mem);
+                if !heads[k + 1]
+                    && once
+                    && let Loc::R(r) = self.src(i)
+                    && let Some(end) = scan_flags(&ops, k, i, self.m.storage)
+                {
+                    self.a.unary(true, 2, Rm::Reg(RAX));
+                    self.a.shift(true, Shift::Shr, RAX, None);
+                    self.a.scan(0xbc, RAX, Rm::Reg(RAX));
+                    let hit = self.a.branch(cc::NE);
+                    self.a.alu_imm(true, Alu::Or, Rm::Reg(r), 63);
+                    jumps.push((self.a.jump(), end));
+                    self.a.here(hit);
+                    self.a.alu(true, Alu::Add, r, Rm::Reg(RAX));
+                    skip = k + 2;
+                } else {
+                    self.a.shift(true, Shift::Shr, RAX, None);
+                    self.a.alu_imm(false, Alu::And, Rm::Reg(RAX), 1);
+                    self.done(d, RAX);
+                }
+                continue;
+            }
+            if let Op::Store {
+                ty: Ty::Bool,
+                base,
+                i,
+                ..
+            } = ops[k]
+                && packed == Some(base)
+            {
+                let test = k
+                    + 2
+                    + usize::from(matches!(ops.get(k+2),Some(Op::Set{d,s:Src::R(r)}) if d==r));
+                // Only the flags are observable after this straight loop.
+                if incoming[k] == 1
+                    && loops[k]
+                    && test + 1 < n
+                    && !heads[k + 1..=test].contains(&true)
+                    && let Op::Bin {
+                        op: Bin::Add,
+                        ty: Ty::U(64),
+                        d,
+                        a,
+                        b,
+                    } = ops[k + 1]
+                    && a == i
+                    && i == Src::R(d)
+                    && b != i
+                    && let Op::Branch {
+                        op: Bin::Lt,
+                        ty: Ty::U(64),
+                        a,
+                        b: Src::K(limit),
+                        when: true,
+                        to,
+                    } = ops[test]
+                    && a == i
+                    && to as usize == k
+                    && limit == u64::from(self.m.storage)
+                    && !has(
+                        &live[block[test + 1] * words..],
+                        self.local[d as usize] as usize,
+                    )
+                    && let (Loc::R(ptr), Loc::R(idx), Loc::R(step)) =
+                        (self.src(base), self.src(i), self.src(b))
+                {
+                    let exits = self.mark_bits(ptr, idx, step, limit as i32);
+                    let top = self.a.code.len();
+                    self.set_bit(base, i);
+                    self.a.alu(true, Alu::Add, idx, Rm::Reg(step));
+                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(idx), limit as i32);
+                    self.a.back(cc::B, top);
+                    for at in exits {
+                        self.a.here(at);
+                    }
+                    skip = test + 1;
+                    continue;
+                }
+                self.set_bit(base, i);
+                continue;
+            }
             // BSF already sets ZF exactly when ctz(x) reaches the width.
             if !heads[k + 1]
                 && let Op::Un {
@@ -2445,6 +2742,21 @@ impl Gen<'_> {
                         .collect();
                     self.copy(&moves);
                 }
+                Op::Host {
+                    h: Host::Zero,
+                    args,
+                    d,
+                } if packed == args.first().copied() && packed.is_some() => {
+                    let Src::K(n) = args[1] else { unreachable!() };
+                    self.host(Host::Zero, &[args[0], Src::K(n / 8)], d);
+                }
+                Op::Host {
+                    h: Host::Count8,
+                    args,
+                    d,
+                } if packed == args.first().copied() && packed.is_some() => {
+                    self.count_flags(args, d[0]);
+                }
                 Op::Host { h, args, d } => self.host(*h, args, d),
                 Op::Ret { v } => {
                     let moves: Vec<_> = rets
@@ -2681,6 +2993,135 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_strides_and_counts_cross_word_boundaries() {
+        use Src::{K, R};
+        let u = Ty::U(64);
+        let ops = vec![
+            Op::Addr {
+                d: 0,
+                at: 0,
+                data: false,
+            },
+            Op::Set { d: 1, s: K(1) },
+            Op::Host {
+                h: Host::Zero,
+                args: Box::new([R(0), K(8192)]),
+                d: Box::new([]),
+            },
+            Op::Bin {
+                op: Bin::Mul,
+                ty: u,
+                d: 2,
+                a: R(1),
+                b: R(1),
+            },
+            Op::Store {
+                ty: Ty::Bool,
+                base: R(0),
+                i: R(2),
+                v: K(1),
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: u,
+                d: 2,
+                a: R(2),
+                b: R(1),
+            },
+            Op::Branch {
+                op: Bin::Lt,
+                ty: u,
+                a: R(2),
+                b: K(8192),
+                when: true,
+                to: 4,
+            },
+            Op::Host {
+                h: Host::Count8,
+                args: Box::new([R(0), K(8192), K(1)]),
+                d: Box::new([3]),
+            },
+            Op::Host {
+                h: Host::PutU,
+                args: Box::new([K(1), R(3), K(1)]),
+                d: Box::new([]),
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: u,
+                d: 1,
+                a: R(1),
+                b: K(1),
+            },
+            Op::Branch {
+                op: Bin::Lt,
+                ty: u,
+                a: R(1),
+                b: K(91),
+                when: true,
+                to: 2,
+            },
+            Op::Ret {
+                v: Box::new([K(0)]),
+            },
+        ];
+        let f = Func {
+            ops,
+            returns: vec![u],
+            ..Func::default()
+        };
+        let m = Module {
+            funcs: vec![f],
+            storage: 8192,
+            regs: vec![u; 4],
+            ..Module::default()
+        };
+        let config = Config {
+            popcnt: false,
+            linux: false,
+            max_output: None,
+        };
+        let file = compile(&m, &config).unwrap().file(false);
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let exe = dir.path().join("strides.exe");
+        std::fs::write(&exe, file).unwrap();
+        let run = std::process::Command::new(exe).output().unwrap();
+        assert!(run.status.success());
+        let want: String = (1..91)
+            .map(|s: usize| format!("{}\n", (8192 - s * s).div_ceil(s)))
+            .collect();
+        assert_eq!(run.stdout, want.as_bytes());
+    }
+
+    #[test]
+    fn only_pack_unobserved_flag_storage() {
+        let mut ops = vec![
+            Op::Addr {
+                d: 0,
+                at: 0,
+                data: false,
+            },
+            Op::Store {
+                ty: Ty::Bool,
+                base: Src::R(0),
+                i: Src::K(63),
+                v: Src::K(1),
+            },
+        ];
+        assert_eq!(bit_array(&ops, 4096), Some(Src::R(0)));
+        assert_eq!(bit_array(&ops, 4097), None);
+        ops.push(Op::Set { d: 1, s: Src::R(0) });
+        assert_eq!(bit_array(&ops, 4096), None);
+        ops.pop();
+        ops.push(Op::Host {
+            h: Host::Write,
+            args: Box::new([Src::K(1), Src::R(0), Src::K(4096)]),
+            d: Box::new([]),
+        });
+        assert_eq!(bit_array(&ops, 4096), None);
+    }
     #[test]
     fn join_renames_the_back_edge_only_before_a_label() {
         let next = Op::Bin {

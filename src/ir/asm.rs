@@ -253,6 +253,9 @@ impl Asm {
             None => self.op(wide, &[0xd3], op as u8, Rm::Reg(d)),
         }
     }
+    pub fn bit_set(&mut self, mem: Rm, index: u8) {
+        self.op(true, &[0x0f, 0xab], index, mem);
+    }
     /// Bit scan: 0xbc forward, 0xbd reverse. A zero operand sets the zero flag.
     pub fn scan(&mut self, op: u8, d: u8, s: Rm) {
         self.op(true, &[0x0f, op], d, s);
@@ -323,6 +326,12 @@ impl Asm {
         self.code.push(0xe9);
         self.u32(0);
         self.code.len() - 4
+    }
+    pub fn back(&mut self, c: u8, to: usize) {
+        if !self.short_branch(c, to) {
+            let at = self.branch(c);
+            self.point(at, to);
+        }
     }
     pub fn short_branch(&mut self, c: u8, to: usize) -> bool {
         if let Ok(delta) = i8::try_from(to as i64 - self.code.len() as i64 - 2) {
