@@ -9,6 +9,7 @@ mod expand;
 mod ir;
 mod json;
 mod link;
+mod lsp;
 mod macho;
 mod memory;
 mod modules;
@@ -45,6 +46,7 @@ const HELP: &str = concat!(
   larp diff OLD NEW [--json]            compare pure functions on sample inputs
   larp spec                             machine-readable language contract
   larp serve                            JSON Lines checks on stdin and stdout
+  larp lsp                              Language Server Protocol over stdio
   larp check FILE [--json]              validate types, effects and buffers
   larp compact FILE                     print canonical compact source
   larp build FILE [-o EXE] [--json]     build a native executable
@@ -192,6 +194,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             | "diff"
             | "spec"
             | "serve"
+            | "lsp"
             | "check"
             | "build"
             | "run"
@@ -207,7 +210,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
         }
         std::mem::swap(&mut opt.file, &mut opt.other);
     }
-    let takes_file = !matches!(opt.cmd.as_str(), "spec" | "serve");
+    let takes_file = !matches!(opt.cmd.as_str(), "spec" | "serve" | "lsp");
     if takes_file && opt.file.is_empty() && !matches!(opt.cmd.as_str(), "doc" | "recipes") {
         return Err(invalid("missing FILE"));
     }
@@ -565,6 +568,7 @@ fn recipes(name: &str) -> Result<String> {
 fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Result<i32> {
     match opt.cmd.as_str() {
         "serve" => return agent::serve(),
+        "lsp" => return lsp::serve(),
         "doc" if opt.file.is_empty() => {
             print!("{}", include_str!("../docs/card.md"));
             return Ok(0);

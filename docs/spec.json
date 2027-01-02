@@ -418,6 +418,7 @@
     "larp recipes [NAME]",
     "larp spec",
     "larp serve",
+    "larp lsp",
     "larp compact FILE",
     "larp optimize FILE [--json]",
     "larp gentests FILE [--json]",

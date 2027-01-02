@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Output, Stdio};
 
 fn invoke(args: &[&str], input: &[u8]) -> Output {
@@ -37,6 +37,32 @@ fn reject(src: &str, code: &str) {
 }
 fn run(src: &str) -> Output {
     invoke(&["run", "-"], src.as_bytes())
+}
+
+fn frame(v: &Value) -> Vec<u8> {
+    let text = v.to_string();
+    format!("Content-Length: {}\r\n\r\n{text}", text.len()).into_bytes()
+}
+fn send_frame(w: &mut impl Write, v: &Value) {
+    w.write_all(&frame(v)).unwrap();
+    w.flush().unwrap();
+}
+fn read_frame(r: &mut impl BufRead) -> Value {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        assert!(r.read_line(&mut line).unwrap() > 0);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.strip_prefix("Content-Length: ") {
+            len = Some(n.trim().parse().unwrap());
+        }
+    }
+    let mut body = vec![0; len.expect("Content-Length")];
+    r.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 #[test]
@@ -1652,4 +1678,250 @@ fn doc_unknown_topic_suggests_the_nearest_entry() {
     assert!(String::from_utf8_lossy(&known.stdout).contains("print"));
     let far = invoke(&["doc", "zzzzzz"], b"");
     assert_eq!(far.status.code(), Some(1));
+}
+
+#[test]
+fn lsp_publishes_diagnostics_and_answers_requests() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let uri = "file:///bad.larp";
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {"textDocument": {}}}
+        }),
+    );
+    let init = read_frame(&mut output);
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "larp");
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(init["result"]["capabilities"]["textDocumentSync"], 1);
+    assert_eq!(init["result"]["capabilities"]["hoverProvider"], true);
+    assert!(init["result"]["capabilities"]["completionProvider"].is_object());
+    assert_eq!(init["result"]["capabilities"]["definitionProvider"], true);
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+    );
+    let bad = "(fn f () u64\n  missing)\n";
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": uri, "languageId": "larp", "version": 1, "text": bad
+            }}
+        }),
+    );
+    let diag = read_frame(&mut output);
+    assert_eq!(diag["method"], "textDocument/publishDiagnostics");
+    assert_eq!(diag["params"]["uri"], uri);
+    assert_eq!(diag["params"]["version"], 1);
+    let first = &diag["params"]["diagnostics"][0];
+    assert_eq!(first["code"], "E_NAME");
+    assert_eq!(first["severity"], 1);
+    assert_eq!(first["source"], "larp");
+    assert_eq!(first["range"]["start"]["line"], 1);
+    assert_eq!(first["range"]["start"]["character"], 2);
+    assert_eq!(first["range"]["end"]["line"], 1);
+    assert_eq!(first["range"]["end"]["character"], 9);
+    assert!(first["message"].as_str().unwrap().contains("missing"));
+    // Full sync replaces the text and clears the diagnostics.
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{"text": "(fn f () u64\n  1)\n"}]
+            }
+        }),
+    );
+    let cleared = read_frame(&mut output);
+    assert_eq!(cleared["method"], "textDocument/publishDiagnostics");
+    assert_eq!(cleared["params"]["version"], 2);
+    assert_eq!(cleared["params"]["diagnostics"], serde_json::json!([]));
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "$/unknown", "params": {}}),
+    );
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "larp/unknown", "params": {}}),
+    );
+    let err = read_frame(&mut output);
+    assert_eq!(err["id"], 2);
+    assert_eq!(err["error"]["code"], -32601);
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didClose",
+            "params": {"textDocument": {"uri": uri}}}),
+    );
+    let closed = read_frame(&mut output);
+    assert_eq!(closed["method"], "textDocument/publishDiagnostics");
+    assert_eq!(closed["params"]["uri"], uri);
+    assert_eq!(closed["params"]["diagnostics"], serde_json::json!([]));
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null}),
+    );
+    let done = read_frame(&mut output);
+    assert_eq!(done["id"], 3);
+    assert!(done["result"].is_null());
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn lsp_hovers_completes_and_finds_definitions() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let uri = "file:///ok.larp";
+    let src = "(fn helper ((x u64)) u64 (+ x 1))\n(print (helper 1))\n";
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"capabilities": {}}
+        }),
+    );
+    assert_eq!(read_frame(&mut output)["id"], 1);
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": uri, "languageId": "larp", "version": 1, "text": src
+            }}
+        }),
+    );
+    let diag = read_frame(&mut output);
+    assert_eq!(diag["params"]["diagnostics"], serde_json::json!([]));
+    // Hover over the definition and over a built-in form.
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 4}}
+        }),
+    );
+    let hover = read_frame(&mut output);
+    assert_eq!(hover["id"], 2);
+    assert_eq!(hover["result"]["contents"]["kind"], "markdown");
+    let text = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(text.contains("helper") && text.contains("u64"), "{text}");
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 1}}
+        }),
+    );
+    let hover = read_frame(&mut output);
+    let text = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(text.contains("print"), "{text}");
+    // Completion includes forms, modules and the document's own definition.
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 1}}
+        }),
+    );
+    let items = read_frame(&mut output)["result"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let find = |name: &str| {
+        items
+            .iter()
+            .find(|item| item["label"] == name)
+            .unwrap_or_else(|| panic!("missing completion {name}"))
+    };
+    assert_eq!(find("print")["kind"], 14);
+    assert_eq!(find("helper")["kind"], 3);
+    assert_eq!(find("std/json")["kind"], 14);
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/completion",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}}
+        }),
+    );
+    let filtered = read_frame(&mut output)["result"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(filtered.iter().any(|item| item["label"] == "helper"));
+    assert!(!filtered.iter().any(|item| item["label"] == "print"));
+    // Definition of the call points at the top-level form.
+    send_frame(
+        &mut input,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/definition",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 9}}
+        }),
+    );
+    let location = read_frame(&mut output);
+    assert_eq!(location["result"]["uri"], uri);
+    assert_eq!(location["result"]["range"]["start"]["line"], 0);
+    assert_eq!(location["result"]["range"]["start"]["character"], 0);
+    assert_eq!(location["result"]["range"]["end"]["line"], 0);
+    assert_eq!(
+        location["result"]["range"]["end"]["character"],
+        src.lines().next().unwrap().len()
+    );
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null}),
+    );
+    assert_eq!(read_frame(&mut output)["id"], 7);
+    send_frame(
+        &mut input,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn lsp_exits_cleanly_on_malformed_framing() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_larp"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Content-Length: nope\r\n\r\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
 }

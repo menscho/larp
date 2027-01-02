@@ -99,6 +99,8 @@ Files and directories use `fs` and bounded UTF-8 paths converted to at most 1,02
 
 ## Editing with an agent
 
+`larp lsp` speaks the Language Server Protocol over stdio. It keeps one text per URI with full sync, publishes compiler diagnostics on open, change and save, and answers hover, completion and go-to-definition requests.
+
 `larp serve` holds one document and answers one JSON line per request.
 
 ```json
