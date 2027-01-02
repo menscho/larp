@@ -885,15 +885,14 @@ impl<'a> Machine<'a> {
                 let bytes = self.memory.bytes(a[0], a[1] as usize);
                 work = a[1] / 16;
                 r[0] = if h == Host::Count8 {
-                    bytes.iter().filter(|b| **b == a[2] as u8).count() as u64
+                    count_eq(bytes, a[2] as u8)
                 } else {
                     memchr::memchr(a[2] as u8, bytes).map_or(a[1], |i| i as u64)
                 };
             }
             Host::Sum8 => {
                 work = a[1] / 16;
-                let bytes = self.memory.bytes(a[0], a[1] as usize);
-                r[0] = bytes.iter().map(|b| u64::from(*b)).sum();
+                r[0] = sum_bytes(self.memory.bytes(a[0], a[1] as usize));
             }
             Host::Zero => {
                 work = a[1] / 16;
@@ -923,14 +922,37 @@ impl<'a> Machine<'a> {
                 self.memory.put(a[0], first.as_flattened());
                 self.memory.space(a[0] + 32, 64).fill(0);
             }
-            Host::Show(_) | Host::ShowFixed => {
-                let text = match h {
-                    Host::Show(Ty::I(_)) => (a[1] as i64).to_string(),
-                    Host::Show(Ty::Bool) => (a[1] != 0).to_string(),
-                    Host::Show(ty) if ty.float() => show_float(ty, a[1]),
-                    Host::Show(_) => a[1].to_string(),
-                    _ => show_fixed(f64::from_bits(a[1]), a[2] as usize),
+            Host::Show(Ty::Bool) => {
+                let word: &[u8] = if a[1] != 0 { b"true" } else { b"false" };
+                self.memory.put(a[0], word);
+                (work, r[0]) = (2, word.len() as u64);
+            }
+            Host::Show(Ty::I(_)) => {
+                let mut b = [0u8; 21];
+                let v = a[1] as i64;
+                let (from, len) = if v < 0 {
+                    let (i, n) = digits(v.unsigned_abs(), &mut b);
+                    b[i - 1] = b'-';
+                    (i - 1, n + 1)
+                } else {
+                    digits(v as u64, &mut b)
                 };
+                self.memory.put(a[0], &b[from..from + len]);
+                (work, r[0]) = (2, len as u64);
+            }
+            Host::Show(ty) if ty.float() => {
+                let text = show_float(ty, a[1]);
+                self.memory.put(a[0], text.as_bytes());
+                (work, r[0]) = (2, text.len() as u64);
+            }
+            Host::Show(_) => {
+                let mut b = [0u8; 21];
+                let (from, len) = digits(a[1], &mut b);
+                self.memory.put(a[0], &b[from..from + len]);
+                (work, r[0]) = (2, len as u64);
+            }
+            Host::ShowFixed => {
+                let text = show_fixed(f64::from_bits(a[1]), a[2] as usize);
                 self.memory.put(a[0], text.as_bytes());
                 (work, r[0]) = (2, text.len() as u64);
             }
@@ -953,14 +975,16 @@ impl<'a> Machine<'a> {
                     .map_or(u64::MAX, |s| s.chars().count() as u64);
             }
             Host::Hex => {
-                let mut text = String::new();
-                let n = a[1].min(self.limits.output as u64);
-                for b in self.memory.bytes(a[0], n as usize) {
-                    text.push_str(&format!("{b:02x}"));
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let n = a[1].min(self.limits.output as u64) as usize;
+                let mut text = Vec::with_capacity(2 * n + 1);
+                for &b in self.memory.bytes(a[0], n) {
+                    text.push(HEX[usize::from(b >> 4)]);
+                    text.push(HEX[usize::from(b & 15)]);
                 }
-                text.push('\n');
+                text.push(b'\n');
                 work = a[1];
-                self.put(1, text.as_bytes());
+                self.put(1, &text);
             }
             Host::Sys(_) | Host::Native(_) => unreachable!(),
             Host::Flush | Host::Parts(_) => {}
@@ -986,11 +1010,19 @@ impl<'a> Machine<'a> {
         if len == 0 {
             return true;
         }
-        if ty == Ty::U(32) && at < HIGH {
-            return self.sort_fixed_u32(at, len);
+        if matches!(ty, Ty::U(32) | Ty::I(32)) && at < HIGH {
+            return if ty == Ty::I(32) {
+                self.sort_fixed_u32::<true>(at, len)
+            } else {
+                self.sort_fixed_u32::<false>(at, len)
+            };
         }
-        if ty == Ty::U(64) && at < HIGH {
-            return self.sort_fixed_u64(at, len);
+        if matches!(ty, Ty::U(64) | Ty::I(64)) && at < HIGH {
+            return if ty == Ty::I(64) {
+                self.sort_fixed_u64::<true>(at, len)
+            } else {
+                self.sort_fixed_u64::<false>(at, len)
+            };
         }
         let sign = if n <= 4 { 1u32 << (n * 8 - 1) } else { 0 };
         if at >= HIGH {
@@ -1062,11 +1094,12 @@ impl<'a> Machine<'a> {
         true
     }
 
-    /// Sort `u32` elements in place without copying them out of fixed memory.
-    fn sort_fixed_u32(&mut self, at: u64, len: usize) -> bool {
+    /// Sort 32-bit elements in place without copying them out of fixed memory.
+    fn sort_fixed_u32<const S: bool>(&mut self, at: u64, len: usize) -> bool {
         if len < 2 {
             return true;
         }
+        const SIGN: u32 = 1 << 31;
         let start = at as usize;
         let data = &mut self.memory.fixed[start..start + len * 4];
         let mut tmp = vec![0u32; len];
@@ -1075,7 +1108,10 @@ impl<'a> Machine<'a> {
             let mut count = [0usize; 256];
             if pass % 2 == 0 {
                 for c in data.as_chunks::<4>().0 {
-                    let x = u32::from_le_bytes(*c);
+                    let mut x = u32::from_le_bytes(*c);
+                    if S && pass == 0 {
+                        x ^= SIGN;
+                    }
                     count[((x >> shift) & 255) as usize] += 1;
                 }
             } else {
@@ -1091,7 +1127,10 @@ impl<'a> Machine<'a> {
             }
             if pass % 2 == 0 {
                 for c in data.as_chunks::<4>().0 {
-                    let x = u32::from_le_bytes(*c);
+                    let mut x = u32::from_le_bytes(*c);
+                    if S && pass == 0 {
+                        x ^= SIGN;
+                    }
                     let k = ((x >> shift) & 255) as usize;
                     tmp[count[k]] = x;
                     count[k] += 1;
@@ -1100,6 +1139,7 @@ impl<'a> Machine<'a> {
                 for &x in tmp.iter() {
                     let k = ((x >> shift) & 255) as usize;
                     let p = count[k];
+                    let x = if S && pass == 3 { x ^ SIGN } else { x };
                     data[p * 4..p * 4 + 4].copy_from_slice(&x.to_le_bytes());
                     count[k] += 1;
                 }
@@ -1108,11 +1148,12 @@ impl<'a> Machine<'a> {
         true
     }
 
-    /// Sort `u64` elements in place without copying them out of fixed memory.
-    fn sort_fixed_u64(&mut self, at: u64, len: usize) -> bool {
+    /// Sort 64-bit elements in place without copying them out of fixed memory.
+    fn sort_fixed_u64<const S: bool>(&mut self, at: u64, len: usize) -> bool {
         if len < 2 {
             return true;
         }
+        const SIGN: u64 = 1 << 63;
         let start = at as usize;
         let data = &mut self.memory.fixed[start..start + len * 8];
         let mut tmp = vec![0u64; len];
@@ -1121,7 +1162,10 @@ impl<'a> Machine<'a> {
             let mut count = [0usize; 256];
             if pass % 2 == 0 {
                 for c in data.as_chunks::<8>().0 {
-                    let x = u64::from_le_bytes(*c);
+                    let mut x = u64::from_le_bytes(*c);
+                    if S && pass == 0 {
+                        x ^= SIGN;
+                    }
                     count[((x >> shift) & 255) as usize] += 1;
                 }
             } else {
@@ -1137,7 +1181,10 @@ impl<'a> Machine<'a> {
             }
             if pass % 2 == 0 {
                 for c in data.as_chunks::<8>().0 {
-                    let x = u64::from_le_bytes(*c);
+                    let mut x = u64::from_le_bytes(*c);
+                    if S && pass == 0 {
+                        x ^= SIGN;
+                    }
                     let k = ((x >> shift) & 255) as usize;
                     tmp[count[k]] = x;
                     count[k] += 1;
@@ -1146,6 +1193,7 @@ impl<'a> Machine<'a> {
                 for &x in tmp.iter() {
                     let k = ((x >> shift) & 255) as usize;
                     let p = count[k];
+                    let x = if S && pass == 7 { x ^ SIGN } else { x };
                     data[p * 8..p * 8 + 8].copy_from_slice(&x.to_le_bytes());
                     count[k] += 1;
                 }
@@ -1276,8 +1324,12 @@ impl<'a> Machine<'a> {
             let end = self.fed;
             let mut i = start + n;
             if line {
-                while i < end && input[i] != b'\n' {
-                    i += 1;
+                if end - i > 16 {
+                    i = memchr::memchr(b'\n', &input[i..end]).map_or(end, |p| i + p);
+                } else {
+                    while i < end && input[i] != b'\n' {
+                        i += 1;
+                    }
                 }
             } else {
                 while i < end && !space(input[i]) {
@@ -1352,6 +1404,48 @@ impl<'a> Machine<'a> {
             bits,
         ]
     }
+}
+
+/// Write the decimal digits of `v` at the end of `b`, returning start and length.
+fn digits(mut v: u64, b: &mut [u8; 21]) -> (usize, usize) {
+    let mut i = 20;
+    loop {
+        i -= 1;
+        b[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    (i, 20 - i)
+}
+
+/// Count bytes equal to `needle` eight bytes at a time.
+fn count_eq(bytes: &[u8], needle: u8) -> u64 {
+    let pat = u64::from(needle) * 0x0101_0101_0101_0101;
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut n = 0;
+    for &c in words {
+        let x = u64::from_le_bytes(c) ^ pat;
+        let low = (x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let zero =
+            !((low & 0x8080_8080_8080_8080) | (x & 0x8080_8080_8080_8080)) & 0x8080_8080_8080_8080;
+        n += u64::from((zero >> 7).count_ones());
+    }
+    n + tail.iter().filter(|&&b| b == needle).count() as u64
+}
+
+/// Sum bytes four at a time in sixteen-bit lanes.
+fn sum_bytes(bytes: &[u8]) -> u64 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut n = 0u64;
+    for &c in words {
+        let x = u64::from_le_bytes(c);
+        let y = (x & 0x00ff_00ff_00ff_00ff) + ((x >> 8) & 0x00ff_00ff_00ff_00ff);
+        let y = (y & 0x0000_ffff_0000_ffff) + ((y >> 16) & 0x0000_ffff_0000_ffff);
+        n = n.wrapping_add((y & 0xffff_ffff) + (y >> 32));
+    }
+    n + tail.iter().map(|b| u64::from(*b)).sum::<u64>()
 }
 
 fn radix_u32(v: &mut Vec<u32>, passes: u8) {
