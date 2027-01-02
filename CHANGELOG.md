@@ -24,7 +24,9 @@
 - `(sort b x y (> (field x n) (field y n)))` sorts by any condition and is stable. `(text_lt a b)` orders texts.
 - `if`, `cond` and `match` select texts: `(print (if ok "yes" "no"))`. `(let _ x)` drops a result.
 - Buffers, lists and views hold structs, enums and results. Structs can contain other named types, and `(set (field (get ns i) f) v)` changes one field.
-- `(import "std/text")` adds `text_starts`, `text_ends`, `text_find`, `text_has`, `text_lower`, `text_upper` and `text_trim` over byte views. It needs no effect and works on every target.
+- `(import "std/text")` adds byte-view helpers: `text_starts`, `text_ends`, `text_find`, `text_has`, `text_lower`, `text_upper`, `text_trim`, `text_trim_start`, `text_trim_end`, `text_repeat`, `text_pad_left`, `text_pad_right`, `text_replace`, `text_count`, `text_equal_ignore_case`, `text_index_of_any` and `text_has_any`. It needs no effect and works on every target.
+- `(import "std/list")` adds generic list helpers: `list_first`, `list_last`, `list_index`, `list_contains`, `list_sum`, `list_min`, `list_max`, `list_reverse` and `list_clear`.
+- `(has b v)` tests a buffer for a value, `(swap b i j)` exchanges two elements, `(first b)` and `(last b)` read the ends with `R_BOUNDS` when empty, `(inc place)` and `(dec place)` update a number in place, and `(unwrap_or r d)` takes the success payload or the default.
 - `(assert_eq a b)` and `(assert_ne a b)` compare two values with one form and trap with `R_ASSERT_EQ` or `R_ASSERT_NE`, like `(assert (== a b))` and `(assert (!= a b))`.
 - `(zero b)` fills a writable buffer with zero in one call. `(clamp x lo hi)` is `(min (max x lo) hi)` and keeps the type of `x`. `(is_err r)` is the opposite of `(is_ok r)`.
 - Small fold edges are now total: `(min a)` and `(max a)` return `a`, `(and)` is true, `(or)` is false, and `(and x)` and `(or x)` return the operand.
@@ -37,7 +39,13 @@
 - `larp test -k TEXT` runs only the tests whose name contains the text, and `larp test --list` prints their names without running them. `serve` takes the same `filter` in `run` with `"tests":true`. Tests are independent, so up to four run at once; `--jobs N` sets that from 1 to 64, and the reply keeps source order.
 - `larp test --backend fast` builds the tests and runs generated, optimized code. It stops at the first failure, but a test suite that does real work runs 2 to 4 times faster than in the evaluator, which does not optimize a closed test.
 - `larp eval`, `larp test` and an explicit `serve run` run the safe optimizer before evaluating. Results and trap positions do not change, but a closed test folds and a loop keeps a shorter form, which makes many test suites 1.4 to 12 times faster without a build. The server keeps the fast path for `open` and `apply`.
-- `serve` has `{"op":"list"}`, which returns every definition with its kind, name, position and, for a function or test, its parameters and result.
+- `serve` has `{"op":"list"}`, which returns every definition with its kind, name, position and, for a function or test, its parameters and result. It also has `ping` (pong and revision), `stats` (counts by kind, tests, statements, source bytes), `find` (definitions and tests whose name contains a text) and `snippet` (the usage of a form or operator, with a nearest-name suggestion).
+- `larp doc NAME` and the `serve` `doc` op suggest the nearest contract topic for an unknown name. Diagnostics now carry an optional `hint` for common codes, and the alias table knows many more Rust, Zig, Python and C names.
+- `larp recipes [NAME]` prints 46 copy-paste patterns from `docs/recipes.md`, and the VS Code extension has snippets and highlighting for the current forms.
+
+**Editor**
+
+- The VS Code extension has snippets for `assert_eq`, `assert_ne`, `clamp`, `zero`, `is_err`, typed `let`/`var`, `std/text` and `match`, with matching syntax highlighting.
 
 ## 0.6
 

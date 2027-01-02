@@ -16,7 +16,7 @@ Prefix forms, `;` comments. Statements at the top level run in order, no main ne
 
 **Names** `(let k 5)` constant, `(var n 0)` variable, `(let k u64 5)` typed constant, `(set n 7)`, `(+= n 1)` and `-= *= /= %= &= |= ^= <<= >>=`. No shadowing. `(var n (i64 0))` for a signed counter.
 
-**Memory** `(buf b u32 1000)` is a zeroed array with a literal size, valid to the end of its block. `(get b i)`, `(put b i v)`, `(len b)`, `(zero b)`, `(slice b from to)`. Parameters are `(ro u8)` or `(rw u8)`. Indices are u64 and checked. Update an element with `(+= (get b i) 1)`. There is no heap, string type or closure, and no recursion: use a buffer as a stack.
+**Memory** `(buf b u32 1000)` is a zeroed array with a literal size, valid to the end of its block. `(get b i)`, `(put b i v)`, `(len b)`, `(zero b)`, `(has b v)`, `(first b)`, `(last b)`, `(swap b i j)`, `(slice b from to)`. Parameters are `(ro u8)` or `(rw u8)`. Indices are u64 and checked. Update an element with `(+= (get b i) 1)`. There is no heap, string type or closure, and no recursion: use a buffer as a stack.
 
 **Keys** `(dict d 1000)` holds up to 1000 distinct keys, text or integers. `(slot d key)` is the position of a key and adds it if missing, `(find d key)` is its position or `(len d)`, `(key d i)` is the key as a view. Values go in ordinary buffers:
 
@@ -36,7 +36,7 @@ Prefix forms, `;` comments. Statements at the top level run in order, no main ne
 (let input (slice all 0 n))
 ```
 
-**Text** `(parse f64 view)` traps on bad text, `(parse Num view)` returns the declared `result`: `(is_ok r)`, `(is_err r)`, `(unwrap r)`, `(error r)`. `(text_eq view "add")`. Use `(let r (parse Num w))`.
+**Text** `(parse f64 view)` traps on bad text, `(parse Num view)` returns the declared `result`: `(is_ok r)`, `(is_err r)`, `(unwrap r)`, `(unwrap_or r d)`, `(error r)`. `(text_eq view "add")`. Use `(let r (parse Num w))`.
 
 **Output** `(print a " " b)` joins items and ends the line. Items: numbers, bools, text, u8 views, `(fixed x 2)`. `(write view)` prints raw bytes without a newline. `(eprint ...)` goes to stderr.
 
