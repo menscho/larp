@@ -1569,6 +1569,25 @@ fn the_session_in_the_guide_gives_the_documented_replies() {
 }
 
 #[test]
+fn for_u64_leaves_the_chunks_it_read_in_the_scratch() {
+    let run = |cap, body: &str, input, expected| {
+        let src = format!("(buf b u8 {cap})(for_u64 x b {body})(print \"[\" b \"]\")");
+        prints(&src, input, expected);
+    };
+    run(6, "(print x)", "12 30 ", "12\n30\n[12 30 ]\n");
+    // The second read is shorter and keeps the tail of the first.
+    run(4, "(print x)", "12 345", "12\n345\n[45 3]\n");
+    run(4, "(print x)(break)", "12 345", "12\n[12 3]\n");
+    run(4, "(print x)(break)", "123 45", "123\n[123 ]\n");
+    run(3, "(print x)", "7      ", "7\n[   ]\n");
+    prints(
+        "(buf b u8 6)(put b 0 'x')(put b 5 'y')(for_u64 x (slice b 1 4) (print x))(print b)",
+        "1 2 34",
+        "1\n2\n34\nx 34\0y\n",
+    );
+}
+
+#[test]
 fn serve_keeps_the_full_exit_status() {
     let src = "(print 42)(exit 2147483647)";
     let replies = serve(&[json!({"op":"run","source":src,"run":{}})]);

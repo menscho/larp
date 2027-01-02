@@ -455,7 +455,14 @@ impl<'a> Machine<'a> {
                 }
                 let before = self.at;
                 if let Host::Digits(checked) = h {
-                    let [status, v] = self.digits(checked, a[2] as usize);
+                    let (cap, mut from) = (a[2] as usize, self.fed);
+                    let [status, v] = self.digits(checked, cap);
+                    // A program can look at its own scratch after the loop.
+                    while from < self.fed {
+                        let n = cap.min(self.fed - from);
+                        self.memory.put(a[1], &self.input[from..from + n]);
+                        from += n;
+                    }
                     (r[0], r[1]) = (status, v);
                 } else {
                     let (status, from, n) =

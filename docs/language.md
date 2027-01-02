@@ -774,7 +774,7 @@ The explicit equivalent of `(print (sum (ints)))` lets a program provide its own
   0)
 ```
 
-`for_u64` reads ASCII decimal tokens separated by one or more spaces, tabs, CRs or LFs. Leading and trailing whitespace is allowed. Each immutable loop binding holds one `u64`. Values wrap modulo 2⁶⁴, even across reads. The last number can end at EOF. An invalid byte, including a sign, triggers `R_DECIMAL`. An empty scratch slice triggers `R_BOUNDS`.
+`for_u64` reads ASCII decimal tokens separated by one or more spaces, tabs, CRs or LFs. Leading and trailing whitespace is allowed. Each immutable loop binding holds one `u64`. Values wrap modulo 2⁶⁴, even across reads. The last number can end at EOF. An invalid byte, including a sign, triggers `R_DECIMAL`. An empty scratch slice triggers `R_BOUNDS`. After the loop the scratch holds what the reads stored in it, like a buffer given to `read`. The end of input stores nothing.
 
 The loop requires the `in` effect and a writable `u8` buffer or slice. Its body cannot access the borrowed buffer or perform other input, even through function calls. `continue` skips to the next token. `break` discards the unread portion of the current chunk, so use `read` directly if later input must resume at an exact byte. `--opt size` favors a simpler scanner. On AVX2 hosts, `--native` speed builds can locate separators in 64-byte blocks and convert up to 16 digits in parallel. Invalid characters are reported only when consumed.
 

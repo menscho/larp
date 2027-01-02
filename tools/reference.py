@@ -943,13 +943,15 @@ class Machine:
         return "u64", "let", span
 
     # A scanner reads ahead by its capacity. Leaving the loop drops the rest.
-    def decimals(self, kind, at, cap):
+    def decimals(self, kind, at, cap, scratch=None):
         value, digits, negative = 0, 0, False
         signed = kind and INTS[kind][0]
         block, pos = b"", 0
         while True:
             if pos == len(block):
                 block, pos = self.stdin.read(cap), 0
+                if scratch:
+                    scratch.data[scratch.at:scratch.at + len(block)] = list(block)
             c = block[pos:pos + 1]
             pos += 1
             if c and c.isdigit():
@@ -1030,9 +1032,10 @@ class Machine:
         _, f = self.body(a[2:], "void", s)
         s.pop()
         def go(e):
-            if not b(e).len:
+            scratch = b(e)
+            if not scratch.len:
                 raise Trap("R_BOUNDS", a[1].start)
-            for v in self.decimals(None, at, b(e).len):
+            for v in self.decimals(None, at, scratch.len, scratch):
                 self.spend()
                 e.append({a[0].value: v})
                 try:

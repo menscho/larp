@@ -884,6 +884,10 @@ class Generator:
         elif pick < .6:
             text = f"(print ({r.choice(['sum', 'count'])} {x} (ints{cap}) %s))"
             text %= self.expr("u64", 2, False) if "(sum" in text else self.expr("bool", 2, True)
+        elif pick < .7:
+            leave = f" (if {self.expr('bool', 2, True)} (break))" if r.random() < .3 else ""
+            n = r.choice([1, 7, 20, 64, 200])
+            text = f"(buf s{x} u8 {n}) (for_u64 {x} s{x} (print {x}){leave} {self.block(1, 1)}) (print s{x})"
         elif pick < .8:
             text = f"(for {x} (ints{cap}) {self.block(2, 1)} (print {x}))"
         else:

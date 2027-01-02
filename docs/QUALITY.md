@@ -41,7 +41,7 @@ Measured on Windows x64 on 2 January 2027, after objects with shared fields, lis
 
 | Area | State | Evidence and misses |
 | --- | --- | --- |
-| Correctness | Met locally | 277 release tests passed. 5,000 generated programs agreed in the model, the evaluator and native code with seed 55120943, including 1,563 traps. 20,000 mutations with seed 6620115 gave no disagreement, 2,259 ran to an equal result and 12 more were declined by the model. CI has not run on these commits. |
+| Correctness | Met locally | 278 release tests passed. 5,000 generated programs agreed in the model, the evaluator and native code with seed 55120943, including 1,563 traps. 20,000 mutations with seed 6620115 gave no disagreement, 2,259 ran to an equal result and 12 more were declined by the model. The first CI run then found that the evaluator kept the scratch of `for_u64` empty, where native code stores the input. That is fixed, has a test, and the generator of random programs now covers it. |
 | Agent results | Open | No new model answers were paid for. The replay of old answers passes 26 of 28 at first and 27 after automatic repair, which says nothing about new tasks. |
 | Editing | Met for the fixed tasks | The [guide](guide.md#a-complete-session) has a session with a failed example, a typo and a stale revision, and a test compares every reply. Both edit methods pass 5 of 5 tasks with 9,120 and 1,058 request bytes. |
 | Compiler | Size missed | The small build has 1,521,152 bytes, 472,576 over 1 MiB. The normal one has 1,872,384. The p95 latency was 1.366 ms for a function, 1.313 ms for text and 1.500 ms for text with examples, under the 2 ms limit. |
