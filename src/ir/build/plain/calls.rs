@@ -53,7 +53,7 @@ fn take<'a>(named: &[(&'a str, &'a Node<'a>)], name: &str) -> Option<&'a Node<'a
 impl<'a> Plain<'a> {
     // Names.
     /// The function that a name belongs to as a variable.
-    fn owner(&self, name: &str) -> Option<usize> {
+    pub fn owner(&self, name: &str) -> Option<usize> {
         let mut f = Some(self.me);
         while let Some(k) = f
             && !self.insts[k].own.contains(name)
@@ -330,6 +330,13 @@ impl<'a> Plain<'a> {
     fn run(&mut self, i: usize, args: &[Value], at: Span) -> Value {
         let mut out: Vec<Src> = args.iter().flat_map(|v| v.p.iter().copied()).collect();
         self.new_calls.insert((self.me, i));
+        if !self.insts[i].library {
+            let now = self.sure();
+            let old = self.given.entry(i).or_insert_with(|| now.clone());
+            let both = &*old & &now;
+            self.changed |= both != *old;
+            *old = both;
+        }
         let of = |p: &Self, i: usize| p.group.get(i).copied().unwrap_or(0);
         let group = of(self, i);
         if group != 0 {

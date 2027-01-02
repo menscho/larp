@@ -1,0 +1,42 @@
+def outer(n):
+    def read():
+        return x + n
+    def again():
+        return outer(n - 1)
+    if n > 1:
+        x = n * 10
+        print(read())
+        print(again())
+    elif n == 1:
+        x = 5
+        print(read(), again())
+    try:
+        return read()
+    except NameError:
+        return -1
+print(outer(0))
+print(outer(2))
+def late():
+    return total + 1
+def middle():
+    return late()
+try:
+    print(middle())
+except NameError:
+    print("unset")
+total = 4
+print(middle(), late())
+def first():
+    return b1
+def second():
+    return first()
+b1 = 1
+print(second())
+for i in range(3):
+    if i == 1:
+        c1 = 7
+    def g(): return c1
+    try:
+        print(g())
+    except NameError:
+        print("no c1")

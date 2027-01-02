@@ -79,6 +79,10 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/bulk.larp"),
             include_str!("plain/bulk.txt"),
         ),
+        (
+            include_str!("plain/unset.larp"),
+            include_str!("plain/unset.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }

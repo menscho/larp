@@ -640,7 +640,7 @@ def _compare_lists(a, b):
     return 0
 
 def _space(c):
-    return c == 32 or c >= 9 and c <= 13
+    return c <= 32 and (c == 32 or c >= 9 and c <= 13)
 
 def _find(s, sub, i, end):
     k = len(sub)
@@ -904,23 +904,43 @@ def _base_text(v, base, upper):
     p = _alloc(72)
     i = 72
     minus = v < 0
-    if minus: v = 0 - v
+    # The smallest number has no positive counterpart.
+    u = _bits(v)
+    if minus: u = _bits(0) - u
+    b = _bits(base)
     while True:
         i -= 1
-        c = v % base
+        c = _signed(u % b)
         if c < 10: c = c + 48
         elif upper: c = c + 55
         else: c = c + 87
         _setbyte(p + i, c)
-        v = v // base
-        if v == 0: break
+        u = u // b
+        if u == 0: break
     if minus:
         i -= 1
         _setbyte(p + i, 45)
     return _text(p + i, 72 - i)
 
 # Code 1 stands for bad text and 2 for a number that does not fit.
+# Most numbers are a few digits that need no other test.
 def _parse_int(s, base):
+    n = len(s)
+    if base == 10 and n > 0 and n < 19:
+        p = _ptr(s)
+        i = 0
+        if _byte(p) == 45: i = 1
+        v = 0
+        while i < n:
+            c = _byte(p + i) - 48
+            if c < 0 or c > 9: return _parse_any(s, base)
+            v = v * 10 + c
+            i += 1
+        if _byte(p) != 45: return 0, v
+        if n > 1: return 0, 0 - v
+    return _parse_any(s, base)
+
+def _parse_any(s, base):
     s = _strip(s, True, True)
     n = len(s)
     i = 0

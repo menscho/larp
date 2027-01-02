@@ -228,6 +228,16 @@ pub(super) fn signs(m: &mut Module) {
                         s: K(v.into()),
                     }
                 }
+                (
+                    Op::Bin {
+                        op: Shr,
+                        ty: I64,
+                        d,
+                        a,
+                        b: K(63),
+                    },
+                    _,
+                ) if facts.of(*a) => *op = Op::Set { d: *d, s: K(0) },
                 (Op::Guard { .. }, Some(true)) => *keep = false,
                 (Op::Guard { trap, .. }, Some(false)) => *op = Op::Trap { trap: *trap },
                 (Op::Branch { when, to, .. }, Some(v)) => {

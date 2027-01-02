@@ -9,6 +9,7 @@ mod reuse;
 mod select;
 mod signs;
 mod simplify;
+mod thread;
 
 pub fn optimize(m: &mut Module) {
     inline(m);
@@ -17,6 +18,15 @@ pub fn optimize(m: &mut Module) {
     check(m);
     simplify::simplify(m);
     check(m);
+    // The second round finds what the first one brought together.
+    for _ in 0..2 {
+        if !thread::thread(m) {
+            break;
+        }
+        check(m);
+        simplify::simplify(m);
+        check(m);
+    }
     count::count(m);
     check(m);
     bounds::bounds(m);

@@ -21,3 +21,5 @@ for sep in ["", "-"]:
         print("a-b".partition(sep), "a-b-c".rpartition(sep))
     except ValueError:
         print("empty")
+x = -9223372036854775807 - 1
+print(bin(x), hex(x), oct(x), f"{x:b} {x:,}", abs(x + 1), str(x))

@@ -180,7 +180,7 @@ impl<'a> Plain<'a> {
             } else if self.library_code() {
                 None
             } else {
-                self.fixed.get(s).copied()
+                self.fixed.get(s).copied().filter(|_| self.assigned(s))
             };
         }
         let (op, args) = n.call().ok()?;
@@ -1953,15 +1953,12 @@ impl<'a> Plain<'a> {
             self.check(Bin::Ge, U64, n, back, "R_BOUNDS", at);
             return Ok(self.b.bin(Bin::Sub, U64, n, back));
         }
-        let d = self.b.reg(U64);
-        let fine = self.b.label();
-        self.b.set(d, i);
-        self.b.branch(Bin::Ge, I64, i, Src::K(0), true, fine);
-        let j = self.b.bin(Bin::Add, U64, i, n);
-        self.b.set(d, j);
-        self.b.mark(fine);
-        self.check(Bin::Lt, U64, Src::R(d), n, "R_BOUNDS", at);
-        Ok(Src::R(d))
+        // Without a jump, the same index later needs no work.
+        let sign = self.b.bin(Bin::Shr, I64, i, Src::K(63));
+        let back = self.b.bin(Bin::And, U64, sign, n);
+        let d = self.b.bin(Bin::Add, U64, i, back);
+        self.check(Bin::Lt, U64, d, n, "R_BOUNDS", at);
+        Ok(d)
     }
     fn index(&mut self, c: &'a Node<'a>, i: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
         let base = self.load_at(c)?;

@@ -213,6 +213,9 @@ struct Plain<'a> {
     kinds: Vec<(&'a str, &'a str)>,
     /// What earlier passes found, which also must come to rest.
     flagged: BTreeSet<(usize, &'a str)>,
+    /// Variables of outer functions that have a value at every call of a
+    /// function, by the function that owns them.
+    given: HashMap<usize, BTreeSet<(usize, &'a str)>>,
     /// Variables that need one type for all versions.
     loose: BTreeSet<Cell>,
     /// Assignments that start another version of a variable.
@@ -299,6 +302,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         instances: HashMap::default(),
         kinds: KINDS.to_vec(),
         flagged: BTreeSet::new(),
+        given: HashMap::default(),
         loose: BTreeSet::new(),
         split: HashMap::default(),
         turned: BTreeSet::new(),
@@ -1218,15 +1222,39 @@ impl<'a> Plain<'a> {
         }
         self.vars[v].regs.clone()
     }
+    /// Whether a name certainly has a value here.
+    fn assigned(&self, name: &str) -> bool {
+        let here = self.scopes.iter().rev().find_map(|s| s.get(name));
+        self.scopes.is_empty()
+            || here.is_some_and(|v| self.known.set.contains(v))
+            || self.handed(name)
+    }
+    /// Whether an outer variable has a value at every call of this function.
+    fn handed(&self, name: &str) -> bool {
+        let given = self.given.get(&self.me).zip(self.owner(name));
+        given.is_some_and(|(g, f)| f != self.me && g.contains(&(f, name)))
+    }
+    /// Shared variables that certainly have a value here.
+    fn sure(&self) -> BTreeSet<(usize, &'a str)> {
+        let mut all = self.given.get(&self.me).cloned().unwrap_or_default();
+        // Every call of this function starts with its own variables unset.
+        all.retain(|(f, _)| *f != self.me);
+        for (name, v) in &self.scopes[0] {
+            if self.vars[*v].home.is_some()
+                && self.known.set.contains(v)
+                && let Some(f) = self.owner(name)
+            {
+                all.insert((f, name));
+            }
+        }
+        all
+    }
     /// The variable of a name in this function or around it.
     fn find(&mut self, name: &'a str) -> Option<usize> {
         if let Some(v) = self.scopes.iter().rev().find_map(|s| s.get(name)) {
             return Some(*v);
         }
-        let mut f = self.me;
-        while !self.insts[f].own.contains(name) {
-            f = self.insts[f].parent?;
-        }
+        let f = self.owner(name)?;
         let key = (f, 0, name);
         let cell = match self.named.get(&key) {
             Some(c) => *c,
@@ -1278,7 +1306,7 @@ impl<'a> Plain<'a> {
         if let Some(home) = self.vars[v].home {
             let t = self.of(self.vars[v].cell);
             let base = self.word(home.into());
-            if !sure {
+            if !sure && !self.handed(name) {
                 let set = self.b.load(U64, base, Src::K(0));
                 self.check(Bin::Ne, U64, set, Src::K(0), "R_UNSET", at);
             }
