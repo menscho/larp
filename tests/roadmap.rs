@@ -322,3 +322,20 @@ fn skipped_arms_still_set_the_result_width() {
         (print (/ (if false 1.0 1) 2))";
     run(source, b"-1\n0\n-1\n0.5\n");
 }
+
+#[test]
+fn doc_topics_suggest_the_nearest_entry() {
+    let out = invoke(&["doc", "prnt"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("print"));
+    let input = json!({"id":1,"op":"doc","name":"prnt"}).to_string();
+    let out = invoke(&["serve"], &input);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["diagnostics"][0]["similar"], "print", "{r}");
+    let known = invoke(&["doc", "forms"], "");
+    assert!(known.status.success());
+    let unknown = invoke(&["doc", "zzzzzz"], "");
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&unknown.stderr).contains("did you mean"));
+}

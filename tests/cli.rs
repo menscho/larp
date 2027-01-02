@@ -1413,3 +1413,98 @@ fn serve_filters_tests() {
         "{v}"
     );
 }
+
+#[test]
+fn diagnostic_hints_name_an_action_for_common_errors() {
+    for (src, code, hint) in [
+        ("(let n 3) (+= n 1)", "E_MUT", "change let to var"),
+        (
+            "(fn f () void (!) (g)) (fn g () void (print 3))",
+            "E_EFFECT",
+            "add the effect to the signature or split the function",
+        ),
+        ("(fn f () u64 (let x 1) (var x 2) x)", "E_DUP", "rename one"),
+        ("(fn f () u64 5 6)", "E_UNUSED", "remove or use the value"),
+        ("(fn f () u64 (if true 2))", "E_BRANCH", "add an else"),
+        (
+            "(fn main () u64 0)",
+            "E_MAIN",
+            "top-level statements or main only",
+        ),
+        ("(import 3)", "E_IMPORT", "expected a relative .larp path"),
+        (
+            "(struct S (x u8))(print (field (new S 1) y))",
+            "E_NAME",
+            "check the field name",
+        ),
+    ] {
+        let d = &check(src)["diagnostics"][0];
+        assert_eq!(d["code"], code, "{src}\n{d}");
+        assert_eq!(d["hint"], hint, "{src}\n{d}");
+    }
+    let d = &check("(fn f () bool (== 1 false))")["diagnostics"][0];
+    assert_eq!(d["hint"], "convert with (u64 VALUE)", "{d}");
+    let d = &check("(fn f () u64 (/ 1 2 3))")["diagnostics"][0];
+    assert_eq!(d["code"], "E_ARITY", "{d}");
+    assert_eq!(d["hint"], d["usage"], "{d}");
+    assert!(d["hint"].as_str().unwrap().contains("(/ A B)"), "{d}");
+    let d = &check("(fn f ((a (ro u8)) (b (rw u8))) void (do)) (test t (buf a u8 5) (f a a) true)")
+        ["diagnostics"][0];
+    assert_eq!(d["code"], "E_ALIAS", "{d}");
+    assert_eq!(
+        d["hint"], "a writable argument must be the sole reference; pass a different buffer",
+        "{d}"
+    );
+}
+
+#[test]
+fn common_aliases_suggest_larp_names() {
+    for (call, name) in [
+        (r#"(fn f () u64 (starts_with "a" "b"))"#, "text_starts"),
+        (r#"(fn f () u64 (ends_with "a" "b"))"#, "text_ends"),
+        ("(fn f () u64 (push_back 1 2))", "push"),
+        ("(fn f () u64 (pop_back 1))", "pop"),
+        ("(fn f () u64 (contains_key 1 2))", "find"),
+        ("(fn f () u64 (get_or_insert 1 2))", "slot"),
+        ("(fn f () u64 (substring 1 2 3))", "slice"),
+        ("(fn f () u64 (index_of 1 2))", "find_eq"),
+        ("(fn f () u64 (parse_int 1))", "parse"),
+        ("(fn f () u64 (parseInt 1))", "parse"),
+        ("(fn f () u64 (to_u64 1))", "u64"),
+        ("(fn f () u64 (expect 1))", "unwrap"),
+        ("(fn f () u64 (Some 1))", "ok"),
+        ("(fn f () u64 (None))", "err"),
+        ("(fn f () u64 (mut 1))", "var"),
+        ("(fn f () u64 (println! 1))", "print"),
+        ("(fn f () u64 (len_of 1))", "len"),
+        ("(fn f () u64 (insert_at 1 2 3))", "put"),
+        ("(fn f () u64 (remove_at 1 2))", "pop"),
+        ("(fn f () u64 (swap_values 1 2))", "set"),
+    ] {
+        let d = &check(call)["diagnostics"][0];
+        assert_eq!(d["code"], "E_FN", "{call}\n{d}");
+        assert_eq!(d["similar"], name, "{call}\n{d}");
+    }
+}
+
+#[test]
+fn doc_unknown_topic_suggests_the_nearest_entry() {
+    let out = invoke(&["doc", "prnt"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("print"), "{err}");
+    let v = json(&["doc", "prnt", "--json"], "");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "E_NAME", "{v}");
+    assert_eq!(v["diagnostics"][0]["similar"], "print", "{v}");
+    let line = serde_json::json!({"id":1,"op":"doc","name":"prnt"}).to_string();
+    let out = invoke(&["serve"], line.as_bytes());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["diagnostics"][0]["similar"], "print", "{v}");
+    let known = invoke(&["doc", "print"], b"");
+    assert!(known.status.success());
+    assert!(String::from_utf8_lossy(&known.stdout).contains("print"));
+    let far = invoke(&["doc", "zzzzzz"], b"");
+    assert_eq!(far.status.code(), Some(1));
+}

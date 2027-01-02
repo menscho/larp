@@ -677,7 +677,17 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     known(map, allowed, op)?;
     match op {
         "spec" => return Ok(crate::advisor::spec()),
-        "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
+        "doc" => {
+            let name = req["name"].as_str().unwrap_or("");
+            return crate::advisor::doc(name).map_err(|mut e| {
+                if e.code == "E_NAME"
+                    && let Some(t) = crate::diagnose::topic(name)
+                {
+                    e.message = format!("unknown topic '{name}', did you mean '{t}'?");
+                }
+                e
+            });
+        }
         "list" => {
             let forms = syntax::parse(&doc.source)?;
             let mut definitions = Vec::new();
