@@ -1892,6 +1892,14 @@ impl<'a> Plain<'a> {
             _ => Src::K(0),
         }
     }
+    /// How a part of an element is stored. Numbers never look like the words
+    /// of an object, so the optimizer knows that they are apart.
+    fn stored(ty: Ty) -> Ty {
+        match ty {
+            I64 | F64 => ty,
+            _ => U64,
+        }
+    }
     /// The element at an index that is in range.
     pub fn element(&mut self, list: &Value, i: Src) -> Value {
         let T::List(c) = list.t else {
@@ -1909,7 +1917,10 @@ impl<'a> Plain<'a> {
         let mut p = Vec::new();
         for (k, ty) in types.into_iter().enumerate() {
             let at = self.b.bin(Bin::Add, U64, first, Src::K(k as u64));
-            p.push(self.load_word(ty, data, at));
+            let d = self.b.reg(ty);
+            let (ty, base, i) = (Self::stored(ty), data, at);
+            self.b.ops.push(Op::Load { ty, d, base, i });
+            p.push(Src::R(d));
         }
         Value { t, p }
     }
@@ -1928,9 +1939,10 @@ impl<'a> Plain<'a> {
             return;
         }
         let first = self.b.bin(Bin::Mul, U64, i, Src::K(v.p.len() as u64));
-        for (k, s) in v.p.iter().enumerate() {
+        let types = self.parts(v.t);
+        for (k, (s, ty)) in v.p.iter().zip(types).enumerate() {
             let at = self.b.bin(Bin::Add, U64, first, Src::K(k as u64));
-            self.b.store(U64, data, at, *s);
+            self.b.store(Self::stored(ty), data, at, *s);
         }
     }
     /// A value as the element of a list, which learns its type.

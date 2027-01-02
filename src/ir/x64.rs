@@ -1341,6 +1341,12 @@ impl Gen<'_> {
         let mut call_saves = saves.into_iter();
         let mut skip = 0;
         let mut flags = None;
+        // A few instructions that fit one line of the decoded code must not
+        // lie across two.
+        let small = |k: usize| {
+            let end = n.min(k + 16);
+            (k..end).any(|i| target(&ops[i]).is_some_and(|t| t + 1 == k || t == k))
+        };
 
         for k in 0..n {
             if k < skip {
@@ -1356,7 +1362,7 @@ impl Gen<'_> {
             // A loop whose test repeats at its end starts after that test.
             let tested = |k: usize| loops[k] && matches!(ops[k], Op::Branch { .. });
             if loops[k] && !tested(k) || k > 0 && tested(k - 1) {
-                self.a.align(16);
+                self.a.align(if small(k) { 32 } else { 16 });
             }
             spots[k] = self.a.code.len();
             let previous = flags

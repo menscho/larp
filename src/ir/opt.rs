@@ -4,6 +4,7 @@ use Src::{K, R};
 mod batch;
 mod bounds;
 mod count;
+mod hoist;
 mod loops;
 mod reuse;
 mod select;
@@ -21,6 +22,15 @@ pub fn optimize(m: &mut Module) {
     // The second round finds what the first one brought together.
     for _ in 0..2 {
         if !thread::thread(m) {
+            break;
+        }
+        check(m);
+        simplify::simplify(m);
+        check(m);
+    }
+    // Each round moves code out of one more loop.
+    for _ in 0..4 {
+        if !m.objects || !hoist::hoist(m) {
             break;
         }
         check(m);

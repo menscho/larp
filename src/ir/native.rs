@@ -144,7 +144,7 @@ fn pure(op: &Op) -> Option<Reg> {
         _ => None,
     }
 }
-fn target(op: &Op) -> Option<usize> {
+pub fn target(op: &Op) -> Option<usize> {
     match op {
         Op::Jump { to } | Op::Branch { to, .. } => Some(*to as usize),
         _ => None,
@@ -1165,7 +1165,7 @@ pub(super) fn object<'a>(
 ) -> crate::link::Object<'a> {
     use crate::link::{self, Object, Section, Symbol};
     let mut object = Object::default();
-    let mut code = Section::new(link::TEXT, code, 16);
+    let mut code = Section::new(link::TEXT, code, 32);
     code.relocs = relocs;
     let zero = |size: u32| {
         let mut s = Section::new(link::BSS, Vec::new(), 32);

@@ -61,6 +61,8 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     edges: Vec<(u64, u64)>,
+    /// Position, length and alignment of each padding.
+    pads: Vec<(usize, usize, usize)>,
 }
 
 impl Asm {
@@ -369,24 +371,48 @@ impl Asm {
     pub fn point(&mut self, at: usize, to: usize) {
         self.edges.push((at as u64, to as u64));
     }
-    /// Shorten local branches once all destinations are known. Removing
-    /// bytes can only reduce the distance. Calls still use rel32.
+    /// Shorten local branches once all destinations are known, and give the
+    /// loops their alignment back. Calls still use rel32.
     pub fn finish(&mut self, code: u32) {
         super::arrange(&mut self.edges);
-        let mut cuts = Vec::new();
+        let pads = std::mem::take(&mut self.pads);
+        // Padding can grow when the code before it gets shorter.
+        let growth = |a: usize, b: usize| {
+            let first = pads.partition_point(|(at, len, _)| at + len <= a.min(b));
+            let inside = &pads[first..pads.partition_point(|p| p.0 <= a.max(b))];
+            inside.iter().map(|(_, len, n)| n - 1 - len).sum::<usize>()
+        };
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        let mut short = Vec::new();
         let mut removed = 0;
-        for &(at, to) in &self.edges {
-            let at = at as usize;
-            let op = self.code[at - 1];
-            if op != 0xe8 && i8::try_from(to as i64 - at as i64 - 4).is_ok() {
-                let n = if op == 0xe9 { 3 } else { 4 };
-                removed += n;
-                cuts.push((at + 4, removed));
+        let mut next = pads.iter().peekable();
+        let mut pad = |removed: &mut usize, moved: &mut Vec<(usize, usize)>, until: usize| {
+            while let Some(&&(at, len, n)) = next.peek()
+                && at < until
+            {
+                let now = at - *removed;
+                *removed += len;
+                *removed -= now.next_multiple_of(n) - now;
+                moved.push((at + len, *removed));
+                next.next();
             }
+        };
+        for &(at, to) in &self.edges {
+            let (at, to) = (at as usize, to as usize);
+            pad(&mut removed, &mut moved, at);
+            let op = self.code[at - 1];
+            let far = to.abs_diff(at + 4);
+            let fits = op != 0xe8 && far < 128 && far + growth(at, to) < 128;
+            if fits {
+                removed += if op == 0xe9 { 3 } else { 4 };
+                moved.push((at + 4, removed));
+            }
+            short.push(fits);
         }
+        pad(&mut removed, &mut moved, usize::MAX);
         let pos = |at: usize| {
-            let i = cuts.partition_point(|&(end, _)| end <= at);
-            if i == 0 { at } else { at - cuts[i - 1].1 }
+            let i = moved.partition_point(|&(end, _)| end <= at);
+            if i == 0 { at } else { at - moved[i - 1].1 }
         };
         for r in &mut self.relocs {
             let at = r.at as usize;
@@ -398,50 +424,101 @@ impl Asm {
             }
             r.at = pos(at) as u32;
         }
+        let mut out = Vec::with_capacity(self.code.len());
         let mut from = 0;
-        let mut saved = 0;
-        for &(at, to) in &self.edges {
-            let at = at as usize;
-            let next = pos(at + 4);
-            let d = (pos(to as usize) as i64 - next as i64) as i32;
-            let n = at + 4 - saved - next;
-            if n > 0 {
-                let start = at + 2 - n;
-                let op = self.code[at - 1];
-                self.code.copy_within(from..start, from - saved);
-                self.code[next - 2] = if op == 0xe9 { 0xeb } else { op - 0x10 };
-                self.code[next - 1] = d as u8;
-                saved += n;
-                from = at + 4;
-            } else {
-                self.code[at..at + 4].copy_from_slice(&d.to_le_bytes());
+        let mut next = pads.iter().peekable();
+        let edges = self.edges.iter().zip(short).map(Some).chain([None]);
+        for edge in edges {
+            let until = edge.map_or(usize::MAX, |e| e.0.0 as usize);
+            while let Some(&&(at, len, n)) = next.peek()
+                && at < until
+            {
+                out.extend_from_slice(&self.code[from..at]);
+                fill(&mut out, n);
+                from = at + len;
+                next.next();
             }
+            let Some((&(at, to), fits)) = edge else { break };
+            let at = at as usize;
+            let op = self.code[at - 1];
+            // Padding can follow, so the branch's own end is not `pos` of it.
+            let to = pos(to as usize) as i64;
+            if fits {
+                let n = if op == 0xe9 { 1 } else { 2 };
+                out.extend_from_slice(&self.code[from..at - n]);
+                out.push(if op == 0xe9 { 0xeb } else { op - 0x10 });
+                out.push((to - out.len() as i64 - 1) as u8);
+            } else {
+                out.extend_from_slice(&self.code[from..at]);
+                let d = to - out.len() as i64 - 4;
+                out.extend_from_slice(&(d as i32).to_le_bytes());
+            }
+            from = at + 4;
         }
-        self.code.copy_within(from.., from - saved);
-        self.code.truncate(self.code.len() - saved);
+        out.extend_from_slice(&self.code[from..]);
+        self.code = out;
     }
 
     /// Make a distance lead to the next instruction.
     pub fn here(&mut self, at: usize) {
         self.point(at, self.code.len());
     }
+    /// Start a function or a loop at a multiple of `n`, a power of two.
     pub fn align(&mut self, n: usize) {
-        const NOPS: [&[u8]; 9] = [
-            &[0x90],
-            &[0x66, 0x90],
-            &[0x0f, 0x1f, 0],
-            &[0x0f, 0x1f, 0x40, 0],
-            &[0x0f, 0x1f, 0x44, 0, 0],
-            &[0x66, 0x0f, 0x1f, 0x44, 0, 0],
-            &[0x0f, 0x1f, 0x80, 0, 0, 0, 0],
-            &[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
-            &[0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
-        ];
-        let mut room = self.code.len().next_multiple_of(n) - self.code.len();
-        while room > 0 {
-            let k = room.min(9);
-            self.code.extend_from_slice(NOPS[k - 1]);
-            room -= k;
+        let at = self.code.len();
+        fill(&mut self.code, n);
+        self.pads.push((at, self.code.len() - at, n));
+    }
+}
+
+fn fill(code: &mut Vec<u8>, n: usize) {
+    const NOPS: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0f, 0x1f, 0],
+        &[0x0f, 0x1f, 0x40, 0],
+        &[0x0f, 0x1f, 0x44, 0, 0],
+        &[0x66, 0x0f, 0x1f, 0x44, 0, 0],
+        &[0x0f, 0x1f, 0x80, 0, 0, 0, 0],
+        &[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+        &[0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+    ];
+    let mut room = code.len().next_multiple_of(n) - code.len();
+    while room > 0 {
+        let k = room.min(9);
+        code.extend_from_slice(NOPS[k - 1]);
+        room -= k;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_jumps_keep_the_alignment() {
+        for lead in 0..40 {
+            let mut a = Asm::default();
+            a.code.resize(lead, 0xcc);
+            let skip = a.jump();
+            a.code.push(0xcc);
+            a.here(skip);
+            a.align(32);
+            let top = a.code.len();
+            a.code.resize(top + 107, 0xaa);
+            let back = a.jump();
+            a.point(back, top);
+            a.align(16);
+            a.code.push(0xbb);
+            a.finish(0);
+            let top = a.code.iter().position(|&b| b == 0xaa).unwrap();
+            assert_eq!(top % 32, 0);
+            assert_eq!((a.code[lead], a.code[lead + 2]), (0xeb, 0xcc));
+            // Before or after the padding, both is right.
+            let to = lead + 2 + a.code[lead + 1] as usize;
+            assert!(to == lead + 3 || to == top);
+            assert_eq!(a.code[top + 107..top + 109], [0xeb, 147]);
+            assert_eq!(a.code.iter().position(|&b| b == 0xbb).unwrap() % 16, 0);
         }
     }
 }

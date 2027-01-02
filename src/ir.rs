@@ -382,6 +382,8 @@ pub struct Module {
     pub areas: Vec<Area>,
     pub traps: Vec<String>,
     pub natives: Vec<Native>,
+    /// Memory holds the objects of the plain form.
+    pub objects: bool,
 }
 impl Module {
     /// Whether threads run parts of it, each with its own storage.

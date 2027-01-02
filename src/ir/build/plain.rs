@@ -699,6 +699,7 @@ impl<'a> Plain<'a> {
 
     fn pass(&mut self) -> Result<()> {
         self.b.m = Module::default();
+        self.b.m.objects = true;
         self.b.m.areas.push(Area {
             start: 0,
             frame: 0,
