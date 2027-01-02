@@ -444,6 +444,7 @@ pub fn compile_inner(
                     Mode::Read | Mode::Look => format!("(ro {})", records.name(p.ty)),
                     Mode::Write => format!("(rw {})", records.name(p.ty)),
                     Mode::List => format!("(list {})", records.name(p.ty)),
+                    Mode::Items => format!("(ro (list {}))", records.name(p.ty)),
                     Mode::Dict => "dict".into(),
                     Mode::Map => format!("(dict {})", records.name(p.ty)),
                     Mode::Value => records.name(p.ty),

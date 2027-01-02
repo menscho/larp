@@ -73,14 +73,14 @@ impl<'a> Check<'a> {
                 }
                 Ok(b)
             }
-            Some(Local::List(..)) => {
-                let (root, ty) = self.listed(node)?;
-                if self.records.managed(ty) {
+            Some(Local::List(..) | Local::Items(..)) => {
+                if self.owned_list(node).is_some() {
                     return Err(node.span.err(
                         "E_TYPE",
                         "a list with shared objects cannot be used as a buffer",
                     ));
                 }
+                let (root, ty) = self.listed(node)?;
                 Ok(Buffer {
                     root,
                     ty,
@@ -111,7 +111,10 @@ impl<'a> Check<'a> {
             Ok(_) => false,
             Err(_) => match &n.form {
                 Form::Atom(s) => {
-                    matches!(self.lookup(s), Some(Local::Buf(_) | Local::List(..)))
+                    matches!(
+                        self.lookup(s),
+                        Some(Local::Buf(_) | Local::List(..) | Local::Items(..))
+                    )
                 }
                 Form::Text(_) => true,
                 Form::List(_) => false,
@@ -298,6 +301,7 @@ impl<'a> Check<'a> {
     pub(super) fn owned_list(&self, n: &Node) -> Option<(Origin, Ty)> {
         match self.lookup(n.atom().ok()?)? {
             Local::List(root, ty) if self.records.managed(ty) => Some((root, ty)),
+            Local::Items(root, ty) => Some((root, ty)),
             _ => None,
         }
     }
@@ -334,6 +338,10 @@ impl<'a> Check<'a> {
                     return Err(n.span.err("E_ALIAS", text));
                 }
                 Ok((root, ty))
+            }
+            Some(Local::Items(..)) => {
+                let text = format!("'{}' is a read-only list", n.name()?);
+                Err(n.span.err("E_READONLY", text))
             }
             _ => Err(n.span.err("E_BUFFER", "expected the name of a list")),
         }
@@ -380,6 +388,7 @@ impl<'a> Check<'a> {
                     for x in rest {
                         if let Some((from, item)) = self.owned_list(x) {
                             item.expect(ty, x.span)?;
+                            self.part(ty, self.items_of(x).is_some(), x)?;
                             found.push(Some(from));
                             continue;
                         }
@@ -522,6 +531,14 @@ impl<'a> Check<'a> {
         self.scopes.push(HashMap::default());
         self.bind(id, Local::Scalar(ty, false))
     }
+    /// The same for an element, which a read-only list does not give away.
+    pub(super) fn item(&mut self, id: &'a Node<'a>, xs: &Node, ty: Ty) -> Result<()> {
+        if self.items_of(xs).is_none() {
+            return self.each(id, ty);
+        }
+        self.scopes.push(HashMap::default());
+        self.bind(id, Local::Look(ty))
+    }
     pub(super) fn range(
         &mut self,
         id: &'a Node<'a>,
@@ -640,7 +657,7 @@ impl<'a> Check<'a> {
             }
             _ => {
                 let ty = self.elements(&source[0], false)?.ty;
-                self.each(id, ty)?;
+                self.item(id, &source[0], ty)?;
             }
         }
         self.loops += 1;

@@ -198,7 +198,7 @@ For a fixed table use `(dict scores i64 100 2000)`. It stores up to 100 keys usi
 | --- | --- |
 | `(push xs v)` | Evaluate `v`, add it at the end and return its position. The position can be ignored |
 | `(pop xs)` | Remove and return the last element, which can be ignored. `R_BOUNDS` if the list is empty |
-| `(append xs item...)` | Add all items, after evaluating them. A `u8` list takes everything that `print` takes, without a line feed. Other lists take buffers and views of their type |
+| `(append xs item...)` | Add all items, after evaluating them. A `u8` list takes everything that `print` takes, without a line feed. Other lists take buffers and views of their type. A list with shared objects takes other lists of its type |
 | `(resize xs n)` | Set the length. New elements are zero |
 | `(clear xs)` | Set the length to zero |
 | `(release xs)` | Zero the current elements, discard whole pages where supported and set the length to zero |
@@ -292,7 +292,9 @@ Use an explicit element limit for a list of shared handles or structs with share
 
 This prints `42`. Each occupied slot owns one reference per handle. `get` copies an element, `put` and `set` replace it, and `pop` transfers it to the caller. Ignoring a pop drops the element. `clear`, `release` and leaving the scope drop all remaining elements. The memory budget includes the slots and a separate object tree for each possible element, even when elements share objects.
 
-Use `len`, `for`, `(sum x xs expression)` and `(count x xs predicate)` to inspect these lists. A loop borrows each element. It can change a shared object's fields through the loop variable. Replacing entries, changing the length or passing the list to a function during iteration gives `E_ALIAS`. The same rule protects an index during evaluation and a selected slot until its assignment completes. These lists provide no raw buffer views, slices, `resize`, `append`, `map`, `filter` or `sort`.
+Use `len`, `for`, `(sum x xs expression)` and `(count x xs predicate)` to inspect these lists. A loop borrows each element. It can change a shared object's fields through the loop variable. Replacing entries, changing the length or passing the list to a function that can change it during iteration gives `E_ALIAS`. The same rule protects an index during evaluation and a selected slot until its assignment completes. `(append xs ys)` adds the elements of other lists of the same type, and each new slot owns a reference. These lists provide no raw buffer views, slices, `resize`, `map`, `filter` or `sort`.
+
+A `(ro (list (shared S)))` or `(ro (list RecordName))` parameter is for a function that only reads the list. It supports `len`, `get`, `for`, `sum` and `count`. The elements are read-only in the same way as a `(ro (box S))` object, so they cannot be changed, stored or given to a parameter without `ro`. One list can be passed to several such parameters, also while a loop visits it.
 
 ## Keys
 

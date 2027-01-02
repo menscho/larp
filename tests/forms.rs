@@ -141,6 +141,117 @@ fn shared_lists_own_slots_and_transfer_popped_items() {
 }
 
 #[test]
+fn shared_lists_append_with_their_own_references() {
+    prints(
+        r#"(struct C (n u64))
+        (struct Row (tag u8) (child (shared C)))
+        (fn fill ((xs (list (shared C))) (i u64)) void
+          (let a (shared (new C i)))
+          (push xs a) (push xs (shared (new C (+ i 1)))))
+        (fn round ((i u64)) u64
+          (list a (shared C) 2) (list b (shared C) 5)
+          (fill a i)
+          (push b (get a 1))
+          (append b a a)
+          (+= (field (get a 0) n) 10)
+          (clear a)
+          (let total (sum c b (field c n)))
+          (if (== (% i 2) 0) (return total))
+          (fill a 0)
+          (+ total (len b)))
+        (list ps Row 2) (list qs Row 3)
+        (push ps (new Row 1 (shared (new C 5))))
+        (append qs ps ps)
+        (+= (field (field (get ps 0) child) n) 1)
+        (release ps)
+        (print (sum q qs (field (field q child) n)) " " (len qs) " " (len ps))
+        (print (round 20) " " (round 21))
+        (var all 0)
+        (for i 0 3000 (+= all (round i)))
+        (print all)"#,
+        "",
+        "12 2 0\n123 133\n22569000\n",
+    );
+    traps(
+        "(struct C (n u64))(list a (shared C) 2)(list b (shared C) 3)
+         (push a (shared (new C 1)))(push a (shared (new C 2)))(append b a a)",
+        "",
+        "R_LIST",
+    );
+}
+
+#[test]
+fn read_only_lists_lend_their_objects() {
+    prints(
+        r#"(struct C (n u64))
+        (struct Row (tag u8) (child (shared C)))
+        (fn value ((c (ro (box C)))) u64 (field c n))
+        (fn at ((xs (ro (list (shared C)))) (i u64)) u64 (value (get xs i)))
+        (fn both ((xs (ro (list (shared C)))) (ys (ro (list (shared C))))) u64
+          (let first (get xs 0))
+          (+ (sum x xs (value x)) (count y ys (> (field y n) 1)) (len xs) (field first n) (at ys 1)))
+        (fn rows ((rs (ro (list Row)))) u64
+          (var total 0)
+          (for r rs
+            (let c (field r child))
+            (+= total (+ (value c) (u64 (field r tag)) (field (field (get rs 0) child) n))))
+          total)
+        (list xs (shared C) 3)
+        (let c (shared (new C 1)))
+        (push xs c) (push xs (shared (new C 7)))
+        (print (both xs xs))
+        (for x xs (+= (field x n) (at xs 0)))
+        (print (at xs 0) " " (at xs 1))
+        (list rs Row 2)
+        (push rs (new Row 4 c)) (push rs (new Row 5 (get xs 1)))
+        (print (rows rs) " " (at xs (do (pop xs) 0)))"#,
+        "",
+        "19\n2 9\n24 2\n",
+    );
+    for (body, code) in [
+        ("(push xs (shared (new C 1)))", "E_READONLY"),
+        ("(pop xs)", "E_READONLY"),
+        ("(clear xs)", "E_READONLY"),
+        ("(release xs)", "E_READONLY"),
+        ("(append xs ys)", "E_READONLY"),
+        ("(put xs 0 (shared (new C 1)))", "E_READONLY"),
+        ("(set (get xs 0) (shared (new C 1)))", "E_READONLY"),
+        ("(+= (field (get xs 0) n) 1)", "E_READONLY"),
+        ("(for x xs (+= (field x n) 1))", "E_READONLY"),
+        ("(for x xs (push ys x))", "E_READONLY"),
+        ("(let x (get xs 0)) (+= (field x n) 1)", "E_READONLY"),
+        ("(var x (get xs 0))", "E_READONLY"),
+        ("(push ys (get xs 0))", "E_READONLY"),
+        ("(append ys xs)", "E_READONLY"),
+        ("(change xs)", "E_READONLY"),
+        ("(bump (get xs 0))", "E_READONLY"),
+        ("(let _ (sum x xs (do (bump x) 1)))", "E_READONLY"),
+        ("(let _ (count x xs (do (bump x) true)))", "E_READONLY"),
+        ("(let x (get xs true))", "E_TYPE"),
+        ("(let n (field (get xs nope) n))", "E_NAME"),
+        ("(let s (slice xs 0 1))", "E_TYPE"),
+        ("(two ys ys)", "E_ALIAS"),
+    ] {
+        rejects(
+            &format!(
+                "(struct C (n u64))(fn change ((a (list (shared C)))) void (clear a))
+                 (fn bump ((c (shared C))) void (+= (field c n) 1))
+                 (fn two ((a (ro (list (shared C)))) (b (list (shared C)))) void (clear b))
+                 (fn f ((xs (ro (list (shared C)))) (ys (list (shared C)))) void {body})"
+            ),
+            code,
+        );
+    }
+    rejects("(fn f ((xs (ro (list u64)))) u64 (len xs))", "E_PARAM");
+    traps(
+        "(struct C (n u64))(fn f ((xs (ro (list (shared C))))) u64 (field (get xs 1) n))
+         (list xs (shared C) 2)(push xs (shared (new C 1)))(print (f xs))",
+        "",
+        "R_BOUNDS",
+    );
+}
+
+#[test]
 fn shared_lists_release_nested_fields_on_all_exits() {
     prints(
         r#"(struct C (n u64))

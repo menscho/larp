@@ -584,7 +584,7 @@ impl<'a> Builder<'a> {
                 Mode::Value | Mode::Look => Local::Val(self.value(ty, &parts), false),
                 Mode::Dict => Local::Dict(base, true),
                 Mode::Map => Local::Map(base, parts[1], ty),
-                Mode::List => Local::List(List {
+                Mode::List | Mode::Items => Local::List(List {
                     ty,
                     base,
                     head: parts[1],
@@ -2190,7 +2190,7 @@ impl<'a> Builder<'a> {
                     let (base, values, _) = self.valued(a)?;
                     out.extend([base, values]);
                 }
-                Mode::List => {
+                Mode::List | Mode::Items => {
                     let l = self.list(a)?;
                     out.extend([l.base, l.head]);
                 }

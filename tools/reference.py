@@ -380,6 +380,7 @@ class Machine:
                     t = p.value[1]
                     params.append((p.value[0].value, "", "dict") if t.is_("dict") else
                                   (p.value[0].value, signature(t), "") if t.kind == "atom" or t.head in ("box", "shared") else
+                                  (p.value[0].value, signature(t.args[0].args[0]), "items") if t.head == "ro" and t.args[0].head == "list" else
                                   (p.value[0].value, signature(t.args[0]), "look") if t.head == "ro" and t.args[0].head else
                                   (p.value[0].value, signature(t.value[1]), t.value[0].value))
                 self.fns[n.args[0].value] = [params, signature(n.args[2]), body, None]
@@ -406,7 +407,7 @@ class Machine:
                 continue
             f, calls = self.fns[name], set()
             self.calls[name] = calls
-            kinds = {"": "let", "look": "let", "ro": "buf", "rw": "buf", "list": "list", "dict": "dict"}
+            kinds = {"": "let", "look": "let", "ro": "buf", "rw": "buf", "list": "list", "items": "list", "dict": "dict"}
             scope = {p[0]: (kinds[p[2]], p[1]) for p in f[0]}
             self.ret, self.current = f[1], name
             f[3] = self.body(f[2], f[1], [scope])[1]
@@ -800,9 +801,9 @@ class Machine:
         for i in sorted(range(len(a)), key=lambda i: bare[i]):
             (_, t, mode), x = params[i], a[i]
             want = binds.get(t, None if self.letter(t) else t)
-            if mode in ("list", "dict"):
+            if mode in ("list", "items", "dict"):
                 kind, got = self.find(s, x.value)
-                assert kind == mode
+                assert kind == ("list" if mode == "items" else mode)
                 fs[i] = self.load(x.value)
             elif mode == "look":
                 got, fs[i] = self.expr(x, None, s)

@@ -117,6 +117,8 @@ pub enum Mode {
     Read,
     Write,
     List,
+    /// A list with shared objects that the callee can only read.
+    Items,
     Dict,
     Map,
 }
@@ -440,6 +442,17 @@ impl<'a> Function<'a> {
                     {
                         let text = "(box S) and (shared S) already permit changes, leave out rw";
                         return Err(t.span.err("E_PARAM", text));
+                    }
+                    [m, t]
+                        if m.is("ro")
+                            && let Ok(("list", [item])) = t.call() =>
+                    {
+                        let ty = types.list_item(item)?;
+                        if !types.managed(ty) {
+                            let text = "use (ro T) to read a list without shared objects";
+                            return Err(t.span.err("E_PARAM", text));
+                        }
+                        (ty, Mode::Items)
                     }
                     [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
                     [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),

@@ -26,7 +26,7 @@
       "f64"
     ],
     "result": "scalar, named value, (box STRUCT), (shared STRUCT) or void",
-    "parameter": "scalar, named value, (box STRUCT), (shared STRUCT), (ro (box STRUCT)), (ro ELEMENT), (rw ELEMENT), (list ELEMENT), dict or (dict ELEMENT). ELEMENT is a scalar or named value. Only list also accepts (shared STRUCT) or a struct with shared fields. One uppercase letter that is no declared type, such as T, stands for an element type. Each call decides it from its arguments, bare numbers last.",
+    "parameter": "scalar, named value, (box STRUCT), (shared STRUCT), (ro (box STRUCT)), (ro (list SHARED)), (ro ELEMENT), (rw ELEMENT), (list ELEMENT), dict or (dict ELEMENT). ELEMENT is a scalar or named value. Only list also accepts SHARED, which is (shared STRUCT) or a struct with shared fields. One uppercase letter that is no declared type, such as T, stands for an element type. Each call decides it from its arguments, bare numbers last.",
     "named": [
       "struct",
       "enum",
@@ -192,7 +192,7 @@
     "dict": "(dict NAME [T] [KEYS [KEY_BYTES]]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Without sizes it grows. With T, stores a value of type T per key. Parameter type is dict without values or (dict T) with values.",
     "push": "(push LIST ELEMENT) -> u64 position of the new last element, can be ignored. R_LIST at the limit.",
     "pop": "(pop LIST) -> the removed last element. Transfers ownership of shared references, dropping them if ignored. R_BOUNDS if empty.",
-    "append": "(append LIST ITEM...) -> void. A u8 list takes the items of print as text, other lists take buffers and views of their type. Push single elements. R_LIST at the limit.",
+    "append": "(append LIST ITEM...) -> void. A u8 list takes the items of print as text, other lists take buffers and views of their type, a list with shared objects takes other such lists. Push single elements. R_LIST at the limit.",
     "resize": "(resize LIST U64_LENGTH) -> void. New elements are zero. R_LIST at the limit.",
     "insert": "(insert DICT KEY VALUE) -> void, add or replace a typed value",
     "lookup": "(lookup DICT KEY DEFAULT) -> value, only evaluates DEFAULT for an absent key",
@@ -291,7 +291,7 @@
     "sys_ram": "(sys_ram) -> u64 physical memory load percentage",
     "refresh": "(refresh) updates app meters",
     "every": "(every MS ACTION ...) one timer per app, 10..2147483647 ms",
-    "list": "(list NAME ELEMENT [LIMIT]) -> void. Empty list that grows without moving. LIMIT is the most elements, default 1 GiB. A (shared S) or struct with shared fields requires LIMIT. Each slot owns its references. Such lists support push, pop, get, put, set, len, clear, release, for, sum and count with a body. No raw views, resize, append or sort. During iteration, indexing and slot assignment the list cannot be changed or passed to a function. Other lists can be used as buffers of their current length. Inside app, (list ID TEXT ...) is a list of choices.",
+    "list": "(list NAME ELEMENT [LIMIT]) -> void. Empty list that grows without moving. LIMIT is the most elements, default 1 GiB. A (shared S) or struct with shared fields requires LIMIT. Each slot owns its references. Such lists support push, pop, get, put, set, append, len, clear, release, for, sum and count with a body. No raw views, resize or sort. (ro (list ...)) lends one for reading. During iteration, indexing and slot assignment the list cannot be changed or passed to a function that can change it. Other lists can be used as buffers of their current length. Inside app, (list ID TEXT ...) is a list of choices.",
     "tree": "(tree ID ROOT CHILD ...) two levels",
     "tabs": "(tabs ID TEXT ...) tab selector",
     "table": "(table ID \"Header|Header\" \"Value|Value\" ...) static equal-column rows",

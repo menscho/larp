@@ -60,6 +60,8 @@ enum Local {
     Look(Ty),
     Buf(Buffer),
     List(Origin, Ty),
+    /// A list with shared objects that can only be read.
+    Items(Origin, Ty),
     Dict(Origin, Option<Ty>),
 }
 
@@ -169,6 +171,7 @@ pub fn check(
         let local = match p.mode {
             Mode::Value => Local::Scalar(p.ty, false),
             Mode::Look => Local::Look(p.ty),
+            Mode::Items => Local::Items(root, p.ty),
             Mode::List => {
                 if matches!(p.ty, Ty::Shared(_)) {
                     c.reassigned.insert(p.ty);
@@ -216,15 +219,33 @@ impl<'a> Check<'a> {
                     .transpose()
             }
             Ok(("unbox", [x])) if !self.own("unbox") => Ok(self.look(x)?.and_then(Ty::object)),
+            Ok(("get", [xs, _])) if !self.own("get") => Ok(self.items_of(xs)),
             _ => Ok(match n.atom().ok().and_then(|s| self.lookup(s)) {
                 Some(Local::Look(t)) => Some(t),
                 _ => None,
             }),
         }
     }
+    fn items_of(&self, xs: &Node) -> Option<Ty> {
+        match self.lookup(xs.atom().ok()?)? {
+            Local::Items(_, ty) => Some(ty),
+            _ => None,
+        }
+    }
+    /// Check the index at the start of a read-only path, if there is one.
+    fn enter(&mut self, mut n: &'a Node<'a>) -> Result<()> {
+        while let Ok((op, [x, rest @ ..])) = n.call() {
+            if let ("get", [i]) = (op, rest) {
+                return self.access(x, i, false).map(drop);
+            }
+            n = x;
+        }
+        Ok(())
+    }
     /// The type of an operand that is only read, and whether it is read-only.
     fn read(&mut self, n: &'a Node<'a>) -> Result<(Ty, bool)> {
         if let Some(t) = self.look(n)? {
+            self.enter(n)?;
             return Ok((t, true));
         }
         let ty = match self.handle(n) {
@@ -332,6 +353,7 @@ impl<'a> Check<'a> {
                 if let Some(ty) = self.look(init)?
                     && self.records.managed(ty) =>
             {
+                self.enter(init)?;
                 // A name for the object itself shares its owner, a part needs one.
                 if init.list().is_ok() {
                     self.hold(ty);
@@ -557,7 +579,7 @@ impl<'a> Check<'a> {
             ("for", [id, source, body @ ..]) if !body.is_empty() && self.is_view(source) => {
                 let locked = self.locked.len();
                 let b = self.elements(source, false)?;
-                self.each(id, b.ty)?;
+                self.item(id, source, b.ty)?;
                 self.loop_body(body, span)?;
                 self.locked.truncate(locked);
             }
@@ -649,7 +671,10 @@ impl<'a> Check<'a> {
             ("slice", _) => {
                 return Err(span.err("E_BUFFER", "a slice can only be used as a buffer operand"));
             }
-            ("get", [a, i]) => return self.access(a, i, false),
+            ("get", [a, i]) => {
+                let ty = self.access(a, i, false)?;
+                return self.part(ty, self.items_of(a).is_some(), a);
+            }
             ("put", [a, i, x]) => {
                 let locked = self.locked.len();
                 let ty = self.access(a, i, true)?;
@@ -979,6 +1004,7 @@ impl<'a> Check<'a> {
                     false => t.expect(ty, a.span),
                 };
                 if let Some(t) = self.look(a)? {
+                    self.enter(a)?;
                     fits(self.part(t, !look, a)?)?;
                     if a.list().is_ok() {
                         self.hold(t);
@@ -1014,13 +1040,17 @@ impl<'a> Check<'a> {
                     Mode::Dict => (self.table(a)?, ty),
                     Mode::Map => self.valued(a)?,
                     Mode::List => self.listed(a)?,
+                    Mode::Items => self.owned_list(a).ok_or_else(|| {
+                        a.span
+                            .err("E_TYPE", "expected the name of a list with shared objects")
+                    })?,
                     _ => {
                         let b = self.buffer(a, p.mode == Mode::Write)?;
                         (b.root, b.ty)
                     }
                 };
-                let shared =
-                    |l: &(Origin, Mode)| l.0 == root && (l.1 != Mode::Read || p.mode != Mode::Read);
+                let reads = |m: Mode| matches!(m, Mode::Read | Mode::Items);
+                let shared = |l: &(Origin, Mode)| l.0 == root && !(reads(l.1) && reads(p.mode));
                 if loans.iter().any(shared) {
                     return Err(a.span.err(
                         "E_ALIAS",
