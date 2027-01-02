@@ -6,6 +6,7 @@ mod diagnose;
 mod driver;
 mod elf;
 mod expand;
+mod fix;
 mod ir;
 mod json;
 mod link;
@@ -45,7 +46,8 @@ const HELP: &str = concat!(
   larp diff OLD NEW [--json]            compare pure functions on sample inputs
   larp spec                             machine-readable language contract
   larp serve                            JSON Lines checks on stdin and stdout
-  larp check FILE [--json]              validate types, effects and buffers
+  larp check FILE [--fix [--dry-run]] [--json]
+                                    validate types, effects and buffers
   larp compact FILE                     print canonical compact source
   larp build FILE [-o EXE] [--json]     build a native executable
   larp run FILE [-- ARG...]             run at once with inherited stdio and status
@@ -75,6 +77,10 @@ struct Options {
     other: String,
     output: Option<PathBuf>,
     json: bool,
+    /// Apply validated repairs in check.
+    fix: bool,
+    /// List the changes of a fix without writing them.
+    dry_run: bool,
     budget: Option<u64>,
     storage: Option<u64>,
     native: bool,
@@ -118,6 +124,8 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
                 return Ok(opt);
             }
             "--json" => opt.json = true,
+            "--fix" => opt.fix = true,
+            "--dry-run" => opt.dry_run = true,
             "--native" => opt.native = true,
             "--fresh" => opt.fresh = true,
             "--list" => opt.list = true,
@@ -222,6 +230,12 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     }
     if opt.json && matches!(opt.cmd.as_str(), "run" | "compact") {
         return Err(invalid("--json supports check, build, test and spec"));
+    }
+    if opt.fix && opt.cmd != "check" {
+        return Err(invalid("--fix requires check"));
+    }
+    if opt.dry_run && !opt.fix {
+        return Err(invalid("--dry-run requires --fix"));
     }
     if opt.timeout.is_some() && !matches!(opt.cmd.as_str(), "run" | "test") {
         return Err(invalid("--timeout-ms requires run or test"));
@@ -605,6 +619,9 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         }
         _ => {}
     }
+    if opt.cmd == "check" && opt.fix {
+        return fix::check(opt, src);
+    }
     let nodes = syntax::parse(src)?;
     if opt.cmd == "diff" {
         return compare(opt, &nodes);
@@ -852,7 +869,10 @@ pub fn run() -> i32 {
         file.clone_from(&opt.file);
         if !file.is_empty() && !matches!(opt.cmd.as_str(), "doc" | "recipes") {
             src = read_source(&file)?;
-            sources = modules::expand(&file, &mut src)?;
+            // A fixer works on the bytes of one file, so imports stay as they are.
+            if !(opt.cmd == "check" && opt.fix) {
+                sources = modules::expand(&file, &mut src)?;
+            }
         }
         execute(&opt, &src, sources.as_ref())
     });
