@@ -144,80 +144,6 @@ fn snippet(req: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// Edits to turn one name into the other, counting a swap of neighbors once.
-fn distance(a: &str, b: &str) -> usize {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len().abs_diff(b.len()) > 3 {
-        return usize::MAX;
-    }
-    let mut rows = [
-        vec![0; b.len() + 1],
-        (0..=b.len()).collect(),
-        vec![0; b.len() + 1],
-    ];
-    for i in 1..=a.len() {
-        rows[2][0] = i;
-        for j in 1..=b.len() {
-            let same = usize::from(a[i - 1] != b[j - 1]);
-            let mut v = (rows[1][j - 1] + same)
-                .min(rows[1][j] + 1)
-                .min(rows[2][j - 1] + 1);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(rows[0][j - 2] + 1);
-            }
-            rows[2][j] = v;
-        }
-        rows.rotate_left(1);
-    }
-    rows[1][b.len()]
-}
-
-/// The one candidate that is clearly closest.
-fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let limit = match name.len() {
-        0..=2 => return None,
-        3..=5 => 1,
-        6..=9 => 2,
-        _ => 3,
-    };
-    let (mut best, mut found) = (limit + 1, None);
-    for c in all {
-        let d = distance(name, c);
-        if d < best {
-            (best, found) = (d, Some(c));
-        } else if d == best && found != Some(c) {
-            found = None;
-        }
-    }
-    found.filter(|c| *c != name)
-}
-
-fn nearest_spec(name: &str) -> Option<String> {
-    let spec = crate::advisor::spec();
-    let mut all: Vec<&str> = spec
-        .as_object()
-        .map(|m| m.keys().collect())
-        .unwrap_or_default();
-    for section in ["forms", "effects", "report", "modules"] {
-        if let Some(m) = spec[section].as_object() {
-            all.extend(m.keys());
-        }
-    }
-    if let Some(groups) = spec["operators"].as_object() {
-        for (_, group) in groups.iter() {
-            if let Some(ops) = group.as_object() {
-                all.extend(ops.keys());
-                if let Some(names) = ops.get("names").and_then(Value::as_array) {
-                    all.extend(names.iter().filter_map(Value::as_str));
-                }
-            } else if let Some(names) = group.as_array() {
-                all.extend(names.iter().filter_map(Value::as_str));
-            }
-        }
-    }
-    nearest(name, all.into_iter()).map(str::to_owned)
-}
-
 // Definitions live in four namespaces. The script is everything else.
 #[derive(PartialEq, Clone, Copy)]
 enum Class {
@@ -785,7 +711,17 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     known(map, allowed, op)?;
     match op {
         "spec" => return Ok(crate::advisor::spec()),
-        "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
+        "doc" => {
+            let name = req["name"].as_str().unwrap_or("");
+            return crate::advisor::doc(name).map_err(|mut e| {
+                if e.code == "E_NAME"
+                    && let Some(t) = crate::diagnose::topic(name)
+                {
+                    e.message = format!("unknown topic '{name}', did you mean '{t}'?");
+                }
+                e
+            });
+        }
         "ping" => return Ok(json!({"pong":true,"rev":doc.rev()})),
         "stats" => {
             let forms = syntax::parse(&doc.source)?;
@@ -947,7 +883,7 @@ fn response(bytes: &[u8], encoded: &mut String, doc: &mut Document) {
                 if req.and_then(|r| r["op"].as_str()) == Some("snippet")
                     && diag["code"].as_str() == Some("E_NAME")
                     && let Some(name) = req.and_then(|r| r["name"].as_str())
-                    && let Some(near) = nearest_spec(name)
+                    && let Some(near) = crate::diagnose::topic(name)
                 {
                     diag["similar"] = json!(near);
                     diag["message"] =

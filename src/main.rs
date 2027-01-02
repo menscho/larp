@@ -570,7 +570,17 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
             return Ok(0);
         }
         "doc" => {
-            println!("{}", advisor::doc(&opt.file)?);
+            match advisor::doc(&opt.file) {
+                Ok(v) => println!("{v}"),
+                Err(mut e) => {
+                    if e.code == "E_NAME"
+                        && let Some(t) = diagnose::topic(&opt.file)
+                    {
+                        e.message = format!("unknown topic '{}', did you mean '{t}'?", opt.file);
+                    }
+                    return Err(e);
+                }
+            }
             return Ok(0);
         }
         "recipes" if opt.file.is_empty() => {

@@ -10,25 +10,39 @@ use crate::{
 /// Common names from other languages and what they are called here.
 const ALIASES: &[(&str, &str)] = &[
     ("=", "=="),
+    ("===", "=="),
     ("eq", "=="),
     ("eq?", "=="),
     ("equal", "=="),
     ("!==", "!="),
     ("not=", "!="),
     ("/=", "!="),
+    ("<>", "!="),
+    ("~=", "!="),
     ("mod", "%"),
     ("rem", "%"),
     ("modulo", "%"),
     ("div", "/"),
     ("quot", "/"),
     ("xor", "^"),
+    ("bxor", "^"),
     ("shl", "<<"),
+    ("lshift", "<<"),
     ("shr", ">>"),
+    ("rshift", ">>"),
+    ("band", "&"),
+    ("bor", "|"),
+    ("bnot", "bitnot"),
+    ("~", "bitnot"),
     ("&&", "and"),
     ("||", "or"),
+    ("andalso", "and"),
+    ("orelse", "or"),
     ("!", "not"),
     ("inc", "+="),
     ("inc!", "+="),
+    ("dec", "-="),
+    ("dec!", "-="),
     ("set!", "set"),
     ("setq", "set"),
     ("assign", "set"),
@@ -36,21 +50,39 @@ const ALIASES: &[(&str, &str)] = &[
     ("progn", "do"),
     ("block", "do"),
     ("when", "if"),
+    ("unless", "if"),
     ("switch", "cond"),
     ("case", "cond"),
-    ("match", "cond"),
+    ("elif", "cond"),
     ("println", "print"),
+    ("println!", "print"),
+    ("print!", "print"),
     ("printf", "print"),
+    ("sprintf", "print"),
+    ("fmt", "print"),
+    ("dbg", "print"),
+    ("dbg!", "print"),
     ("echo", "print"),
     ("puts", "print"),
     ("display", "print"),
     ("eprintln", "eprint"),
+    ("eprintln!", "eprint"),
+    ("eprintf", "eprint"),
     ("length", "len"),
+    ("strlen", "len"),
+    ("sizeof", "len"),
+    ("size_of", "len"),
+    ("byte_len", "len"),
     ("size", "len"),
+    ("len_of", "len"),
+    ("length_of", "len"),
+    ("array_len", "len"),
     ("array", "buf"),
     ("vec", "buf"),
     ("buffer", "buf"),
     ("alloc", "buf"),
+    ("malloc", "buf"),
+    ("calloc", "buf"),
     ("map", "dict"),
     ("hashmap", "dict"),
     ("hash_map", "dict"),
@@ -58,28 +90,112 @@ const ALIASES: &[(&str, &str)] = &[
     ("table", "dict"),
     ("intern", "slot"),
     ("insert", "slot"),
+    ("get_or_insert", "slot"),
+    ("entry", "slot"),
     ("lookup", "find"),
     ("contains", "find"),
+    ("contains_key", "find"),
+    ("has_key", "find"),
+    ("key_exists", "find"),
     ("split", "part"),
     ("field_at", "part"),
+    ("substring", "slice"),
+    ("substr", "slice"),
+    ("slice_from", "slice"),
+    ("slice_of", "slice"),
     ("nth", "get"),
     ("aref", "get"),
     ("at", "get"),
+    ("get_at", "get"),
+    ("char_at", "get"),
     ("store", "put"),
     ("aset", "put"),
+    ("put_at", "put"),
+    ("insert_at", "put"),
+    ("push_back", "push"),
+    ("pop_back", "pop"),
+    ("remove_at", "pop"),
+    ("remove", "pop"),
+    ("swap_values", "set"),
+    ("swap", "set"),
+    ("clear_list", "clear"),
+    ("append_all", "append"),
+    ("extend", "append"),
+    ("push_str", "append"),
+    ("concat", "append"),
+    ("realloc", "resize"),
+    ("memcpy", "copy"),
+    ("memmove", "copy"),
+    ("memset", "map"),
+    ("index_of", "find_eq"),
+    ("find_index", "find_eq"),
+    ("position", "find_eq"),
+    ("starts_with", "text_starts"),
+    ("startswith", "text_starts"),
+    ("ends_with", "text_ends"),
+    ("endswith", "text_ends"),
+    ("contains_str", "text_has"),
+    ("trim", "text_trim"),
+    ("strip", "text_trim"),
+    ("to_lower", "text_lower"),
+    ("lowercase", "text_lower"),
+    ("to_upper", "text_upper"),
+    ("uppercase", "text_upper"),
+    ("equals", "text_eq"),
+    ("strcmp", "text_eq"),
+    ("streq", "text_eq"),
+    ("parse_int", "parse"),
+    ("parseInt", "parse"),
+    ("parse_float", "parse"),
+    ("parseFloat", "parse"),
+    ("atoi", "parse"),
+    ("atof", "parse"),
+    ("to_int", "i64"),
+    ("to_i64", "i64"),
+    ("to_u64", "u64"),
+    ("to_u32", "u32"),
+    ("to_i32", "i32"),
+    ("to_float", "f64"),
+    ("to_f64", "f64"),
+    ("expect", "unwrap"),
+    ("expect_err", "error"),
+    ("unwrap_err", "error"),
+    ("Some", "ok"),
+    ("Ok", "ok"),
+    ("None", "err"),
+    ("Err", "err"),
+    ("is_some", "is_ok"),
+    ("is_none", "is_err"),
     ("loop", "while"),
+    ("repeat", "while"),
     ("foreach", "for"),
+    ("range", "for"),
+    ("enumerate", "for"),
     ("define", "let"),
     ("def", "let"),
     ("const", "let"),
+    ("mutable", "var"),
+    ("mut", "var"),
     ("defun", "fn"),
     ("defn", "fn"),
     ("func", "fn"),
     ("function", "fn"),
     ("popcount", "popcnt"),
+    ("sqrtf", "sqrt"),
     ("ret", "return"),
     ("quit", "exit"),
+    ("panic", "exit"),
+    ("panic!", "exit"),
+    ("abort", "exit"),
+    ("assert!", "assert"),
+    ("assert_eq!", "assert_eq"),
+    ("assert_ne!", "assert_ne"),
     ("readline", "lines"),
+    ("read_line", "lines"),
+    ("read_file", "file_read"),
+    ("write_file", "file_write"),
+    ("sleep", "time_sleep"),
+    ("random", "random_bytes"),
     ("argv", "arg"),
     ("argc", "arg_count"),
     ("int", "i64"),
@@ -88,49 +204,16 @@ const ALIASES: &[(&str, &str)] = &[
     ("isize", "i64"),
     ("byte", "u8"),
     ("char", "u8"),
+    ("chr", "u8"),
+    ("ord", "u8"),
+    ("str", "u8"),
+    ("string", "u8"),
     ("float", "f64"),
     ("double", "f64"),
     ("boolean", "bool"),
-    ("push_back", "push"),
-    ("pop_back", "pop"),
-    ("append_all", "append"),
-    ("extend", "append"),
-    ("push_str", "append"),
-    ("contains_key", "find"),
-    ("get_or_insert", "slot"),
-    ("entry", "slot"),
-    ("substring", "slice"),
-    ("substr", "slice"),
-    ("slice_from", "slice"),
-    ("index_of", "find_eq"),
-    ("find_index", "find_eq"),
-    ("parse_int", "parse"),
-    ("parseInt", "parse"),
-    ("parse_float", "parse"),
-    ("parseFloat", "parse"),
-    ("to_int", "i64"),
-    ("to_i64", "i64"),
-    ("to_u64", "u64"),
-    ("to_float", "f64"),
-    ("expect", "unwrap"),
-    ("expect_err", "error"),
-    ("unwrap_err", "error"),
-    ("Some", ".Some"),
-    ("None", ".None"),
-    ("Ok", ".Ok"),
-    ("Err", ".Err"),
-    ("mut", "var"),
     ("++", "+="),
     ("--", "-="),
     ("//", "/"),
-    ("println!", "print"),
-    ("print!", "print"),
-    ("sprintf", "print"),
-    ("fmt", "print"),
-    ("dbg", "print"),
-    ("len_of", "len"),
-    ("length_of", "len"),
-    ("array_len", "len"),
 ];
 
 /// Edits to turn one name into the other, counting a swap of neighbors once.
@@ -162,7 +245,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The one candidate that is clearly closest.
-fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let limit = match name.len() {
         0..=2 => return None,
         3..=5 => 1,
@@ -179,6 +262,31 @@ fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str
         }
     }
     found.filter(|c| *c != name)
+}
+
+/// The closest topic of the contract, for an unknown `larp doc` name.
+pub fn topic(name: &str) -> Option<String> {
+    let spec = spec();
+    let mut all = Vec::new();
+    if let Some(map) = spec.as_object() {
+        all.extend(map.keys());
+    }
+    for section in ["forms", "effects", "modules", "operators"] {
+        if let Some(map) = spec[section].as_object() {
+            all.extend(map.keys());
+            if section == "operators" {
+                for ops in map.iter().map(|(_, v)| v) {
+                    if let Some(names) = ops["names"].as_array() {
+                        all.extend(names.iter().filter_map(|n| n.as_str()));
+                    }
+                    if let Some(entries) = ops.as_object() {
+                        all.extend(entries.keys().filter(|k| !matches!(*k, "names" | "usage")));
+                    }
+                }
+            }
+        }
+    }
+    nearest(name, all.into_iter()).map(str::to_owned)
 }
 
 /// The innermost form around a position, with an operator name.
@@ -342,6 +450,35 @@ pub fn count(e: &Diagnostic) -> usize {
     1 + e.more.len()
 }
 
+/// What a checker error means and how to fix it, when the code allows.
+fn hint(e: &Diagnostic, usage: Option<&str>) -> Option<String> {
+    let message = e.message.as_str();
+    Some(match e.code {
+        "E_MUT" => "change let to var".into(),
+        "E_ALIAS" => {
+            "a writable argument must be the sole reference; pass a different buffer".into()
+        }
+        "E_EFFECT" => "add the effect to the signature or split the function".into(),
+        "E_ARITY" | "E_LIST" => match usage {
+            Some(text) => text.into(),
+            None if message.starts_with("use ") => message.into(),
+            None => return None,
+        },
+        "E_TYPE" => {
+            let (_, rest) = message.split_once(", convert with ")?;
+            format!("convert with {rest}")
+        }
+        "E_FIELD" => "check the field name".into(),
+        "E_DUP" => "rename one".into(),
+        "E_UNUSED" => "remove or use the value".into(),
+        "E_BRANCH" => "add an else".into(),
+        "E_MAIN" => "top-level statements or main only".into(),
+        "E_IMPORT" => "expected a relative .larp path".into(),
+        "E_NAME" if message.starts_with("unknown field") => "check the field name".into(),
+        _ => return None,
+    })
+}
+
 fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Value {
     let mut diag = e.json(src);
     let at = nodes.and_then(|n| around(n, e.span.start, e.span.end));
@@ -374,7 +511,18 @@ fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Va
                 guess = name.and_then(|name| similar(nodes, e, name));
             }
         }
+        ("E_NAME", _, _) if e.message.starts_with("unknown topic") => {
+            let name = e.message.split('\'').nth(1).unwrap_or("");
+            if let Some(t) = topic(name) {
+                diag["similar"] = json!(t);
+                diag["hint"] = json!(format!("run larp doc {t}"));
+            }
+        }
         _ => {}
+    }
+    let usage_text = diag["usage"].as_str().map(str::to_owned);
+    if let Some(text) = hint(e, usage_text.as_deref()) {
+        diag["hint"] = json!(text);
     }
     let layout = (e.code == "E_PAREN")
         .then(|| syntax::misfit(src))
@@ -422,7 +570,7 @@ pub fn all(e: &Diagnostic, src: &str) -> Vec<Value> {
 
 /// What a runtime trap means and how to avoid it, when that is not obvious
 /// from the source line.
-fn hint(code: &str) -> Option<&'static str> {
+fn trap_hint(code: &str) -> Option<&'static str> {
     Some(match code {
         "R_ASSERT" => "an assert is false",
         "R_ASSERT_EQ" => "assert_eq found two values that differ; see the line",
@@ -478,7 +626,7 @@ pub fn trap(err: &[u8], source: &str) -> Option<Value> {
         let (row, column) = syntax::position(text, at as usize);
         let mut found = json!({"code":code,"start":at,"line":row,"column":column,
             "text":syntax::line(text, at as usize)});
-        if let Some(hint) = hint(code) {
+        if let Some(hint) = trap_hint(code) {
             found["hint"] = json!(hint);
         }
         if let Some(m) = module {

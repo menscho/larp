@@ -1,6 +1,6 @@
 # Using Larp
 
-The compiler keeps the existing prefix syntax. Type declarations come first, followed by functions, tests and an optional script. `larp doc NAME` prints a single entry from the [embedded contract](spec.json), and `larp recipes [NAME]` prints copy-paste patterns from [recipes.md](recipes.md). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
+The compiler keeps the existing prefix syntax. Type declarations come first, followed by functions, tests and an optional script. `larp doc NAME` prints a single entry from the [embedded contract](spec.json); an unknown name suggests the nearest topic. `larp recipes [NAME]` prints copy-paste patterns from [recipes.md](recipes.md). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
 
 ## Values and modules
 
@@ -119,7 +119,7 @@ On the command line, `larp eval FILE` runs a program in the evaluator, and `larp
 
 `larp test` runs tests in the evaluator by default and reports every failure. `larp test --backend fast` builds the tests and runs generated, optimized code instead: it needs a build and stops at the first failure, but it is much faster for tests that do real work, because the evaluator does not optimize a closed test. Use `-k` and `--jobs` with the evaluator, and `--list` with either.
 
-`larp optimize FILE --json` shows actual reuse and transformation counts plus compact source and shorter assignments. `tokens_saved` counts Larp lexical tokens, independent of model tokenization. A diagnostic may include a `fix` with validated replacement text and zero-based UTF-8 byte offsets. Review changes for intent. The compiler does not rewrite files.
+`larp optimize FILE --json` shows actual reuse and transformation counts plus compact source and shorter assignments. `tokens_saved` counts Larp lexical tokens, independent of model tokenization. A diagnostic may include a `hint` with the action for its error code and a `fix` with validated replacement text and zero-based UTF-8 byte offsets. Review changes for intent. The compiler does not rewrite files.
 
 A runtime trap still prints `CODE@BYTE` to stderr, so a program keeps its output. On top of it, `larp eval` and `larp test` name the file, line, column and source line of the trap and add a short hint for what the code means. `larp test --json` puts them in each failure as `code`, `start`, `line`, `column`, `text`, `hint` and, for a module or an imported file, `module` or `file`. A test that the evaluator cannot run reports the same through the native program.
 
