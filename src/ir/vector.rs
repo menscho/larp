@@ -91,7 +91,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         let mut ends = vec![0; ops.len()];
         for (end, op) in ops.iter().enumerate() {
             if let Branch {
-                op: Lt,
+                op: Lt | Ge,
                 ty: U,
                 a: R(_),
                 b: _,
@@ -106,20 +106,74 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
             }
         }
         let mut values = vec![None::<(u64, u64)>; self.reads.len()];
+        let mut pos = vec![false; self.reads.len()];
+        let mut pred = vec![None::<Reg>; self.reads.len()];
+        let mut below = vec![None::<Reg>; self.reads.len()];
+        let mut ge_reg = vec![None::<Reg>; self.reads.len()];
         let mut dirty = Vec::new();
         let mut held: Vec<(usize, usize, (u64, u64))> = Vec::new();
+        let mut held_below: Vec<(usize, usize, Reg)> = Vec::new();
+        let mut held_ge: Vec<(usize, usize, Reg)> = Vec::new();
         let k = &self.local;
         for (pc, op) in ops.iter().enumerate() {
             while held.last().is_some_and(|&(end, _, _)| pc > end) {
                 let (_, r, _) = held.pop().unwrap();
                 values[r] = None;
             }
+            while held_below.last().is_some_and(|&(end, _, _)| pc > end) {
+                let (_, r, _) = held_below.pop().unwrap();
+                below[r] = None;
+            }
+            while held_ge.last().is_some_and(|&(end, _, _)| pc > end) {
+                let (_, r, _) = held_ge.pop().unwrap();
+                ge_reg[r] = None;
+            }
             if self.edges[pc] != 0 {
                 let end = ends[pc];
-                if end != 0
+                let up_match = if end != 0
                     && let Branch {
-                        a: R(i), b: lim, ..
+                        op: Lt,
+                        a: R(cond),
+                        b: lim,
+                        ..
                     } = ops[end]
+                    && let Some(i) = if matches!(
+                        ops[end - 1],
+                        Bin {
+                            op: Add,
+                            ty: U,
+                            d,
+                            a: R(r),
+                            b: K(1),
+                        } if d == cond && r == cond
+                    ) {
+                        Some(cond)
+                    } else if let Set { d, s: R(next) } = ops[end - 1]
+                        && next == cond
+                        && d != cond
+                        && self.writes[k(cond)] == 1
+                        && ops[pc..end - 1].iter().all(|o| {
+                            let mut clean = target(o).is_none();
+                            writes(o, |w| clean &= w != d);
+                            clean
+                        })
+                        && ops[pc..end - 1].iter().any(|o| {
+                            matches!(
+                                *o,
+                                Bin {
+                                    op: Add,
+                                    ty: U,
+                                    d: nd,
+                                    a: R(r),
+                                    b: K(1),
+                                } if nd == cond && r == d
+                            )
+                        })
+                    {
+                        Some(d)
+                    } else {
+                        None
+                    }
                     && let Some((lo, hi)) = values[k(i)]
                     && let Some(n) = match lim {
                         K(n) if hi < n => Some(n),
@@ -164,8 +218,97 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                         }
                         _ => None,
                     }
-                    && matches!(ops[end-1],Bin {op:Add,ty:U,d,a:R(r),b:K(1)} if d==i && r==i)
                     && self.writes[k(i)] == 2
+                {
+                    Some((i, (lo, n - 1), lim, true))
+                } else if end != 0
+                    && let Branch {
+                        op: Ge,
+                        a: R(cond),
+                        b: lim,
+                        ..
+                    } = ops[end]
+                    && let Some(i) = if matches!(
+                        ops[end - 1],
+                        Bin {
+                            op: Sub,
+                            ty: U,
+                            d,
+                            a: R(r),
+                            b: K(1),
+                        } if d == cond && r == cond
+                    ) {
+                        Some(cond)
+                    } else if end >= pc + 2
+                        && let Set { d, s: R(prev) } = ops[end - 1]
+                        && prev == cond
+                        && d != cond
+                        && self.writes[k(cond)] == 1
+                        && matches!(
+                            ops[end - 2],
+                            Bin {
+                                op: Sub,
+                                ty: U,
+                                d: pd,
+                                a: R(r),
+                                b: K(1),
+                            } if pd == cond && r == d
+                        )
+                    {
+                        Some(d)
+                    } else {
+                        None
+                    }
+                    && let Some((lo, hi)) = values[k(i)]
+                    && let Some(min_n) = match lim {
+                        K(min_n) if min_n >= 1 && min_n <= lo => Some(min_n),
+                        R(r) if let Some((min_n, max_n)) = values[k(r)]
+                            && min_n >= 1
+                            && hi >= min_n
+                            && (lo >= max_n
+                                || (pc.saturating_sub(6)..pc).rev().any(|p| {
+                                    let guard = matches!(
+                                        ops[p],
+                                        Branch {
+                                            op: Ge,
+                                            ty: U,
+                                            a,
+                                            b: R(y),
+                                            when: false,
+                                            to,
+                                        } if y == r
+                                            && to as usize > end
+                                            && (a == R(i) || (lo == hi && a == K(lo)))
+                                    );
+                                    if !guard {
+                                        return false;
+                                    }
+                                    ops[p + 1..pc].iter().all(|mid| {
+                                        let mut clean = target(mid).is_none()
+                                            && !matches!(
+                                                mid,
+                                                Op::Ret { .. } | Op::Exit { .. } | Op::Trap { .. }
+                                            );
+                                        writes(mid, |w| clean &= w != i && w != r);
+                                        clean
+                                    })
+                                })) =>
+                        {
+                            let mut kept = true;
+                            for inner in &ops[pc..=end] {
+                                writes(inner, |w| kept &= w != r);
+                            }
+                            kept.then_some(min_n)
+                        }
+                        _ => None,
+                    }
+                    && self.writes[k(i)] == 2
+                {
+                    Some((i, (min_n, hi), lim, false))
+                } else {
+                    None
+                };
+                if let Some((i, range, lim, up)) = up_match
                     && self.edges[pc..=end].iter().sum::<usize>()
                         == ops[pc..=end]
                             .iter()
@@ -176,9 +319,30 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                     // Only the preheader and the latch enter this loop.
                     // Kill everything except invariants and the counter.
                     for inner in &ops[pc..=end] {
-                        writes(inner, |r| values[k(r)] = None);
+                        writes(inner, |r| {
+                            let j = k(r);
+                            values[j] = None;
+                            pos[j] = false;
+                            pred[j] = None;
+                            below[j] = None;
+                            ge_reg[j] = None;
+                            for slot in &mut pred {
+                                if *slot == Some(r) {
+                                    *slot = None;
+                                }
+                            }
+                            for slot in &mut below {
+                                if *slot == Some(r) {
+                                    *slot = None;
+                                }
+                            }
+                            for slot in &mut ge_reg {
+                                if *slot == Some(r) {
+                                    *slot = None;
+                                }
+                            }
+                        });
                     }
-                    let range = (lo, n - 1);
                     let mut alone = true;
                     for inner in &ops[pc..end - 1] {
                         writes(inner, |w| alone &= w != i);
@@ -186,15 +350,38 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                     if alone {
                         held.push((end, k(i), range));
                     }
+                    if let R(lim_r) = lim {
+                        if up {
+                            below[k(i)] = Some(lim_r);
+                            if alone {
+                                held_below.push((end, k(i), lim_r));
+                            }
+                        } else {
+                            ge_reg[k(i)] = Some(lim_r);
+                            if alone {
+                                held_ge.push((end, k(i), lim_r));
+                            }
+                        }
+                    }
                     values[k(i)] = Some(range);
                     safe[end] = true;
                 } else {
                     for r in dirty.drain(..) {
                         values[r] = None;
                     }
+                    pos.fill(false);
+                    pred.fill(None);
+                    below.fill(None);
+                    ge_reg.fill(None);
                     for &(_, r, range) in &held {
                         values[r] = Some(range);
                         dirty.push(r);
+                    }
+                    for &(_, r, lim_r) in &held_below {
+                        below[r] = Some(lim_r);
+                    }
+                    for &(_, r, lim_r) in &held_ge {
+                        ge_reg[r] = Some(lim_r);
                     }
                 }
             }
@@ -202,8 +389,64 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                 K(c) => Some((c, c)),
                 R(r) => values[k(r)],
             };
+            if let Branch {
+                op: Lt,
+                ty: U,
+                b: R(r),
+                when: false,
+                ..
+            } = *op
+            {
+                pos[k(r)] = true;
+            }
+            let sym_pos = match *op {
+                Set { s: R(r), .. } => pos[k(r)],
+                _ => false,
+            };
+            let sym_pred = match *op {
+                Set { s: R(r), .. } => pred[k(r)],
+                Bin {
+                    op: Sub,
+                    ty: U,
+                    a: R(n),
+                    b: K(1),
+                    ..
+                } if pos[k(n)] => Some(n),
+                _ => None,
+            };
+            let sym_below = match *op {
+                Set { s: R(r), .. } => below[k(r)],
+                Bin {
+                    op: Sub,
+                    ty: U,
+                    a: R(x),
+                    b: R(i),
+                    ..
+                } if let Some(n) = pred[k(x)]
+                    && below[k(i)] == Some(n) =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            };
+            let sym_ge = match *op {
+                Set { s: R(r), .. } => ge_reg[k(r)],
+                _ => None,
+            };
             let result = match *op {
                 Set { s, .. } => get(s),
+                Bin {
+                    op: Sub,
+                    ty: U,
+                    a: R(a_r),
+                    b: R(b_r),
+                    ..
+                } if ge_reg[k(a_r)] == Some(b_r)
+                    && let Some((_, hi)) = values[k(a_r)] =>
+                {
+                    let lo_b = values[k(b_r)].map_or(0, |(l, _)| l);
+                    Some((0, hi.saturating_sub(lo_b)))
+                }
                 Bin {
                     op, ty: U, a, b, ..
                 } => get(a).zip(get(b)).and_then(|((l, h), (x, y))| {
@@ -211,6 +454,7 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                         Add => (l.checked_add(x)?, h.checked_add(y)?),
                         Sub => (l.checked_sub(y)?, h.checked_sub(x)?),
                         Mul => (l.checked_mul(x)?, h.checked_mul(y)?),
+                        Rem if y > 0 => (0, y - 1),
                         _ => return None,
                     })
                 }),
@@ -227,6 +471,16 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                     ..
                 } => {
                     safe[pc] = values[k(r)].is_some_and(|(_, h)| h < n);
+                    None
+                }
+                Guard {
+                    op: Lt,
+                    ty: U,
+                    a: R(r),
+                    b: R(n),
+                    ..
+                } => {
+                    safe[pc] = below[k(r)] == Some(n);
                     None
                 }
                 _ => None,
@@ -248,6 +502,25 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
                     dirty.push(j);
                 }
                 values[j] = result;
+                pos[j] = sym_pos;
+                pred[j] = sym_pred;
+                below[j] = sym_below;
+                ge_reg[j] = sym_ge;
+                for slot in &mut pred {
+                    if *slot == Some(r) {
+                        *slot = None;
+                    }
+                }
+                for slot in &mut below {
+                    if *slot == Some(r) {
+                        *slot = None;
+                    }
+                }
+                for slot in &mut ge_reg {
+                    if *slot == Some(r) {
+                        *slot = None;
+                    }
+                }
             });
             if let Some((len, range)) = item_len {
                 let j = k(len);
@@ -1064,6 +1337,91 @@ impl<F: Fn(Reg) -> usize> Facts<F> {
         Some((rel_join, out1, lo, hi))
     }
 
+    // Rewrite byte-reversal loops out[i] = src[n - 1 - i] to host_reverse8.
+    fn reverse8(
+        &self,
+        ops: &mut [Op],
+        safe: &[bool],
+        start: usize,
+        end: usize,
+        i: Reg,
+        n: Src,
+    ) -> Option<()> {
+        let mut live = [None; 3];
+        let mut count = 0;
+        for (offset, op) in ops[start..end - 1].iter().enumerate() {
+            if matches!(op, Guard { .. }) {
+                if !safe[start + offset] {
+                    return None;
+                }
+                continue;
+            }
+            if count == 3 {
+                return None;
+            }
+            live[count] = Some(op);
+            count += 1;
+        }
+        let [
+            Some(Bin {
+                op: Sub,
+                ty: U,
+                d: idx,
+                a: limit,
+                b: R(bi),
+            }),
+            Some(Load {
+                ty: Ty::U(8),
+                d: val,
+                base: src,
+                i: R(li),
+            }),
+            Some(Op::Store {
+                ty: Ty::U(8),
+                base: dst,
+                i: R(si),
+                v: R(sv),
+            }),
+        ] = live
+        else {
+            return None;
+        };
+        let (idx, val, src, dst) = (*idx, *val, *src, *dst);
+        if *bi != i || *li != idx || *si != i || *sv != val || idx == val || idx == i || val == i {
+            return None;
+        }
+        if [src, dst, n]
+            .iter()
+            .any(|x| *x == R(idx) || *x == R(val) || *x == R(i))
+        {
+            return None;
+        }
+        // The loop optimizer hoists n - 1 just after the empty-range branch.
+        let entry = match (*limit, n) {
+            (K(m), K(len)) if m.checked_add(1) == Some(len) => start,
+            (R(lim), _) => {
+                let p = start.checked_sub(1)?;
+                if self.edges[p] != 0
+                    || [i, idx, val].contains(&lim)
+                    || R(lim) == n
+                    || !matches!(ops[p], Bin { op: Sub, ty: U, d, a, b: K(1) } if d == lim && a == n)
+                {
+                    return None;
+                }
+                p
+            }
+            _ => return None,
+        };
+        self.starts_at_zero(ops, entry, end, i, n)?;
+        if !self.closed(&ops[start..=end], &[i]) {
+            return None;
+        }
+        ops[start] = kernel(Host::Vector("host_reverse8"), &[src, n, dst], &[]);
+        ops[start + 1] = Set { d: i, s: n };
+        ops[start + 2..=end].fill(Set { d: i, s: R(i) });
+        Some(())
+    }
+
     // Rewrite byte-to-two-nibble-ASCII loops with proven bounds to host_hex_encode.
     fn hex_encode(
         &self,
@@ -1700,6 +2058,7 @@ pub(super) fn rewrite(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize
                 && ((safe[end] && facts.popcounts(ops, start, end, i, n).is_some())
                     || facts.axpy(ops, start, end, i, n).is_some()
                     || facts.box3(ops, &safe, start, end, i, n).is_some()
+                    || facts.reverse8(ops, &safe, start, end, i, n).is_some()
                     || (facts.starts_at_zero(ops, start, end, i, n).is_some()
                         && facts.weighted(ops, start, end, i, n).is_some()))
             {
@@ -1754,18 +2113,10 @@ mod tests {
             "(buf a u8 256) (for y 0 16 (for x 0 16 (print (get a (- (+ (* y 16) x) 1)))))",
             guard
         ));
-        // Reverse keeps its line index guard, but proves the output write is in range.
-        assert!(!has(
-            include_str!("../../bench/held/reverse.larp"),
-            |o| matches!(
-                o,
-                Guard {
-                    op: Lt,
-                    b: K(256),
-                    ..
-                }
-            )
-        ));
+        // Reverse proves both the output write and the mirrored read index are in range.
+        assert!(!has(include_str!("../../bench/held/reverse.larp"), guard));
+        assert!(!has(include_str!("../../bench/held/ranges.larp"), guard));
+        assert!(!has(include_str!("../../bench/held/knapsack.larp"), guard));
     }
 
     #[test]
@@ -1835,6 +2186,23 @@ mod tests {
             include_str!("../../bench/held/blur.larp"),
             Host::Vector("host_box3_u8")
         ));
+    }
+
+    #[test]
+    fn reverse_bytes() {
+        assert!(uses(
+            include_str!("../../bench/held/reverse.larp"),
+            Host::Vector("host_reverse8")
+        ));
+    }
+
+    #[test]
+    fn reverse_needs_a_full_range_and_safe_stores() {
+        let reverse = Host::Vector("host_reverse8");
+        let src = include_str!("../../bench/held/reverse.larp");
+        assert!(!uses(&src.replace("for i 0 n", "for i 1 n"), reverse));
+        assert!(!uses(&src.replace("out u8 256", "out u8 255"), reverse));
+        assert!(!uses(&src.replace("(- n 1)", "(- n 2)"), reverse));
     }
 
     #[test]

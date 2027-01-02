@@ -11,6 +11,23 @@ pub fn spec() -> Value {
     json::parse(SPEC).ok().expect("a valid contract")
 }
 
+pub fn operator<'a>(spec: &'a Value, name: &str) -> Option<(&'a str, String)> {
+    spec["operators"]
+        .as_object()?
+        .iter()
+        .find_map(|(group, ops)| {
+            let text = if ops["names"].as_array()?.iter().any(|s| s == name) {
+                ops["usage"].as_str()?.replace("(OP ", &format!("({name} "))
+            } else {
+                ops.get(name)?
+                    .as_str()
+                    .filter(|_| name != "usage")?
+                    .to_owned()
+            };
+            Some((group, text))
+        })
+}
+
 pub fn doc(name: &str) -> Result<Value> {
     let spec: Value = spec();
     for section in ["forms", "effects", "report", "modules"] {
@@ -18,10 +35,17 @@ pub fn doc(name: &str) -> Result<Value> {
             return Ok(json!({"name":name,"section":section,"usage":v}));
         }
     }
-    for (group, ops) in spec["operators"].as_object().unwrap().iter() {
-        if ops.as_array().is_some_and(|a| a.iter().any(|s| s == name)) || ops.get(name).is_some() {
-            return Ok(json!({"name":name,"section":group,"usage":ops.get(name).unwrap_or(ops)}));
-        }
+    if let Some((group, usage)) = operator(&spec, name) {
+        return Ok(json!({"name":name,"section":group,"usage":usage}));
+    }
+    if let Some(module) = crate::modules::offers(name)
+        && !name.starts_with('_')
+        && let Some(entries) = spec["modules"][module].as_array()
+        && let Some(entry) = entries
+            .iter()
+            .find(|e| e.as_str().and_then(|s| s.split(['(', ' ', ')']).nth(1)) == Some(name))
+    {
+        return Ok(json!({"name":name,"section":module,"usage":entry}));
     }
     spec.get(name)
         .cloned()
@@ -63,7 +87,9 @@ fn shorter(n: &Node, out: &mut Vec<Value>) {
 fn scan_advice(n: &Node, flags: &mut [bool; 3]) {
     if let Ok((head, args)) = n.call() {
         match (head, args) {
-            ("dict", [_, _] | [_, _, _]) => flags[0] = true,
+            ("dict", [_, args @ ..]) if !crate::types::dict_args(args).1.is_empty() => {
+                flags[0] = true
+            }
             ("read", _) => flags[1] = true,
             ("for", [_, src, ..]) if matches!(src.call(), Ok(("chunks", _))) => flags[2] = true,
             _ => {}
@@ -95,7 +121,7 @@ pub fn optimize(nodes: &[Node], mut report: Value) -> Value {
         advice.push("Use (flush) at protocol boundaries on pipes.");
     }
     if flags[0] {
-        advice.push("Use (dict d) without a size when the key count is not bounded in advance.");
+        advice.push("Omit the size from (dict d) or (dict d T) when the key count is unknown.");
     }
     let fast_paths = crate::program::compile(nodes, crate::program::Goal::Run(false), None, None)
         .ok()

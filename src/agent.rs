@@ -7,7 +7,7 @@ use crate::{
     ir::eval,
     json::{self, Map, Value, json},
     program::{self, Fact, Goal, Program},
-    syntax::{self, Node, Result},
+    syntax::{self, Node, Result, Span},
     types,
 };
 use std::io::{self, BufRead, Write};
@@ -15,6 +15,7 @@ use std::io::{self, BufRead, Write};
 #[derive(Default)]
 struct Document {
     source: String,
+    items: Vec<Item>,
     cache: program::Session,
     rejected: Option<String>,
     budget: Option<u64>,
@@ -24,6 +25,36 @@ struct Document {
     last: Option<(String, Value)>,
 }
 impl Document {
+    fn function(&self, name: &str) -> Option<(usize, &Item)> {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.key(), Some((Class::Fn | Class::Test, _))))
+            .enumerate()
+            .find(|(_, item)| item.key() == Some((Class::Fn, name)))
+    }
+
+    // A single replacement can introduce arbitrary forms. Check the actual
+    // boundaries and signature in the new parse before reusing any body.
+    fn changed(&self, next: &Self, names: &[String]) -> Option<usize> {
+        let [name] = names else { return None };
+        let (i, old) = self.function(name)?;
+        let (j, new) = next.function(name)?;
+        // A script split around the edit cannot relocate all calls by one shift.
+        if i != j
+            || self
+                .items
+                .iter()
+                .any(|a| a.def.is_none() && a.span.start < old.span.start)
+        {
+            return None;
+        }
+        (old.head != 0
+            && old.head == new.head
+            && self.source[..old.head as usize] == next.source[..new.head as usize]
+            && self.source[old.span.end as usize..] == next.source[new.span.end as usize..])
+            .then_some(i)
+    }
+
     /// FNV-1a over the source and its limits. This detects stale edits, not
     /// deliberate collisions.
     fn rev(&self) -> String {
@@ -46,7 +77,15 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("close", &["id", "op"]),
     (
         "run",
-        &["id", "op", "source", "run", "max_bytes", "max_storage"],
+        &[
+            "id",
+            "op",
+            "source",
+            "run",
+            "cases",
+            "max_bytes",
+            "max_storage",
+        ],
     ),
     (
         "open",
@@ -56,6 +95,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "source",
             "reply",
             "run",
+            "cases",
             "max_bytes",
             "max_storage",
         ],
@@ -71,6 +111,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "diff",
             "reply",
             "run",
+            "cases",
             "max_bytes",
             "max_storage",
         ],
@@ -142,18 +183,52 @@ fn definition<'a>(n: &'a Node) -> Option<(Class, &'a str)> {
     Some((class, args.first()?.name().ok()?))
 }
 
+// Retain only the top-level index, in source order. The syntax tree borrows
+// the source text and is discarded after every compilation.
+struct Item {
+    span: Span,
+    def: Option<(Class, String)>,
+    head: u32,
+}
+impl Item {
+    fn key(&self) -> Option<(Class, &str)> {
+        self.def.as_ref().map(|(c, name)| (*c, name.as_str()))
+    }
+
+    fn index(forms: &[Node]) -> Vec<Self> {
+        let mut items: Vec<_> = forms
+            .iter()
+            .map(|n| Self {
+                span: n.span,
+                def: definition(n).map(|(c, name)| (c, name.to_owned())),
+                head: match n.call() {
+                    Ok(("fn", [_, _, result, ..])) => result.span.end,
+                    _ => 0,
+                },
+            })
+            .collect();
+        if !items.is_sorted_by_key(|i| i.span.start) {
+            crate::memory::sort_by(&mut items, |a, b| a.span.start.cmp(&b.span.start));
+        }
+        items
+    }
+}
+
 /// Apply every edit to a copy. Untouched text keeps its comments and layout.
-fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
-    let old = syntax::forms(source)?;
+fn edited(doc: &Document, edits: &[Value]) -> Result<(String, Vec<String>)> {
+    let (source, old) = (doc.source.as_str(), &doc.items);
+    if edits.iter().any(|e| e.get("replace").is_some()) {
+        return replaced(source, old, edits);
+    }
     let defs: Vec<_> = old
         .iter()
-        .filter_map(|n| Some((definition(n)?, n.span)))
+        .filter_map(|n| Some((n.key()?, n.span)))
         .collect();
     // Runs of statements between definitions.
     let mut script: Vec<(u32, u32)> = Vec::new();
     let mut joined = false;
-    for n in &old {
-        if definition(n).is_some() {
+    for n in old {
+        if n.def.is_some() {
             joined = false;
         } else if let Some(run) = script.last_mut().filter(|_| joined) {
             run.1 = n.span.end;
@@ -265,6 +340,52 @@ fn edited(source: &str, edits: &[Value]) -> Result<(String, Vec<String>)> {
     Ok((out, names))
 }
 
+// Match against the same revision, including comments and whitespace. Finding
+// the last match separately catches overlapping matches such as "aa" in "aaa".
+fn replaced(source: &str, forms: &[Item], edits: &[Value]) -> Result<(String, Vec<String>)> {
+    if edits.len() > 64 {
+        return Err(bad("at most 64 replacements per request"));
+    }
+    let mut changes = Vec::new();
+    for edit in edits {
+        let pair = edit["replace"].as_array().filter(|a| a.len() == 2);
+        let Some((from, to)) = pair.and_then(|a| Some((a[0].as_str()?, a[1].as_str()?))) else {
+            return Err(bad("use only {replace:[OLD,NEW]} edits together"));
+        };
+        known(edit.as_object().unwrap(), &["replace"], "replace edit")?;
+        let at = source
+            .find(from)
+            .ok_or_else(|| bad("replacement text not found"))?;
+        if from.is_empty() || source.rfind(from) != Some(at) {
+            return Err(bad("old text must be nonempty and occur exactly once"));
+        }
+        changes.push((at, at + from.len(), to));
+    }
+    crate::memory::sort_by(&mut changes, |a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    let mut at = 0;
+    for &(start, end, to) in &changes {
+        if start < at {
+            return Err(bad("overlapping replacements"));
+        }
+        out.push_str(&source[at..start]);
+        out.push_str(to);
+        at = end;
+    }
+    out.push_str(&source[at..]);
+    let mut names = Vec::new();
+    for n in forms {
+        let i = changes.partition_point(|c| c.1 <= n.span.start as usize);
+        if changes.get(i).is_some_and(|c| c.0 < n.span.end as usize) {
+            let name = n.key().map_or("script", |d| d.1);
+            if name != "script" || !names.iter().any(|s| s == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok((out, names))
+}
+
 struct Run {
     stdin: Vec<u8>,
     args: Vec<String>,
@@ -274,9 +395,26 @@ struct Run {
     limits: eval::Limits,
 }
 impl Run {
-    fn parse(v: &Value) -> Result<Self> {
+    fn parse(v: &Value, case: bool) -> Result<Self> {
         let map = v.as_object().ok_or_else(|| bad("run must be an object"))?;
-        known(map, RUN, "the run object")?;
+        if case {
+            known(
+                map,
+                &[
+                    "stdin",
+                    "args",
+                    "fuel",
+                    "max_output",
+                    "encoding",
+                    "stdout",
+                    "stderr",
+                    "exit",
+                ],
+                "case",
+            )?;
+        } else {
+            known(map, RUN, "the run object")?;
+        }
         let latin = match v.get("encoding") {
             None => false,
             Some(e) if e == "utf-8" => false,
@@ -284,13 +422,7 @@ impl Run {
             _ => return Err(bad("encoding must be utf-8 or latin-1")),
         };
         let input = v.get("stdin").map(|_| text(v, "stdin")).transpose()?;
-        let stdin = match input.unwrap_or_default() {
-            s if latin => s
-                .chars()
-                .map(|c| u8::try_from(c).map_err(|_| bad("latin-1 stdin takes U+0000 to U+00FF")))
-                .collect::<Result<_>>()?,
-            s => s.as_bytes().to_vec(),
-        };
+        let stdin = bytes(input.unwrap_or_default(), latin)?;
         let args = match v.get("args") {
             None => Vec::new(),
             Some(a) => a
@@ -349,6 +481,68 @@ impl Run {
     }
 }
 
+fn bytes(s: &str, latin: bool) -> Result<Vec<u8>> {
+    if !latin {
+        return Ok(s.as_bytes().to_vec());
+    }
+    s.chars()
+        .map(|c| u8::try_from(c).map_err(|_| bad("latin-1 takes U+0000 to U+00FF")))
+        .collect()
+}
+
+/// Compile once for the batch. Compare the bytes before any lossy UTF-8 conversion.
+fn cases(p: Program, list: &Value) -> Result<Value> {
+    let list = list
+        .as_array()
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| bad("cases needs 1 to 64 examples"))?;
+    let mut inputs = Vec::new();
+    for v in list {
+        let run = Run::parse(v, true)?;
+        let stdout = bytes(text(v, "stdout")?, run.latin)?;
+        let stderr = bytes(
+            v.get("stderr")
+                .map(|_| text(v, "stderr"))
+                .transpose()?
+                .unwrap_or(""),
+            run.latin,
+        )?;
+        let exit =
+            u32::try_from(limit(v, "exit")?.unwrap_or(0)).map_err(|_| bad("exit must fit u32"))?;
+        inputs.push((run, stdout, stderr, exit));
+    }
+    if !p.has_main {
+        return Err(failure("E_MAIN", "cases need top-level statements or main"));
+    }
+    let m = p.module.unwrap().map_err(|u| u.error("E_CASE"))?;
+    let mut left = 10_000_000_000;
+    for (i, (mut run, out, err, exit)) in inputs.into_iter().enumerate() {
+        run.limits.fuel = run.limits.fuel.min(left);
+        let o = eval::run(&m, m.entry, &run.stdin, &run.args, &run.limits);
+        left = left.saturating_sub(o.steps);
+        let fail = |why: String| failure("E_CASE", format!("case {}: {why}", i + 1));
+        if o.end != eval::End::Exit(exit as i32) {
+            return Err(fail(format!(
+                "expected exit {exit}, got {:?}, stderr {:?}",
+                o.end,
+                String::from_utf8_lossy(&o.err[..o.err.len().min(80)])
+            )));
+        }
+        for (stream, want, got) in [("stdout", out, o.out), ("stderr", err, o.err)] {
+            if want != got {
+                let at = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
+                let sample = |s: &[u8]| run.show(&s[at..s.len().min(at + 48)]);
+                return Err(fail(format!(
+                    "{stream} byte {at}, expected {}, got {}",
+                    sample(&want),
+                    sample(&got)
+                )));
+            }
+        }
+    }
+    Ok(json!({"passed":list.len()}))
+}
+
 /// Point a runtime trap at the source line it came from.
 fn trap(err: &[u8], source: &str) -> Option<Value> {
     let last = std::str::from_utf8(err).ok()?.trim_end().lines().last()?;
@@ -378,11 +572,16 @@ fn line(source: &str, at: usize) -> String {
 
 /// Evaluate a compiled program. Each test starts from a fresh state, so one
 /// failure does not hide the next.
-fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -> Result<Value> {
-    let forms = syntax::parse(source)?;
+fn execute(
+    source: &str,
+    forms: &[Node],
+    run: &Run,
+    budget: Option<u64>,
+    storage: Option<u64>,
+) -> Result<Value> {
     let mut out = json!({});
     if run.script {
-        let p = program::compile(&forms, Goal::Run(false), budget, storage)?;
+        let p = program::compile(forms, Goal::Run(false), budget, storage)?;
         if !p.has_main {
             return Err(failure(
                 "E_MAIN",
@@ -402,7 +601,7 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
         };
     }
     if run.tests {
-        let p = program::compile(&forms, Goal::Run(true), budget, storage)?;
+        let p = program::compile(forms, Goal::Run(true), budget, storage)?;
         out["tests"] = match p.module {
             None => json!({"passed":0,"failed":[]}),
             Some(Err(u)) => json!({"status":"declined","op":u.op,"at":u.at}),
@@ -436,6 +635,13 @@ fn execute(source: &str, run: &Run, budget: Option<u64>, storage: Option<u64>) -
     Ok(out)
 }
 
+fn requested(req: &Value) -> Result<Option<Run>> {
+    if req.get("run").is_some() && req.get("cases").is_some() {
+        return Err(bad("use either run or cases"));
+    }
+    req.get("run").map(|v| Run::parse(v, false)).transpose()
+}
+
 fn brief(req: &Value, default: bool) -> Result<bool> {
     match req.get("reply").map(Value::as_str) {
         None => Ok(default),
@@ -445,10 +651,66 @@ fn brief(req: &Value, default: bool) -> Result<bool> {
     }
 }
 
-fn apply(doc: &mut Document, req: &Value) -> Result<Value> {
-    let run = req.get("run").map(Run::parse).transpose()?;
-    let brief = brief(req, true)?;
+// Build the next document in isolation. For a brief batch the evaluator's
+// compilation also supplies the facts. Storage limits require a native layout.
+fn prepare(
+    next: &mut Document,
+    req: &Value,
+    before: Option<(&Document, &[String])>,
+) -> Result<Value> {
+    let run = requested(req)?;
+    let brief = brief(req, req["op"].as_str() == Some("apply"))?;
     let diff = flag(req, "diff")?.unwrap_or(false);
+    let forms = syntax::parse(&next.source)?;
+    next.items = Item::index(&forms);
+    let reuse = before.and_then(|(old, names)| Some((&old.cache, old.changed(next, names)?)));
+    let list = req.get("cases");
+    let batch = brief && list.is_some() && next.storage.is_none();
+    let goal = if batch {
+        Goal::Run(false)
+    } else if brief {
+        Goal::Facts
+    } else {
+        Goal::Check
+    };
+    let mut p = program::compile_inner(
+        &forms,
+        goal,
+        next.budget,
+        next.storage,
+        Some((&mut next.cache, reuse)),
+        crate::driver::linux_x64("host"),
+    )?;
+    next.facts = std::mem::take(&mut p.facts);
+    let mut r = if brief {
+        match before {
+            Some((old, _)) => delta(&old.facts, &next.facts),
+            None => json!({"functions":next.facts.iter().filter(|f| !f.foreign).count()}),
+        }
+    } else {
+        let mut r = std::mem::take(&mut p.report);
+        r["source_bytes"] = json!(next.source.len());
+        r
+    };
+    if let Some(list) = list {
+        let program = if batch {
+            p
+        } else {
+            program::compile(&forms, Goal::Run(false), next.budget, next.storage)?
+        };
+        r["cases"] = cases(program, list)?;
+    }
+    if let Some(run) = run {
+        r["run"] = execute(&next.source, &forms, &run, next.budget, next.storage)?;
+    }
+    if diff && let Some((old, changed)) = before {
+        r["diff"] = crate::observe::diff(&syntax::parse(&old.source)?, &forms, Some(changed))?;
+    }
+    r["rev"] = json!(next.rev());
+    Ok(r)
+}
+
+fn apply(doc: &mut Document, req: &Value) -> Result<Value> {
     let edits = req["edits"]
         .as_array()
         .ok_or_else(|| bad("edits must be an array"))?;
@@ -473,38 +735,25 @@ fn apply(doc: &mut Document, req: &Value) -> Result<Value> {
     }
     let budget = limit(req, "max_bytes")?.or(doc.budget);
     let storage = limit(req, "max_storage")?.or(doc.storage);
-    let (candidate, changed) = edited(&doc.source, edits)?;
-    let goal = if brief { Goal::Facts } else { Goal::Check };
-    let forms = syntax::parse(&candidate);
-    let result = forms.and_then(|forms| program::compile(&forms, goal, budget, storage));
-    let Program { report, facts, .. } = match result {
+    let (candidate, changed) = edited(doc, edits)?;
+    let mut next = Document {
+        source: candidate,
+        budget,
+        storage,
+        ..Document::default()
+    };
+    let mut r = match prepare(&mut next, req, Some((doc, &changed))) {
         Ok(p) => p,
         Err(e) => {
-            doc.rejected = Some(candidate);
+            doc.rejected = Some(next.source);
             return Err(e);
         }
-    };
-    let mut r = if brief {
-        delta(&doc.facts, &facts)
-    } else {
-        report
     };
     if !changed.is_empty() {
         r["changed"] = json!(&changed);
     }
-    if diff {
-        let (old, new) = (syntax::parse(&doc.source)?, syntax::parse(&candidate)?);
-        r["diff"] = crate::observe::diff(&old, &new, Some(&changed))?;
-    }
-    // Bodies keep no link to earlier revisions, so a later patch starts clean.
-    doc.cache = Default::default();
-    (doc.source, doc.facts) = (candidate, facts);
-    (doc.budget, doc.storage) = (budget, storage);
-    r["rev"] = json!(doc.rev());
-    if let Some(run) = run {
-        r["run"] = execute(&doc.source, &run, budget, storage)?;
-    }
-    doc.last = Some((key, r.clone()));
+    next.last = Some((key, r.clone()));
+    *doc = next;
     Ok(r)
 }
 
@@ -539,30 +788,17 @@ fn delta(old: &[Fact], new: &[Fact]) -> Value {
 }
 
 fn open(doc: &mut Document, req: &Value) -> Result<Value> {
-    let run = req.get("run").map(Run::parse).transpose()?;
-    let brief = brief(req, false)?;
     let source = text(req, "source")?;
     let budget = limit(req, "max_bytes")?;
     let storage = limit(req, "max_storage")?;
-    let forms = syntax::parse(source)?;
     let mut next = Document {
         source: source.to_owned(),
         budget,
         storage,
         ..Document::default()
     };
-    let mut r = if brief {
-        let p = program::compile(&forms, Goal::Facts, budget, storage)?;
-        next.facts = p.facts;
-        json!({"functions":next.facts.iter().filter(|f| !f.foreign).count()})
-    } else {
-        compiled(&forms, &mut next, None)?
-    };
-    r["rev"] = json!(next.rev());
+    let r = prepare(&mut next, req, None)?;
     *doc = next;
-    if let Some(run) = run {
-        r["run"] = execute(&doc.source, &run, budget, storage)?;
-    }
     Ok(r)
 }
 
@@ -575,38 +811,22 @@ fn flag(req: &Value, name: &str) -> Result<Option<bool>> {
         .transpose()
 }
 
-/// Compile with per-function reuse and a full report.
-fn compiled(forms: &[Node], doc: &mut Document, changed: Option<usize>) -> Result<Value> {
-    let session = Some((&mut doc.cache, changed));
-    let p = program::compile_inner(forms, Goal::Check, doc.budget, doc.storage, session)?;
-    let mut r = p.report;
-    doc.facts = p.facts;
-    r["source_bytes"] = json!(doc.source.len());
-    Ok(r)
-}
-
 /// Replace one existing function and return the full report.
 fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
     let source = text(req, "source")?;
-    let old = syntax::parse(&doc.source)?;
     let replacement = syntax::parse(source)?;
     let [new] = replacement.as_slice() else {
         return Err(bad("patch needs exactly one function, use apply for more"));
     };
-    let ("fn", [id, _, _, body @ ..]) = new.call()? else {
+    let ("fn", [id, _, _, ..]) = new.call()? else {
         return Err(bad(
             "patch needs a function definition, use apply for others",
         ));
     };
     let name = id.name()?;
-    let defs = |n: &&Node| matches!(n.call(), Ok(("fn" | "test", _)));
-    let (index, prior) = (old.iter().filter(defs))
-        .enumerate()
-        .find(|(_, n)| matches!(n.call(),Ok(("fn",[a,..])) if a.is(name)))
+    let (_, prior) = doc
+        .function(name)
         .ok_or_else(|| bad("open a program containing this function first"))?;
-    let old_head = syntax::compact(&prior.call()?.1[..3]);
-    let new_head = syntax::compact(&new.call()?.1[..3]);
-    let same = old_head == new_head && !body.is_empty();
     let mut candidate = doc.source.clone();
     candidate.replace_range(
         prior.span.start as usize..prior.span.end as usize,
@@ -614,23 +834,17 @@ fn patch(doc: &mut Document, req: &Value) -> Result<Value> {
     );
     let mut next = Document {
         source: candidate,
-        cache: std::mem::take(&mut doc.cache),
         budget: limit(req, "max_bytes")?.or(doc.budget),
         storage: limit(req, "max_storage")?.or(doc.storage),
         ..Document::default()
     };
-    let text = next.source.clone();
-    let result = syntax::parse(&text).and_then(|f| compiled(&f, &mut next, same.then_some(index)));
-    match result {
-        Ok(mut r) => {
-            r["rev"] = json!(next.rev());
+    match prepare(&mut next, req, Some((doc, &[name.to_owned()]))) {
+        Ok(r) => {
             *doc = next;
             Ok(r)
         }
         Err(e) => {
-            // The cache is only replaced after a successful compilation.
-            doc.cache = next.cache;
-            doc.rejected = Some(text);
+            doc.rejected = Some(next.source);
             Err(e)
         }
     }
@@ -669,7 +883,7 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
         "patch" => return patch(doc, req),
         "apply" => return apply(doc, req),
         "run" => {
-            let run = Run::parse(req.get("run").unwrap_or(&json!({})))?;
+            let run = requested(req)?;
             let own = req.get("source").is_some();
             let source = if own {
                 text(req, "source")?
@@ -678,7 +892,18 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
             };
             let budget = limit(req, "max_bytes")?.or(doc.budget.filter(|_| !own));
             let storage = limit(req, "max_storage")?.or(doc.storage.filter(|_| !own));
-            return execute(source, &run, budget, storage);
+            let forms = syntax::parse(source)?;
+            if let Some(list) = req.get("cases") {
+                return cases(
+                    program::compile(&forms, Goal::Run(false), budget, storage)?,
+                    list,
+                );
+            }
+            let run = match run {
+                Some(r) => r,
+                None => Run::parse(&json!({}), false)?,
+            };
+            return execute(source, &forms, &run, budget, storage);
         }
         _ => {}
     }

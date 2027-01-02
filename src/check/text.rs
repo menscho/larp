@@ -82,6 +82,7 @@ impl<'a> Check<'a> {
         let ret = if f.script { Ty::Unit } else { f.ret };
         let usage = match args {
             [] if ret == Ty::Unit => return Ok(()),
+            [x] if let Some(t) = self.local_box(x) => return t.expect(ret, x.span),
             [x] if ret != Ty::Unit => return self.typed(x, ret).map(drop),
             _ if ret == Ty::Unit => "use (return) in this function",
             _ => "use (return value) in this function",

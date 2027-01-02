@@ -402,6 +402,11 @@ impl<'a> Builder<'a> {
         let h = panel.h;
         match (op, args) {
             ("close", []) => self.ui(Sys::Close, &[h]),
+            ("enable", [id, flag]) => {
+                let (i, _) = lookup(&panel.ids, id.name().unwrap()).unwrap();
+                let enabled = self.typed(flag, Ty::Bool)?.one;
+                self.ui(Sys::Enable, &[h, K(i), enabled]);
+            }
             ("refresh", []) => self.refresh(h, &panel.meters.clone()),
             ("sys_cpu", []) => return self.service(Sys::Cpu, &[], U64),
             ("sys_ram", []) => return self.service(Sys::Ram, &[], U64),

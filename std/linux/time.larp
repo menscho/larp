@@ -1,0 +1,24 @@
+(extern "linux" time
+  (_clock "host_linux" ((nr i64) (id i64) (v (rw i64)) (zero i64)) i64)
+  (_sleep "host_linux" ((nr i64) (v (rw i64)) (left (rw i64)) (zero i64)) i64))
+
+(result TimeMs i64)
+
+(fn time_ms () i64
+  (buf t i64 2)
+  (if (!= (_clock 228 0 t 0) 0) (return -1))
+  (+ (* (get t 0) 1000) (/ (get t 1) 1000000)))
+
+(fn time_ns () i64
+  (buf t i64 2)
+  (if (!= (_clock 228 1 t 0) 0) (return -1))
+  (+ (* (get t 0) 1000000000) (get t 1)))
+
+(fn time_sleep ((ms u32)) void
+  (buf t i64 2)
+  (buf left i64 2)
+  (put t 0 (/ (i64 ms) 1000))
+  (put t 1 (* (% (i64 ms) 1000) 1000000))
+  (while (== (_sleep 35 t left 0) -4)
+    (put t 0 (get left 0))
+    (put t 1 (get left 1))))

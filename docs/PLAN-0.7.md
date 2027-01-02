@@ -44,7 +44,7 @@ Three short runs on a shared computer, so these are directions and no benchmark.
 - The evaluator stops there and names the function, as it does for services today.
 - Done when: the three trial programs work with declarations, wrong types are compile errors with tests, all other programs stay byte-identical, compiler + 8 KB at most.
 
-State, Windows x64 only, `(syscall ...)` is still missing:
+The original trial used Windows x64. Linux x64 now has a private syscall bridge for embedded modules. There is no public `(syscall ...)` form.
 
 - Done: the three programs are in `examples/extern/`. 64 other programs are byte-identical.
 - Missed: the compiler grew by 31 KB (1,525,760 to 1,556,992 bytes), not by 8 KB at most.
@@ -70,7 +70,7 @@ State, Windows x64 only, `(syscall ...)` is still missing:
 - HTTPS for clients comes from WinHTTP. Write no TLS of our own. Servers stand behind a proxy.
 - Done when: 64 connections that send broken, slow and oversized requests neither stop nor grow the server, every module has tests against the real system, a server builds in 30 ms and has 10 KB at most, `std` adds 60 KB at most.
 
-State, Windows x64 only except for `std/json` and dates: everything in the table is there but `std/process`. The old built-ins are not rebuilt on it yet.
+Windows x64 has all the modules in the table, including `std/process`. The older built-ins still have separate implementations. See the [library reference](language.md#text-and-collections) for current platform coverage. The measurements below are from the Windows trial.
 
 - 64 hostile connections (random bytes, one byte at a time, no reading, half requests, oversized bodies, resets) for 40 seconds: none of 1,902 honest requests was lost, the slowest took 6 ms, and the peak of the working set stayed at 6.2 MiB. With 150 silent clients on 64 places a new one waited 6 seconds.
 - A server builds in 28 ms (median of 15).
@@ -131,11 +131,15 @@ Done when: new held-out tasks, never used before, give at least as many accepted
 
 ## 5. Linux on the same level
 
+The static Linux x64 target now has file operations, clocks, sleep, TCP and an HTTP server. DNS, time zone conversion, the HTTP client, SQLite, child processes and concurrent workers remain open. Linux x64 tests exercise both native builds and the in-process runner.
+
 - Linux versions of `std` on `syscall`, chosen when the module is loaded.
 - A dynamic ELF with an interpreter and `DT_NEEDED`, written only if a program declares a shared library. That brings SQLite and OpenSSL, and with it HTTPS. All other programs stay static.
 - Then recursion and growing memory on ARM64, then on WebAssembly.
 
 ## 6. Packages
+
+The [lockfile tool](guide.md#locked-single-file-libraries) handles local files and pinned HTTPS downloads today. The following compiler integration is still a proposal.
 
 `(import "https://.../lib.larp" "sha256-...")` plus `larp add`, which downloads once, writes the hash and keeps a copy in the project. Builds never use the network. No registry, no version solver, no build scripts.
 

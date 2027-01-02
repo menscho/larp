@@ -41,4 +41,4 @@ opt-level = "s"
 # Optional smaller compiler for deployments with tight disk limits.
 [profile.small]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"

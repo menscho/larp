@@ -40,7 +40,7 @@ Both compilers compacted their own programs. Each pair uses inferred effects, sh
 
 The five programs used 67.6% fewer UTF-8 bytes and 73.5% fewer tokens in total. The shortest decimal sum is `(print(sum(ints)))`. An agent can also write `(print (sum (ints)))` and ask `larp compact` for the compact spelling.
 
-The [stream implementation](../src/lower/streams.rs) generates ordinary loops with one bounded buffer, an approach informed by the [Rust discussion of loop and iterator costs](https://doc.rust-lang.org/book/ch13-04-performance.html). For unsigned bytes, [the vector implementation](../src/count.c) computes sums of absolute differences from zero in groups, then handles the tail without reading past the slice. See [Clang's intrinsic reference](https://clang.llvm.org/doxygen/emmintrin_8h.html) for `_mm_sad_epu8`.
+The [stream implementation](https://github.com/menscho/larp/blob/83e63183f85c59440118d033c2d72bf782af8072/src/lower/streams.rs) generates ordinary loops with one bounded buffer, an approach informed by the [Rust discussion of loop and iterator costs](https://doc.rust-lang.org/book/ch13-04-performance.html). For unsigned bytes, [the vector implementation](../src/count.c) computes sums of absolute differences from zero in groups, then handles the tail without reading past the slice. See [Clang's intrinsic reference](https://clang.llvm.org/doxygen/emmintrin_8h.html) for `_mm_sad_epu8`.
 
 ## Agent checks
 
@@ -79,6 +79,8 @@ Larp had the lowest median cycles and working set and the smallest executable in
 
 ## Method and reproduction
 
+The commands below refer to an older checkout. The harness and stream generator are preserved in Git at `83e6318`. Reproducing the original numbers also requires the original compiler versions.
+
 Windows 11 x64, Ryzen 5 7500F, one warmup per executable followed by 36 timed rounds. All variants in a round share one logical processor. The harness rotates processors and starting order. Inputs are temporary regular files for runtime cases and pipes for server requests. Native tests include process startup and exclude compilation. Disk results are exact file lengths. [Windows process cycle counts](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) include user and kernel execution. The raw CPU-time counter can report zero for short jobs, so the tables use cycles and independently measured wall time. [Peak working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) includes shared pages. Compilation time, power use, cold storage reads and performance on other CPUs remain unmeasured.
 
 Use the [toolchain setup](COMPARISON.md#reproduce) and extract the original 0.2.0 compiler to `target/baseline/larp-0.2.0.exe` or supply `--old PATH`. The tokenizer is an optional benchmark dependency. Omit the pip command and `--tokens` to skip it. Select logical processors present on the test host. The scripts default to writing new samples under `out/compare`.
@@ -92,7 +94,7 @@ python bench/efficiency.py --cpus 0 2 4 6 8 10 --rounds 36 --tokens
 python bench/race.py --langs larp rust blood --cases steps_batch lines lines_fast sieve_words sum_fast --cpus 0 2 4 6 8 10 --rounds 36
 ```
 
-Use `--avx2` only on a compatible machine. See [the release harness](efficiency.py), [the three-language harness](race.py), [the Rust peer profile](peers/Cargo.toml) and [the compiler driver](../src/driver.rs) for inputs and flags.
+Use `--avx2` only on a compatible machine. See [the release harness](https://github.com/menscho/larp/blob/83e63183f85c59440118d033c2d72bf782af8072/bench/efficiency.py), [the three-language harness](race.py), [the Rust peer profile](peers/Cargo.toml) and [the compiler driver](../src/driver.rs) for inputs and flags.
 
 ## What to measure next
 

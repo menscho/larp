@@ -1,70 +1,73 @@
-"""Run the programs that models wrote in earlier pilots again. Spends no tokens.
-
-    python bench/agents/replay.py bench/agents/heldout-1.json
-
-Every recorded first submission in Python or the plain form goes through the
-current compiler and the cases of its task. Programs that CPython runs
-correctly count as the goal. Tasks seen here are no longer held out.
-"""
+"""Regrade the saved second pilot's first attempts with the current evaluator."""
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
-import re
-import tempfile
+import subprocess as sp
 
-from heldout import HELDOUT
-from run import ROOT, Larp, Python, trial
 from tasks import TASKS
 
+ROOT = Path(__file__).resolve().parents[2]
+LARP = ROOT / ("larp.exe" if os.name == "nt" else "target/release/larp")
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("files", nargs="+", type=Path)
-    cli.add_argument("--compiler", type=Path, default=ROOT / "larp.exe")
-    cli.add_argument("--all", action="store_true", help="repairs too, not only first submissions")
-    cli.add_argument("--jobs", type=int, default=4)
-    cli.add_argument("--keep", type=Path, help="folder for the programs that fail")
-    opt = cli.parse_args()
-    tasks = {t.name: t for t in (*TASKS, *HELDOUT)}
-    programs = {}
-    for file in opt.files:
-        for run in json.loads(file.read_text(encoding="utf-8"))["runs"]:
-            for log in run.get("log", [])[:None if opt.all else 1]:
-                if run["lang"] in ("larp", "python") and not log["source"].lstrip().startswith(("(", ";")):
-                    programs[log["source"], run["task"], run["stage"]] = run["lang"]
-    larp, python, seen, rows = Larp(opt.compiler.resolve(), ""), Python(), Counter(), []
 
-    def one(job):
-        n, ((source, name, stage), lang) = job
-        t = tasks[name]
-        oracle, cases = (t.then[1], t.then[2] + t.then[3]) if stage else (t.model, t.examples + t.hidden)
-        folder = Path(work) / str(n)
-        verdict = []
-        for tool in (larp, python):
-            (place := folder / tool.name).mkdir(parents=True)
-            built, text, exe = tool.build(place, source)
-            verdict.append(next(filter(None, (trial(exe, d, oracle(d)) for d in cases)), None) if built
-                           else "does not compile: " + re.sub(r"^.*?larp:", "", text.decode("utf-8", "replace").strip()))
-        mine, theirs = verdict
-        seen[lang, "both right" if not mine and not theirs else "only Larp" if not mine else
-             "only CPython" if not theirs else "both wrong"] += 1
-        if mine and not theirs:
-            rows.append((mine.splitlines()[0][:230], lang, name, stage, source))
+def grade(server, source, task, stage):
+    oracle, examples, hidden = task.then[1:4] if stage else (task.model, task.examples, task.hidden)
+    for i, data in enumerate(examples + hidden):
+        run = {"stdin": data.decode("latin-1"), "encoding": "latin-1",
+               "max_output": 16 << 20, "fuel": 10_000_000_000}
+        request = {"op": "run", "source": source, "run": run}
+        server.stdin.write(json.dumps(request).encode() + b"\n")
+        server.stdin.flush()
+        reply = json.loads(server.stdout.readline())
+        if not reply["ok"]:
+            return reply["diagnostics"][0]["code"]
+        row = reply["result"]
+        if row["status"] != "exited":
+            return row["status"]
+        want = oracle(data)
+        if want is None:
+            if row["exit"]:
+                continue
+        elif not row["exit"] and row["stdout"].encode("latin-1").replace(b"\r\n", b"\n") == want:
+            continue
+        return f"case {i}"
+    return None
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
-        with ThreadPoolExecutor(opt.jobs) as pool:
-            list(pool.map(one, enumerate(programs.items())))
-    for why, lang, name, stage, _ in sorted(rows, key=lambda r: r[0].split("E_")[-1]):
-        print(f"{name}/{stage} ({lang}): {why}")
-    for key, n in sorted(seen.items()):
-        print(f"{n:5}  {' '.join(key)}")
-    if opt.keep:
-        opt.keep.mkdir(parents=True, exist_ok=True)
-        for i, (why, lang, name, stage, source) in enumerate(rows):
-            (opt.keep / f"{name}-{stage}-{i}.larp").write_text(f"{source}\n# {why}\n", encoding="utf-8")
+
+def repair(source):
+    p = sp.run([LARP, "fix", "-", "--json"], input=source.encode(), capture_output=True, timeout=30)
+    if p.returncode not in (0, 1):
+        p.check_returncode()
+    result = json.loads(p.stdout)
+    return result["source"] if result["ok"] else source
 
 
 if __name__ == "__main__":
-    main()
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--fix", action="store_true", help="also grade one automatic repair before any case feedback")
+    opt = cli.parse_args()
+    pilot = json.loads(Path(__file__).with_name("haiku-2-larp.json").read_text(encoding="utf-8"))
+    tasks = {t.name: t for t in TASKS}
+    rows = pilot["runs"]
+    expected = {(name, sample, stage) for name, task in tasks.items()
+                for sample in range(pilot["samples"]) for stage in range(1 + bool(task.then))}
+    assert len(rows) == len(expected) and {(r["task"], r["sample"], r["stage"]) for r in rows} == expected
+    passed = changes = repaired = 0
+    with sp.Popen([LARP, "serve"], stdin=sp.PIPE, stdout=sp.PIPE) as server:
+        for r in rows:
+            source = r["log"][0]["source"]
+            fixed = repair(source) if opt.fix else source
+            problem = grade(server, source, tasks[r["task"]], r["stage"])
+            passed += problem is None
+            if problem or not r["first_correct"]:
+                print(r["task"], r["sample"], r["stage"], problem or "now passes", flush=True)
+            if fixed != source:
+                changes += 1
+                problem = grade(server, fixed, tasks[r["task"]], r["stage"])
+                print("after fix", r["task"], r["sample"], r["stage"], problem or "passes", flush=True)
+            repaired += problem is None
+    assert server.returncode == 0
+    print("first attempts", passed, "of", len(rows), "on current cases")
+    if opt.fix:
+        print("after automatic repair", repaired, "of", len(rows), "with", changes, "changed sources")

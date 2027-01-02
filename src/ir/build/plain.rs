@@ -402,6 +402,9 @@ impl<'a> Builder<'a> {
             picks,
             panel: None,
             native: false,
+            heap: Heap::default(),
+            sizes: Vec::new(),
+            held: Vec::new(),
         }
     }
 }

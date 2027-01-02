@@ -1,6 +1,6 @@
 # Using Larp
 
-The compiler keeps the existing prefix syntax. Type declarations come first, followed by functions, tests and an optional script. `larp doc NAME` prints a single entry from the [embedded contract](spec.json). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
+The compiler keeps the existing prefix syntax. Definitions and top-level statements may be interleaved. The statements run in source order. `larp doc NAME` prints a single entry from the [embedded contract](spec.json). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
 
 ## Values and modules
 
@@ -22,6 +22,22 @@ The compiler keeps the existing prefix syntax. Type declarations come first, fol
 Structs are values with up to 64 fields, each a scalar or an earlier named type, and with up to 1024 scalars in all. `(set (field v x) 1)` changes a field of a `var` or of an element. `new` uses declaration order. Named values can be stored in local variables and passed into and returned from functions. Enum tags compare only within their declared type, and `match` selects by them. Result types carry either a value or a `u64` error code. Using `unwrap` on failure or `error` on success traps with `R_RESULT`. Fields and result payloads hold scalars and earlier named types. Use buffer, list and dict parameters for bulk data.
 
 A source file can begin with `(import "library.larp")`. Resolution is relative to each importing file. A path such as `"std/time"` without an extension names a [module of the compiler](language.md#libraries) instead and works from stdin and in the server too. Canonical files stay under the entry directory, load once and share one namespace. There are limits of 32 levels including the entry file, 256 files and 4 MiB combined. Cycles, missing files and imported top-level actions fail. Use trusted source directories. Commands taking stdin and the JSON Lines server do not open source files. `larp compact examples/imports.larp` emits the combined program. A diagnostic inside an imported file names that file, its line and its column. Runtime positions after import expansion refer to the combined UTF-8 bytes.
+
+### Locked single-file libraries
+
+From the checkout, give `tools/deps.py` the directory containing the entry file. For example, with `lib/math.larp` inside the project, run
+
+```powershell
+python tools/deps.py --root myproject add math lib/math.larp
+python tools/deps.py --root myproject check
+python tools/deps.py --root myproject sync
+```
+
+The first command copies the library into `myproject/packages/math.larp`, records its source and SHA-256 digest in `myproject/larp.lock` and prints `(import "packages/math.larp")`. Check verifies the local copies. Sync restores missing files and refuses to replace modified ones. For a remote library use an HTTPS URL as the source and supply `--sha256` with the expected 64 lowercase hex digits. Review the source and lockfile before using them. Only explicit add and sync commands can fetch source. Normal builds stay offline. Each pin covers one file. Pin its imports separately.
+
+### Editor support
+
+In a trusted VS Code workspace, set `larp.compiler` to the compiler executable and reload the extension. The [extension](../editors/vscode) reports errors, completes forms, shows documentation on hover and finds definitions in the current document. Save to resolve file imports. For other editors run `node editors/vscode/server.js PATH_TO_LARP` as a language server over standard input and output. It uses full document updates and checks in-memory text, so only embedded imports resolve there.
 
 ## UTF-8, JSON and files
 
@@ -89,6 +105,7 @@ Files and directories use `fs` and bounded UTF-8 paths converted to at most 1,02
   (every 1000 (refresh)))
 ```
 
+- Use `(enable id false)` to disable a control until a later handler calls `(enable id true)`.
 - `app` adds resizing, horizontal rows and vertical columns to the small `window` dialog. `size` takes initial outer dimensions in pixels. Widths and positions follow the client area. Keep enough room for the text and the configured display scaling. Themes accept `dark`, `light` or two RGB integers. Windows can retain system colors on individual controls.
 - `meter` accepts 0 to 100 or a system reading. `refresh` updates meters. The first CPU sample is zero. `every` uses one periodic timer per window with a minimum interval of 10 ms. Without timers or pending work the event loop blocks.
 - `list`, `tabs`, `tree` and `table` accept named controls and string items. Tabs select an index, tree items are children of the first item, and table rows use `|` between cells with headers first. Use `(on id ...)` and `(selection id)` to handle a selection. The missing index is `UINT64_MAX`.
@@ -113,9 +130,29 @@ Files and directories use `fs` and bounded UTF-8 paths converted to at most 1,02
 - `diff` compares each changed pure function that takes scalars with its previous version on up to 512 inputs. It returns a small input with the old and the new result, or `same` with the number of inputs that agreed. Agreement on samples is no proof.
 - A failed edit leaves the document intact. `patch` replaces a single function and keeps the reply format of 0.5.
 
+### Change text and check examples in one request
+
+Use `replace` for a small change inside a large function or a top-level script. After the first request, substitute its returned `rev` for `REV`.
+
+```json
+{"op":"open","source":"(print (count x (ints) (> x 200)))","reply":"brief"}
+{"op":"apply","base":"REV","edits":[{"replace":["(> x 200)","(>= x 200)"]}],"cases":[{"stdin":"199 200 201","stdout":"2\n"},{"stdin":"","stdout":"0\n"}]}
+{"op":"run","cases":[{"stdin":"200 200","stdout":"2\n"}]}
+```
+
+Every old string must be nonempty and occur exactly once, including matches in comments and literals. Add surrounding text to disambiguate. Up to 64 replacements refer to the same original document. Overlap or mixing replacements with other edit kinds fails the request. The changed names refer to the original forms touched by the edits.
+
+Use `cases` instead of `run` on `open`, `apply` or a standalone `run`. One evaluator compilation serves 1 to 64 examples, each with fresh memory. Every case requires `stdout`. The defaults are empty `stdin`, empty `stderr`, no arguments and exit status zero. You can also set `args`, `encoding`, `fuel` and `max_output` per example. The entire batch has at most 10 billion steps. Output comparisons include final newlines and use exact bytes. For arbitrary bytes choose `"encoding":"latin-1"` and represent each byte by its corresponding Unicode code point.
+
+The first mismatch produces `E_CASE` with a one-based case number and, for differing streams, a zero-based byte offset. A rejected request keeps the previous revision, source and limits. A normal `run` reports a trap or an output limit as an evaluation result, so use `cases` when the result should decide whether to accept the edit.
+
+### Repair a file
+
+`larp fix FILE --json` returns the proposed source and a list of replacements. Read the offsets in order, each relative to the result of earlier replacements. With `--write` the compiler replaces the entry file only after it checks cleanly. Imported sources stay unchanged. If a diagnostic names an imported file, repair that file separately. Use `--all` only after reviewing conversions marked `requires_review`.
+
 On the command line, `larp eval FILE` runs a program in the evaluator, and `larp diff OLD NEW` compares two files and exits with 1 if results differ. `larp gentests FILE` writes tests that record the results each pure function has now. Review them before you keep them, since they also record mistakes.
 
-`larp optimize FILE --json` shows actual reuse and transformation counts plus compact source and shorter assignments. `tokens_saved` counts Larp lexical tokens, independent of model tokenization. A diagnostic may include a `fix` with validated replacement text and zero-based UTF-8 byte offsets. Review changes for intent. The compiler does not rewrite files.
+`larp optimize FILE --json` shows actual reuse and transformation counts plus compact source and shorter assignments. `tokens_saved` counts Larp lexical tokens, independent of model tokenization. A diagnostic may include a `fix` with validated replacement text and zero-based UTF-8 byte offsets. Review changes for intent. If `fix.requires_review` is true, check the sign, range and precision of the values before converting them. The compiler does not rewrite files.
 
 ## Compilation and resource controls
 
@@ -132,7 +169,7 @@ A build leaves the output file alone if it already has the right bytes. `--fresh
 .\larp.exe build examples/ratio.larp --target linux-x64 -o out/ratio-linux
 ```
 
-Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. The portable core includes recursion, lists, growing dicts, numeric programs, text, JSON, named types and modules. OS services, UI, CNG and workers currently require Windows. A platform mismatch returns `E_PLATFORM`.
+Host, `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64` and `wasm32-wasi` are build targets on every computer. The compiler writes static Linux ELF files, ad-hoc signed Mach-O executables and WASI modules. The portable core includes recursion, lists, growing dicts, numeric programs, text, JSON, named types and modules. Linux x64 also supports the file library, UTC clocks, sleep, TCP and HTTP servers. Use numeric IPv4 addresses or `::1`. DNS, the HTTPS client, SQLite, local time and process services require Windows. UI, CNG and concurrent workers require Windows. A platform mismatch returns `E_PLATFORM`.
 
 On Linux x64, `run` loads the generated code into anonymous memory and makes code pages executable and read-only. The program inherits standard streams. Linux reports the low byte of a process exit status. The `serve` protocol keeps all 32 bits.
 
@@ -142,4 +179,8 @@ On Linux x64, `run` loads the generated code into anonymous memory and makes cod
 
 ## Compatibility
 
-This release remains experimental. The 0.4 and 0.5 test suites and bundled programs provide the compatibility baseline. New built-in names give way to user functions of the same name. Static layout, diagnostic suggestions, timing and native binary layout may change. The 1.0 compatibility contract, production readiness, full native incremental linking and runtime coverage on macOS remain open.
+This release remains experimental. The 0.4 and 0.5 test suites and the examples from 0.4 through 0.6 provide the compatibility baseline. New built-in names give way to user functions of the same name. Static layout, diagnostic suggestions, timing and native binary layout may change. The 1.0 compatibility contract, production readiness, full native incremental linking and runtime coverage on macOS remain open.
+
+For a 0.6 client upgrade, read `spec.serve` at startup. Existing `put`, `drop`, `script` and `patch` requests keep their meanings. Use `cases` and `replace` only with a server that advertises them. Treat revisions as opaque and reopen the saved source with its limits after restarting the server. A brief check now rejects invalid recursive storage declarations that previously failed only on a full check.
+
+Run `python tools/test_compat.py --archives PATH` on Windows with the original full 0.4.0, 0.5.0 and 0.6.0 archives. It checks every example, verifies the advertised operation names and compares five programs per version with expected output. Keep historical archives separate from the directory used for new packages.

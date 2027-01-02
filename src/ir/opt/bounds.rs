@@ -45,6 +45,7 @@ fn less(ops: &[Op], edges: &[Option<usize>], at: usize, when: bool, r: Reg, limi
 pub(super) fn bounds(m: &mut Module) {
     let mut high = vec![(0, u64::MAX); m.regs.len()];
     let mut room = vec![(0, 0); m.regs.len()];
+    let mut nz = vec![0usize; m.regs.len()];
     let mut uses = vec![0; m.regs.len()];
     let mut epoch = 0usize;
     for f in &mut m.funcs {
@@ -103,6 +104,7 @@ pub(super) fn bounds(m: &mut Module) {
                         for r in outputs(op) {
                             high[*r as usize].0 = 0;
                             room[*r as usize].0 = 0;
+                            nz[*r as usize] = 0;
                         }
                     }
                     if let Some((r, hi)) = limit {
@@ -140,6 +142,11 @@ pub(super) fn bounds(m: &mut Module) {
                     (0, 0)
                 }
                 _ => (0, 0),
+            };
+            let nonzero = match *op {
+                Op::Set { s: K(k), .. } => k != 0,
+                Op::Set { s: R(r), .. } => nz[r as usize] == epoch,
+                _ => false,
             };
             let max = match *op {
                 Op::Set { s, .. } => get(s),
@@ -195,6 +202,21 @@ pub(super) fn bounds(m: &mut Module) {
                             Op::Guard { trap, .. } if !value => *op = Op::Trap { trap },
                             _ => keep[i] = false,
                         }
+                    } else if matches!(
+                        *op,
+                        Op::Guard {
+                            op: Ne,
+                            a: R(_),
+                            b: K(0),
+                            ..
+                        }
+                    ) && let Op::Guard { a: R(r), .. } = *op
+                    {
+                        if nz[r as usize] == epoch {
+                            keep[i] = false;
+                        } else {
+                            nz[r as usize] = epoch;
+                        }
                     } else if let R(r) = a {
                         let hi = match (cmp, when) {
                             (Lt, false) | (Ge, true) => get(b).saturating_sub(1),
@@ -215,6 +237,7 @@ pub(super) fn bounds(m: &mut Module) {
                 };
                 high[r as usize] = (epoch, max.min(cap));
                 room[r as usize] = available;
+                nz[r as usize] = if nonzero { epoch } else { 0 };
             }
         }
         super::simplify::compact(ops, &keep);
@@ -372,5 +395,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn drops_redundant_nonzero_guard_in_invariant_loop() {
+        let guard = |trap| Op::Guard {
+            op: Ne,
+            ty: U64,
+            a: R(0),
+            b: K(0),
+            trap,
+        };
+        let mut m = Module {
+            regs: vec![U64; 2],
+            funcs: vec![Func {
+                params: vec![0, 1],
+                ops: vec![
+                    guard(1),
+                    Op::Bin {
+                        op: Bin::Sub,
+                        ty: U64,
+                        d: 1,
+                        a: R(1),
+                        b: K(1),
+                    },
+                    guard(2),
+                    Op::Branch {
+                        op: Bin::Ne,
+                        ty: U64,
+                        a: R(1),
+                        b: K(0),
+                        when: true,
+                        to: 1,
+                    },
+                    Op::Exit { v: R(1) },
+                ],
+                ..Func::default()
+            }],
+            ..Module::default()
+        };
+        bounds(&mut m);
+        assert_eq!(
+            m.funcs[0]
+                .ops
+                .iter()
+                .filter(|o| matches!(o, Op::Guard { .. }))
+                .count(),
+            1
+        );
     }
 }

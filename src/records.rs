@@ -1,7 +1,7 @@
 //! Nominal value types. Scalar fields keep value size bounded and forbid escaping borrows.
 use crate::memory::HashMap;
 use crate::{
-    syntax::{Node, Result},
+    syntax::{Node, Result, Span},
     types::*,
 };
 pub enum Shape {
@@ -91,6 +91,27 @@ impl Records {
             Ty::at(n)
         }
     }
+    pub fn handle(&self, op: &str, ty: Ty, span: Span) -> Result<Ty> {
+        if let Ty::Named(k) = ty
+            && matches!(self.shape(ty), Some(Shape::Struct(_)))
+        {
+            return Ok(if op == "box" {
+                Ty::Box(k)
+            } else {
+                Ty::Shared(k)
+            });
+        }
+        Err(span.err("E_TYPE", format!("'{op}' requires a struct")))
+    }
+    pub fn signature(&self, n: &Node) -> Result<Ty> {
+        if let Ok((op @ ("box" | "shared"), [t])) = n.call() {
+            return self.handle(op, self.at(t)?, n.span);
+        }
+        self.at(n)
+    }
+    pub fn block(&self, ty: Ty) -> u64 {
+        ty.header() + self.layout(ty.object().unwrap()).1.next_multiple_of(8)
+    }
     /// A type that a field, a buffer or a list can hold.
     pub fn stored(&self, n: &Node) -> Result<Ty> {
         match self.at(n)? {
@@ -101,6 +122,9 @@ impl Records {
     /// The scalars of a value in order, each with its offset in memory, and
     /// the size of the whole. Everything is aligned to its own size.
     pub fn layout(&self, t: Ty) -> (Vec<(Ty, u64)>, u64) {
+        if t.object().is_some() {
+            return (vec![(U64, 0)], 8);
+        }
         let (mut parts, mut end, mut align) = (Vec::new(), 0u64, 1);
         let mut add = |t: Ty| {
             let (inner, size) = self.layout(t);
@@ -127,10 +151,17 @@ impl Records {
     }
     /// Whether equality and searching make sense.
     pub fn compares(&self, t: Ty) -> bool {
-        matches!(self.shape(t), None | Some(Shape::Enum(_)))
+        t.object().is_none() && matches!(self.shape(t), None | Some(Shape::Enum(_)))
     }
     pub fn name(&self, t: Ty) -> String {
-        if let Ty::Named(k) = t {
+        if let Some(inner) = t.object() {
+            let mode = if matches!(t, Ty::Box(_)) {
+                "box"
+            } else {
+                "shared"
+            };
+            format!("({mode} {})", self.name(inner))
+        } else if let Ty::Named(k) = t {
             self.items[k as usize].0.clone()
         } else {
             t.to_string()

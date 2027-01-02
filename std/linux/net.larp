@@ -1,0 +1,115 @@
+; Nonblocking TCP on Linux x64. The kernel's pollfd takes eight bytes.
+(struct NetPoll (socket i64) (wants i16) (ready i16))
+(struct PollFd (fd i32) (events i16) (result i16))
+
+(extern "linux" net
+  (_net_call "host_linux" ((nr i64) (fd i64) (a i64) (b i64)) i64)
+  (_net_address "host_linux" ((nr i64) (fd i64) (at (ro u8)) (n (len at))) i64)
+  (_net_name "host_linux" ((nr i64) (fd i64) (at (rw u8)) (n (rw i32))) i64)
+  (_net_recv "host_receive" ((s i64) (to (rw u8)) (n (len to))) i64)
+  (_net_send "host_send" ((s i64) (from (ro u8)) (n (len from))) i64)
+  (_net_poll "host_linux" ((nr i64) (all (rw PollFd)) (n (len all)) (ms i64)) i64))
+
+(fn _net_valid ((s i64)) bool (and (>= s 0) (<= s 2147483647)))
+(fn net_close ((s i64)) bool
+  (and (_net_valid s) (>= (net_port s) 0) (== (_net_call 3 s 0 0) 0)))
+(fn net_finish ((s i64)) bool (and (_net_valid s) (== (_net_call 48 s 1 0) 0)))
+
+(fn net_port ((s i64)) i64
+  (buf addr u8 128)
+  (buf n i32 1)
+  (put n 0 128)
+  (if (or (not (_net_valid s)) (!= (_net_name 51 s addr n) 0) (< (get n 0) 4)) (return -1))
+  (+ (* (i64 (get addr 2)) 256) (i64 (get addr 3))))
+
+(fn _net_ready ((s i64) (reading bool) (ms u32)) bool
+  (buf one PollFd 1)
+  (put one 0 (new PollFd (i32 s) (if reading 1 4) 0))
+  (> (_net_poll 7 one (i64 (min ms 2147483647))) 0))
+
+(fn net_wait ((all (rw NetPoll)) (ms u32)) i64
+  (if (> (len all) 32767) (return -1))
+  (list fds PollFd 32767)
+  ; poll accepts ordinary files too. Require at least one socket.
+  (var socket_found false)
+  (for x all
+    (let fd (field x socket))
+    (if (not (_net_valid fd)) (return -1))
+    (if (not socket_found) (set socket_found (>= (net_port fd) 0)))
+    (let flags (field x wants))
+    (push fds (new PollFd (i32 fd) (| (>> (& flags 256) 8) (>> (& flags 16) 2)) 0)))
+  (if (not socket_found) (return -1))
+  (let n (_net_poll 7 fds (i64 (min ms 2147483647))))
+  (if (< n 0) (return -1))
+  (for i 0 (len all)
+    (let v (get fds i result))
+    (put all i ready (| (<< (& v 1) 8) (<< (& v 4) 2) (>> (& v 56) 3))))
+  n)
+
+(fn _net_ip ((host (ro u8)) (port u16) (at (rw u8)) (server bool)) bool
+  (put at 2 (u8 (>> port 8)))
+  (put at 3 (u8 port))
+  (put at 0 2)
+  (if (== (len host) 0) (return server))
+  (if (text_eq host "::1")
+    (do (put at 0 10) (put at 23 1) (return true)))
+  (if (and (not server) (text_eq host "localhost"))
+    (do (put at 4 127) (put at 7 1) (return true)))
+  (var i 0)
+  (for k 4 8
+    (if (!= k 4)
+      (do (if (or (>= i (len host)) (!= (get host i) '.')) (return false)) (+= i 1)))
+    (let start i)
+    (var v 0)
+    (while (and (< i (len host)) (>= (get host i) '0') (<= (get host i) '9'))
+      (set v (+ (* v 10) (u64 (- (get host i) '0'))))
+      (+= i 1)
+      (if (or (> v 255) (> (- i start) 3)) (return false)))
+    (if (== start i) (return false))
+    (put at k (u8 v)))
+  (== i (len host)))
+
+(fn net_listen ((host (ro u8)) (port u16)) i64
+  (buf addr u8 28)
+  (if (not (_net_ip host port addr true)) (return -1))
+  (let s (_net_call 41 (i64 (get addr 0)) 526337 6))
+  (if (< s 0) (return -1))
+  (if (and (== (_net_address 49 s addr) 0) (== (_net_call 50 s 4096 0) 0)) (return s))
+  (let _ (_net_call 3 s 0 0))
+  -1)
+
+(fn net_connect ((host (ro u8)) (port u16) (ms u32)) i64
+  (buf addr u8 28)
+  (if (not (_net_ip host port addr false)) (return -1))
+  (let s (_net_call 41 (i64 (get addr 0)) 526337 6))
+  (if (< s 0) (return -1))
+  (let result (_net_address 42 s addr))
+  (buf n i32 1)
+  (put n 0 28)
+  (if (or (== result 0) (and (== result -115) (_net_ready s false ms) (== (_net_name 52 s addr n) 0))) (return s))
+  (let _ (_net_call 3 s 0 0))
+  -1)
+
+(fn net_accept ((s i64) (ms u32)) i64
+  (if (not (_net_valid s)) (return -1))
+  (var c (_net_call 43 s 0 0))
+  (if (and (== c -11) (> ms 0) (_net_ready s true ms)) (set c (_net_call 43 s 0 0)))
+  (if (< c 0) (return -1))
+  (if (and (== (_net_call 72 c 4 2048) 0) (== (_net_call 72 c 2 1) 0)) (return c))
+  (let _ (_net_call 3 c 0 0))
+  -1)
+
+(fn _net_moved ((n i64)) i64 (if (== n -11) -2 (max n -1)))
+(fn net_read ((s i64) (to (rw u8)) (ms u32)) i64
+  (if (not (_net_valid s)) (return -1))
+  (let n (_net_recv s to))
+  (_net_moved (if (and (== n -11) (> ms 0) (_net_ready s true ms)) (_net_recv s to) n)))
+(fn net_write ((s i64) (from (ro u8))) i64
+  (if (_net_valid s) (_net_moved (_net_send s from)) -1))
+(fn net_write_all ((s i64) (from (ro u8)) (ms u32)) bool
+  (var at 0)
+  (while (< at (len from))
+    (let n (net_write s (slice from at (len from))))
+    (if (> n 0) (+= at (u64 n))
+      (if (or (!= n -2) (== ms 0) (not (_net_ready s false ms))) (return false))))
+  true)

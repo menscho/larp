@@ -368,6 +368,7 @@ impl Host {
             Host::Find8 => "host_find8",
             Host::Sum8 => "host_sum8",
             Host::Zero => "host_zero",
+            Host::Release => "host_release",
             Host::Copy => "host_copy",
             Host::Equal => "host_equal",
             Host::Less => "host_less",

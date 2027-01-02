@@ -170,6 +170,24 @@ Berlin    2  8.25  4.12  -2.25  10.50
 
 #[test]
 fn route() {
+    shows(
+        "route",
+        &["A", "C"],
+        "A B 10\nB C 18446744073709551610\nA C 20\n",
+        "A - C: 20\n",
+    );
+    shows(
+        "route",
+        &["A", "B"],
+        "A B 18446744073709551615\n",
+        "A - B: 18446744073709551615\n",
+    );
+    shows(
+        "route",
+        &["A", "C"],
+        "A B 18446744073709551615\nB C 1\n",
+        "route cost exceeds u64\n",
+    );
     let roads = "home shop 4\nhome park 1\npark shop 2\nshop work 5\npark work 9\nfar away 1\n";
     shows(
         "route",

@@ -121,6 +121,10 @@ fn fold(op: &mut Op) -> bool {
             (Add | Sub | Or | Xor | Shl | Shr, _, K(0)) | (Mul | Div, _, K(1)) => (d, a),
             (Add | Or | Xor, K(0), _) | (Mul, K(1), _) => (d, b),
             (And | Mul, _, K(0)) | (And | Mul, K(0), _) => (d, K(0)),
+            (Rem, _, K(1)) => (d, K(0)),
+            (Min, _, K(0)) | (Min, K(0), _) if matches!(ty, Ty::U(_)) => (d, K(0)),
+            (Max, _, K(0)) if matches!(ty, Ty::U(_)) => (d, a),
+            (Max, K(0), _) if matches!(ty, Ty::U(_)) => (d, b),
             (And | Or | Min | Max, _, _) if a == b => (d, a),
             (Sub | Xor | Ne | Lt | Gt, _, _) if a == b => (d, K(0)),
             (Eq | Le | Ge, _, _) if a == b => (d, K(1)),
@@ -274,6 +278,33 @@ fn params(m: &mut Module, uses: &[usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsigned_extrema_and_unit_remainder() {
+        for (op, k, expected) in [
+            (Bin::Min, 0, K(0)),
+            (Bin::Max, 0, R(1)),
+            (Bin::Rem, 1, K(0)),
+        ] {
+            let mut ins = Op::Bin {
+                op,
+                ty: U64,
+                d: 0,
+                a: R(1),
+                b: K(k),
+            };
+            fold(&mut ins);
+            assert!(matches!(ins,Op::Set{s,..} if s == expected));
+        }
+        let mut signed = Op::Bin {
+            op: Bin::Max,
+            ty: I64,
+            d: 0,
+            a: R(1),
+            b: K(0),
+        };
+        fold(&mut signed);
+        assert!(matches!(signed, Op::Bin { .. }));
+    }
     #[test]
     fn overwritten_copy_and_constant_trap() {
         let mut m = Module {

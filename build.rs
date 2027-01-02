@@ -31,6 +31,7 @@ fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     // macOS runs a temporary signed executable.
     println!("cargo:rustc-check-cfg=cfg(larp_jit)");
+    println!("cargo:rustc-check-cfg=cfg(larp_static_start)");
     if matches!(
         (os.as_str(), arch.as_str()),
         ("windows" | "linux", "x86_64") | ("linux", "aarch64")
@@ -62,8 +63,14 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=larp={}", file.display());
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=larp=/STACK:8388608");
-        println!("cargo:rustc-link-arg-bin=larp=/ENTRY:start");
-        println!("cargo:rustc-link-arg-bin=larp=/SUBSYSTEM:CONSOLE");
+        // Debug builds unwind and need the real CRT and its exception handlers.
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            println!("cargo:rustc-cfg=larp_static_start");
+            println!("cargo:rustc-link-arg-bin=larp=/ENTRY:start");
+            println!("cargo:rustc-link-arg-bin=larp=/SUBSYSTEM:CONSOLE");
+        } else {
+            println!("cargo:rustc-link-arg-bin=larp=/DEFAULTLIB:libcpmt.lib");
+        }
         // Carry the few C functions that std needs. The redistributable may be
         // missing, and loading its libraries is a third of the start time.
         for lib in ["msvcrt", "vcruntime", "ucrt"] {

@@ -296,6 +296,16 @@ class Dict:
     """Distinct keys in the order of their first use."""
     def __init__(self, cap, room):
         self.cap, self.room, self.at, self.keys = cap, room, {}, []
+        self.values = {}
+
+    def slot(self, key, at):
+        if key not in self.at:
+            if len(self.keys) == self.cap or len(key) > self.room:
+                raise Trap("R_DICT", at)
+            self.room -= len(key)
+            self.at[key] = len(self.keys)
+            self.keys.append(key)
+        return self.at[key]
 
 
 class List:
@@ -334,6 +344,16 @@ COMPARE = {"==", "!=", "<", "<=", ">", ">="}
 STREAMS = {"ints", "chunks", "lines", "words"}
 
 
+class Object:
+    """Names share a mutable cell, while its struct remains a value tuple."""
+    def __init__(self, value):
+        self.value = value
+
+
+def signature(n):
+    return (n.head, n.args[0].value) if n.head in ("box", "shared") else n.value
+
+
 class Machine:
     """Compile each function to closures over a list-of-dicts environment."""
 
@@ -359,9 +379,9 @@ class Machine:
                 for p in n.args[1].value:
                     t = p.value[1]
                     params.append((p.value[0].value, "", "dict") if t.is_("dict") else
-                                  (p.value[0].value, t.value, "") if t.kind == "atom" else
+                                  (p.value[0].value, signature(t), "") if t.kind == "atom" or t.head in ("box", "shared") else
                                   (p.value[0].value, t.value[1].value, t.value[0].value))
-                self.fns[n.args[0].value] = [params, n.args[2].value, body, None]
+                self.fns[n.args[0].value] = [params, signature(n.args[2]), body, None]
             elif h == "test":
                 name = n.args[0].value
                 self.tests.append(name)
@@ -498,6 +518,8 @@ class Machine:
 
     def declare(self, n, s):
         name = n.args[0].value
+        if name == "_":
+            name = None  # Discarded bindings cannot shadow a parameter.
         if n.head == "list":
             t, owner = n.args[1].value, self.current
             cap = number(n.args[2].value) if len(n.args) > 2 else 0
@@ -507,9 +529,13 @@ class Machine:
                 e[-1][name] = List(cap or most, t)
             return go
         if n.head == "dict":
-            cap = number(n.args[1].value) if len(n.args) > 1 else 1 << 26
-            room = number(n.args[2].value) if len(n.args) > 2 else 16 * cap
-            s[-1][name] = ("dict", "")
+            sizes = n.args[1:]
+            ty = sizes[0].value if sizes and not self.is_number(sizes[0].value) else ""
+            if ty:
+                sizes = sizes[1:]
+            cap = number(sizes[0].value) if sizes else 1 << 26
+            room = number(sizes[1].value) if len(sizes) > 1 else 16 * cap
+            s[-1][name] = ("dict", ty)
             def go(e):
                 e[-1][name] = Dict(cap, room)
             return go
@@ -714,6 +740,12 @@ class Machine:
             return "void", lambda e: f(e) and None
         if op in self.streams:
             raise Unsupported(op)
+        if op in ("box", "shared"):
+            t, init = self.expr(a[0], None, s)
+            return (op, t), lambda e: Object(init(e))
+        if op == "unbox":
+            t, obj = self.expr(a[0], None, s)
+            return t[1], lambda e: obj(e).value
         method = getattr(self, "do_" + op, None) if op.isidentifier() else None
         if method:
             return method(a, want, s, at)
@@ -729,7 +761,17 @@ class Machine:
         if op == "-" and len(a) == 1:
             return self.do_neg(a, want, s, at)
         if op in OPS and len(a) >= 2:
-            out = self.expr(a[0], None if op in COMPARE else want, s)
+            hint = None if op in COMPARE else want
+            if hint in (None, "void") and a[0].kind == "atom" and self.is_number(a[0].value):
+                right = a[1]
+                if right.kind == "atom":
+                    hint = next((scope[right.value][1] for scope in reversed(s) if right.value in scope), None)
+                elif (right.head == "get" and len(right.args) == 2 or
+                      right.head == "lookup" and right.head not in self.fns) and right.args[0].kind == "atom":
+                    hint = self.find(s, right.args[0].value)[1]
+                elif right.head in INTS or right.head in FLOATS:
+                    hint = right.head
+            out = self.expr(a[0], hint, s)
             for b in a[1:]:
                 out = self.combine(op, out, b, s)
             return out
@@ -1382,8 +1424,13 @@ class Machine:
                 return lambda: view.data[view.at + k], lambda v: view.data.__setitem__(view.at + k, v)
             return t, element
         kind, t = self.find(s, n.value)
-        assert kind == "var"
         get = self.load(n.value)
+        if isinstance(t, tuple):
+            def cell(e):
+                obj = get(e)
+                return lambda: obj.value, lambda v: setattr(obj, "value", v)
+            return t[1], cell
+        assert kind == "var"
         return t, lambda e: (lambda: get(e), lambda v: self.store(e, n.value, v))
 
     def change(self, place, x, s, op=None):
@@ -1427,6 +1474,14 @@ class Machine:
             xs(e).len = 0
         return "void", go
 
+    def do_release(self, a, want, s, at):
+        t, xs = self.listed(a[0], s)
+        def go(e):
+            l = xs(e)
+            l.data[:l.len] = [self.zero(t)] * l.len
+            l.len = 0
+        return "void", go
+
     def do_resize(self, a, want, s, at):
         t, xs = self.listed(a[0], s)
         n = self.typed(a[1], "u64", s)
@@ -1452,15 +1507,35 @@ class Machine:
         return "void", go
 
     # Dicts. An integer key is its 64-bit value as eight bytes.
-    def position(self, a, s):
+    def position(self, a, s, borrow=False):
         d = self.table(a[0], s)
         if self.is_view(a[1], s):
             t, b = self.buffer(a[1], s)
             assert t == "u8"
-            return d, lambda e: b(e).bytes()
+            return d, b if borrow else lambda e: b(e).bytes()
         t, x = self.expr(a[1], None, s)
         assert t in INTS
         return d, lambda e: (x(e) & MAX).to_bytes(8, "little")
+
+    def do_lookup(self, a, want, s, at):
+        d, key = self.position(a, s)
+        t = self.find(s, a[0].value)[1]
+        default = self.typed(a[2], t, s)
+        def go(e):
+            table, k = d(e), key(e)
+            return table.values[k] if k in table.values else default(e)
+        return t, go
+
+    def do_insert(self, a, want, s, at):
+        d, key = self.position(a, s, borrow=True)
+        value = self.typed(a[2], self.find(s, a[0].value)[1], s)
+        def go(e):
+            table, k, v = d(e), key(e), value(e)
+            if isinstance(k, View):
+                k = k.bytes()
+            table.slot(k, at)
+            table.values[k] = v
+        return "void", go
 
     def do_find(self, a, want, s, at):
         d, key = self.position(a, s)
@@ -1472,13 +1547,7 @@ class Machine:
     def do_slot(self, a, want, s, at):
         d, key = self.position(a, s)
         def go(e):
-            table, k = d(e), key(e)
-            if k not in table.at:
-                if len(table.keys) == table.cap or len(k) > table.room - sum(map(len, table.keys)):
-                    raise Trap("R_DICT", at)
-                table.at[k] = len(table.keys)
-                table.keys.append(k)
-            return table.at[k]
+            return d(e).slot(key(e), at)
         return "u64", go
 
     def do_wipe(self, a, want, s, at):
@@ -1596,6 +1665,8 @@ class Machine:
 
     def do_field(self, a, want, s, at):
         t, f = self.expr(a[0], None, s)
+        if isinstance(t, tuple):
+            t, f = t[1], lambda e, obj=f: obj(e).value
         fields = self.types[t][1]
         i = [x[0] for x in fields].index(a[1].value)
         return fields[i][1], lambda e: f(e)[i]

@@ -284,6 +284,11 @@ class Task:
         self.examples, self.hidden, self.wrong, self.then = examples, hidden, wrong, then
 
 
+def integers(seed, n, low, high):
+    rng = random.Random(seed)
+    return lines(rng.randint(low, high) for _ in range(n))
+
+
 def words(seed, n, pool):
     r = random.Random(seed)
     names = ["".join(r.choices("abcdefgh", k=r.randint(1, 9))) for _ in range(pool)]
@@ -359,8 +364,8 @@ TASKS = [
          "of the two middle values. Exit with a non-zero status if there is no number or a token is malformed.",
          middle(), [b"5 1 3 3\n", b"-7\n"],
          [b"", b"2 1", b"-1 -2 -3 -4 -4", b"9223372036854775807 -9223372036854775808", b"1 2 z",
-          lines(random.Random(1).randint(-500, 500) for _ in range(20001)),
-          lines(random.Random(2).randint(-2**63, 2**63 - 1) for _ in range(200000))],
+          integers(1, 20001, -500, 500), integers(2, 200000, -2**63, 2**63 - 1),
+          b"-363\n" * 20001, b"-8180183305176764472\n" * 200000],
          [middle(upper=True), middle(count=True)]),
     Task("life", "buffer",
          "Conway's Game of Life on a torus. The first line of standard input has three integers W H N, with W and H "
@@ -447,4 +452,7 @@ def prove(tasks):
 
 
 if __name__ == "__main__":
+    cases = next(t.hidden for t in TASKS if t.name == "median")
+    assert len(set(cases[5].split())) == 1001
+    assert len(set(cases[6].split())) > 199000
     prove(TASKS)

@@ -13,11 +13,37 @@ use std::{
 };
 /// The built-in library, in the order in which modules may use each other.
 const LIBRARY: &[(&str, &str)] = &[
-    ("std/time", include_str!("../std/time.larp")),
-    ("std/file", include_str!("../std/file.larp")),
+    (
+        "std/time",
+        concat!(
+            include_str!("../std/time.larp"),
+            "\n",
+            include_str!("../std/dates.larp")
+        ),
+    ),
+    (
+        "std/file",
+        concat!(
+            include_str!("../std/file.larp"),
+            "\n",
+            include_str!("../std/read_all.larp")
+        ),
+    ),
     ("std/net", include_str!("../std/net.larp")),
-    ("std/http", include_str!("../std/http.larp")),
+    (
+        "std/http",
+        concat!(
+            include_str!("../std/http.larp"),
+            "\n",
+            include_str!("../std/http_server.larp"),
+            "\n",
+            include_str!("../std/http_client.larp")
+        ),
+    ),
     ("std/sql", include_str!("../std/sql.larp")),
+    ("std/text", include_str!("../std/text.larp")),
+    ("std/collections", include_str!("../std/collections.larp")),
+    ("std/csv", include_str!("../std/csv.larp")),
     ("std/json", include_str!("../std/json.larp")),
     ("std/process", include_str!("../std/process.larp")),
     #[cfg(test)]
@@ -36,7 +62,34 @@ fn standard<'a>(n: &'a Node) -> Option<(&'a str, Span)> {
 }
 
 /// The source of a module.
-pub fn text(name: &str) -> &'static str {
+pub fn text(name: &str, linux: bool) -> &'static str {
+    if linux {
+        match name {
+            "std/net" => return include_str!("../std/linux/net.larp"),
+            "std/http" => {
+                return concat!(
+                    include_str!("../std/linux/http.larp"),
+                    "\n",
+                    include_str!("../std/http_server.larp")
+                );
+            }
+            "std/file" => {
+                return concat!(
+                    include_str!("../std/linux/file.larp"),
+                    "\n",
+                    include_str!("../std/read_all.larp")
+                );
+            }
+            "std/time" => {
+                return concat!(
+                    include_str!("../std/linux/time.larp"),
+                    "\n",
+                    include_str!("../std/dates.larp")
+                );
+            }
+            _ => {}
+        }
+    }
     LIBRARY.iter().find(|m| m.0 == name).map_or("", |m| m.1)
 }
 
@@ -47,7 +100,7 @@ pub fn offers(name: &str) -> Option<&'static str> {
 }
 
 /// The modules that a program uses, each after those that it uses itself.
-pub fn library(nodes: &[Node]) -> Result<Vec<(&'static str, Vec<Node<'static>>)>> {
+pub fn library(nodes: &[Node], linux: bool) -> Result<Vec<(&'static str, Vec<Node<'static>>)>> {
     let mut wanted = [false; LIBRARY.len()];
     let want = |wanted: &mut [bool], nodes: &[Node]| -> Result<()> {
         let imports = |n: &&Node| matches!(n.call(), Ok(("import", _)));
@@ -69,7 +122,8 @@ pub fn library(nodes: &[Node]) -> Result<Vec<(&'static str, Vec<Node<'static>>)>
     let mut out = Vec::new();
     for k in (0..LIBRARY.len()).rev().filter(|_| !nodes.is_empty()) {
         if wanted[k] {
-            let (name, source) = LIBRARY[k];
+            let name = LIBRARY[k].0;
+            let source = text(name, linux);
             let nodes = syntax::parse(source)?;
             want(&mut wanted, &nodes)?;
             out.push((name, crate::expand::expand(&nodes)?.unwrap_or(nodes)));
@@ -108,8 +162,29 @@ impl Sources {
             }
         };
         shift(diag);
-        if !diag["fix"].is_null() {
-            shift(&mut diag["fix"]);
+        if let Some(fix) = diag.get("fix") {
+            // A replacement may only touch one contiguous piece of one file.
+            let range = |key: &str| {
+                let at = fix[key].as_u64()? as usize;
+                let k = self.pieces.partition_point(|p| p.0 <= at).checked_sub(1)?;
+                Some((k, self.pieces[k].1))
+            };
+            if fix["start"].as_u64() == Some(0)
+                && fix["end"].as_u64() == Some(0)
+                && fix["replacement"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("(import "))
+            {
+                let src = &self.files[file].1;
+                let offset = src.len() - src.trim_start_matches('\u{feff}').len();
+                diag["fix"]["start"] = json!(offset);
+                diag["fix"]["end"] = json!(offset);
+            } else if range("start").is_some_and(|(k, f)| f == file && range("end") == Some((k, f)))
+            {
+                shift(&mut diag["fix"]);
+            } else {
+                diag.as_object_mut().unwrap().remove("fix");
+            }
         }
         let (name, text) = &self.files[file];
         let (line, column) = syntax::position(text, start);

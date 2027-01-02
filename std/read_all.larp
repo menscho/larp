@@ -1,0 +1,16 @@
+; Append a whole file, or nothing.
+(fn file_read_all ((path (ro u8)) (to (list u8))) bool
+  (let h (file_open path "r"))
+  (if (== h -1) (return false))
+  (let start (len to))
+  (var end start)
+  ; The byte after the file shows its end without growing again.
+  (resize to (+ start 1 (u64 (max (file_size h) 0))))
+  (var n (i64 1))
+  (while (> n 0)
+    (if (== end (len to)) (resize to (+ end 65536)))
+    (set n (file_read_into h (slice to end (len to))))
+    (if (> n 0) (+= end (u64 n))))
+  (let _ (file_close h))
+  (resize to (if (== n 0) end start))
+  (== n 0))

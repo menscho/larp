@@ -23,7 +23,6 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
 from race import BLOOD, ZIG_PEER, blood_env, rust_env  # noqa: E402
-from heldout import HELDOUT  # noqa: E402
 from tasks import TASKS  # noqa: E402
 
 GUIDE = Path.home() / ".claude/skills/blood/SKILL.md"
@@ -105,8 +104,12 @@ class Python:
         return p.returncode == 0, p.stderr, [sys.executable, "-X", "utf8", file]
 
 
-def languages(names, old, card):
-    make = {"larp": lambda: Larp(ROOT / "larp.exe", card.read_text(encoding="utf-8")),
+CARDS = {"full": "docs/prefix.md", "short": "bench/agents/short.md", "plain": "docs/card.md"}
+
+
+def languages(names, old, card="full"):
+    guide = ROOT / CARDS[card]
+    make = {"larp": lambda: Larp(ROOT / "larp.exe", guide.read_text(encoding="utf-8")),
             "larp05": lambda: Larp(old, sp.check_output([old, "spec"], text=True, encoding="utf-8")),
             "rust": Rust, "zig": Zig, "blood": Blood, "python": Python}
     return {n: make[n]() for n in names}
@@ -179,43 +182,60 @@ def solve(model, lang, task, folder, repairs):
             ask = f"This program works:\n```\n{source}\n```\n\n{ask}"
         row = {"task": task.name, "kind": task.kind, "stage": stage, "input": 0, "output": 0, "thinking": 0, "usd": 0.0,
                "attempts": 0, "first_builds": False, "first_correct": False, "accepted": False, "log": []}
-        prompt = ask
-        for attempt in range(repairs + 1):
-            answer, tokens, usd, full = model.ask(system, prompt)
-            row["model"] = full
-            row["attempts"] += 1
-            row["usd"] += usd
-            for k, v in tokens.items():
-                row[k] += v
-            source = code(answer)
-            work = folder / f"{stage}-{attempt}"
-            work.mkdir()
-            built, text, exe = lang.build(work, source)
-            complaint = None
-            if built:
-                for data in examples:
-                    if problem := trial(exe, data, oracle(data)):
-                        complaint = f"For the input {data[:200]!r}: {problem}"
-                        break
-                hidden_bad = None if complaint else next(
-                    (i for i, d in enumerate(hidden) if trial(exe, d, oracle(d))), None)
-                good = complaint is None and hidden_bad is None
-                row["log"].append({"source": source, "problem": complaint or (None if good else f"hidden case {hidden_bad}")})
-            else:
-                complaint = "It does not compile:\n" + text.decode("utf-8", "replace").replace(str(work), "")[:3000]
-                good = False
-                row["log"].append({"source": source, "problem": complaint[:600]})
-            if attempt == 0:
-                row["first_builds"], row["first_correct"] = built, good
-            if good:
-                row["accepted"] = True
-            if complaint is None:
-                break
-            prompt = f"{ask}\n\nYour last program:\n```\n{source}\n```\n\n{complaint}\n\nCorrect the program."
         rows.append(row)
+        try:
+            prompt = ask
+            for attempt in range(repairs + 1):
+                answer, tokens, usd, full = model.ask(system, prompt)
+                row["model"] = full
+                row["attempts"] += 1
+                row["usd"] += usd
+                for k, v in tokens.items():
+                    row[k] += v
+                source = code(answer)
+                work = folder / f"{stage}-{attempt}"
+                work.mkdir()
+                built, text, exe = lang.build(work, source)
+                complaint = None
+                if built:
+                    for data in examples:
+                        if problem := trial(exe, data, oracle(data)):
+                            complaint = f"For the input {data[:200]!r}: {problem}"
+                            break
+                    hidden_bad = None if complaint else next(
+                        (i for i, d in enumerate(hidden) if trial(exe, d, oracle(d))), None)
+                    good = complaint is None and hidden_bad is None
+                    row["log"].append({"source": source, "problem": complaint or (None if good else f"hidden case {hidden_bad}")})
+                else:
+                    complaint = "It does not compile:\n" + text.decode("utf-8", "replace").replace(str(work), "")[:3000]
+                    good = False
+                    row["log"].append({"source": source, "problem": complaint[:600]})
+                if attempt == 0:
+                    row["first_builds"], row["first_correct"] = built, good
+                if good:
+                    row["accepted"] = True
+                if complaint is None:
+                    break
+                prompt = f"{ask}\n\nYour last program:\n```\n{source}\n```\n\n{complaint}\n\nCorrect the program."
+        except (OSError, RuntimeError, sp.SubprocessError, ValueError) as error:
+            row["error"] = repr(error)
+            break
         if not row["accepted"]:
             break
     return rows
+
+
+def summary(rows, stages):
+    done = sum(r["accepted"] for r in rows)
+    inputs, outputs = (sum(r[key] for r in rows) for key in ("input", "output"))
+    return {"stages": stages, "accepted": done, "first_correct": sum(r["first_correct"] for r in rows),
+            "first_builds": sum(r["first_builds"] for r in rows), "attempts": sum(r["attempts"] for r in rows),
+            "repaired": sum(r["accepted"] and not r["first_correct"] for r in rows),
+            "total_tokens": inputs + outputs, "input_tokens": inputs, "output_tokens": outputs,
+            "thinking_tokens": sum(r.get("thinking", 0) for r in rows),
+            "tokens_per_accepted": round((inputs + outputs) / done) if done else None,
+            "usd": round(sum(r["usd"] for r in rows), 4),
+            "errors": sum("error" in r for r in rows), "skipped": stages - len(rows)}
 
 
 def main():
@@ -223,62 +243,54 @@ def main():
     cli.add_argument("--model", default="haiku")
     cli.add_argument("--langs", nargs="+", default=["larp", "rust", "zig", "blood"],
                      choices=["larp", "larp05", "rust", "zig", "blood", "python"])
-    cli.add_argument("--heldout", action="store_true", help="the tasks that nobody tunes for")
-    cli.add_argument("--tasks", nargs="+", help="names, default all")
+    cli.add_argument("--suite", choices=["pilot", "extended", "heldout"], default="pilot",
+                     help="nobody tunes for the tasks of heldout")
+    cli.add_argument("--card", choices=CARDS, default="full")
+    cli.add_argument("--tasks", nargs="+")
     cli.add_argument("--samples", type=int, default=1)
     cli.add_argument("--repairs", type=int, default=4)
-    cli.add_argument("--jobs", type=int, default=6)
+    cli.add_argument("--jobs", type=int, default=4, choices=range(1,5))
     cli.add_argument("--old", type=Path, help="compiler for larp05")
-    cli.add_argument("--card", type=Path, default=ROOT / "docs/card.md", help="what the model reads about Larp")
     cli.add_argument("--output", type=Path, required=True)
     opt = cli.parse_args()
+    suite = TASKS
+    if opt.suite == "extended":
+        from extended import TASKS as suite, verify
+        verify()
+    if opt.suite == "heldout":
+        from heldout import HELDOUT as suite
+    names = {t.name for t in suite}
+    if opt.tasks and not set(opt.tasks) <= names:
+        cli.error("unknown tasks " + str(set(opt.tasks) - names))
+    opt.tasks = opt.tasks or sorted(names)
+    if opt.samples < 1 or opt.repairs < 0:
+        cli.error("samples must be positive and repairs cannot be negative")
     langs = languages(opt.langs, opt.old, opt.card)
-    tasks = [t for t in (HELDOUT if opt.heldout else TASKS) if not opt.tasks or t.name in opt.tasks]
-    if opt.tasks and len(tasks) != len(opt.tasks):
-        cli.error("unknown task")
     lock, rows = threading.Lock(), []
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as work:
         empty = Path(work) / "model"
         empty.mkdir()
         model = Model(opt.model, empty)
-        # What the command itself adds to every request, whatever the language.
-        _, probe, usd, _ = model.ask("x", "x")
 
         def one(job):
             n, name, task = job
             folder = Path(work) / f"{name}-{task.name}-{n}"
             folder.mkdir()
-            try:
-                got = solve(model, langs[name], task, folder, opt.repairs)
-            except Exception as e:
-                got = [{"task": task.name, "stage": 0, "error": repr(e)}]
+            got = solve(model, langs[name], task, folder, opt.repairs)
             with lock:
                 for r in got:
                     rows.append({"lang": name, "sample": n, **r})
                     print(name, task.name, r["stage"], r.get("error") or
                           f"accepted={r['accepted']} attempts={r['attempts']} in={r['input']} out={r['output']}", flush=True)
-        jobs = [(n, name, task) for n in range(opt.samples) for task in tasks for name in langs]
+        jobs = [(n, name, task) for n in range(opt.samples) for task in suite if task.name in opt.tasks for name in langs]
         with ThreadPoolExecutor(opt.jobs) as pool:
             list(pool.map(one, jobs))
-    table = {}
+    stages = sum(1 + bool(t.then) for t in suite if t.name in opt.tasks) * opt.samples
+    table = {name: summary([r for r in rows if r["lang"] == name], stages) for name in langs}
     for name in langs:
-        mine = [r for r in rows if r["lang"] == name and "error" not in r]
-        stages = sum(1 + bool(t.then) for t in tasks) * opt.samples
-        done = sum(r["accepted"] for r in mine)
-        total = sum(r["input"] + r["output"] for r in mine)
-        table[name] = {"stages": stages, "accepted": done, "first_correct": sum(r["first_correct"] for r in mine),
-                       "first_builds": sum(r["first_builds"] for r in mine), "attempts": sum(r["attempts"] for r in mine),
-                       "input_tokens": sum(r["input"] for r in mine), "output_tokens": sum(r["output"] for r in mine),
-                       "thinking_tokens": sum(r["thinking"] for r in mine),
-                       "tokens_per_accepted": round(total / done) if done else None,
-                       "without_harness": round((total - probe["input"] * sum(r["attempts"] for r in mine)) / done)
-                       if done else None,
-                       "usd": round(sum(r["usd"] for r in mine), 4),
-                       "errors": sum(r["lang"] == name and "error" in r for r in rows)}
         print(name, json.dumps(table[name]))
-    opt.output.write_text(json.dumps({"model": opt.model, "date": time.strftime("%Y-%m-%d"), "samples": opt.samples,
-                                      "repairs": opt.repairs, "heldout": opt.heldout, "harness": probe["input"],
-                                      "probe_usd": usd, "summary": table, "runs": rows}, indent=1) + "\n",
+    opt.output.write_text(json.dumps({"model": opt.model, "suite": opt.suite, "card": opt.card, "date": time.strftime("%Y-%m-%d"), "samples": opt.samples,
+                                      "repairs": opt.repairs, "summary": table, "runs": rows}, indent=1) + "\n",
                           encoding="utf-8")
 
 

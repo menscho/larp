@@ -119,7 +119,7 @@ impl Walk<'_> {
         };
         for &i in members {
             s.effects |= code[i].effects;
-            s.scratch |= code[i].buffers + code[i].tables != 0;
+            s.scratch |= code[i].buffers + code[i].tables + code[i].heap != 0;
         }
         for c in calls().filter(|c| !members.contains(&c.target)) {
             let child = self.state[c.target];
@@ -209,13 +209,23 @@ pub struct Session {
     bodies: Vec<Body>,
     starts: Vec<u32>,
 }
+// Keep the previous session readable until the whole request has succeeded.
+type Update<'a> = (&'a mut Session, Option<(&'a Session, usize)>);
+
 pub fn compile(
     nodes: &[Node],
     goal: Goal,
     budget: Option<u64>,
     storage_limit: Option<u64>,
 ) -> Result<Program> {
-    compile_inner(nodes, goal, budget, storage_limit, None)
+    compile_inner(
+        nodes,
+        goal,
+        budget,
+        storage_limit,
+        None,
+        crate::driver::linux_x64("host"),
+    )
 }
 // Patch is only supplied for a single body edit with an identical signature
 // in the same slot. Every call edge and resource policy is rechecked.
@@ -224,9 +234,10 @@ pub fn compile_inner(
     goal: Goal,
     budget: Option<u64>,
     storage_limit: Option<u64>,
-    session: Option<(&mut Session, Option<usize>)>,
+    session: Option<Update<'_>>,
+    linux: bool,
 ) -> Result<Program> {
-    let library = crate::modules::library(nodes)?;
+    let library = crate::modules::library(nodes, linux)?;
     let expanded = crate::expand::expand(nodes)?;
     let nodes = expanded.as_deref().unwrap_or(nodes);
     let mut records = crate::records::Records::default();
@@ -326,7 +337,7 @@ pub fn compile_inner(
             return Ok(Body::default());
         }
         if !generic
-            && let Some((cache, Some(changed))) = session.as_ref()
+            && let Some((_, Some((cache, changed)))) = session.as_ref()
             && *changed != i
             && let Some(old) = cache.bodies.get(i)
             && !old.calls.iter().any(|c| c.target == *changed)
@@ -335,6 +346,9 @@ pub fn compile_inner(
             for c in &mut b.calls {
                 c.span.start = c.span.start - cache.starts[i] + functions[i].span.start;
                 c.span.end = c.span.end - cache.starts[i] + functions[i].span.start;
+            }
+            for (at, _) in &mut b.sites {
+                *at = *at - cache.starts[i] + functions[i].span.start;
             }
             reused += 1;
             return Ok(b);
@@ -353,7 +367,7 @@ pub fn compile_inner(
                 e.message.push_str(&text);
             }
             if let Some(m) = functions[i].module {
-                let text = crate::modules::text(m).to_owned();
+                let text = crate::modules::text(m, linux).to_owned();
                 e.place = Some(Box::new((m.to_owned(), text)));
             }
             e
@@ -406,14 +420,16 @@ pub fn compile_inner(
     let mut report = Vec::new();
     let mut roots = Vec::new();
     let mut facts = Vec::new();
-    let detailed = goal == Goal::Facts || probing || session.is_some();
+    let editing = session.is_some();
+    let detailed = goal == Goal::Facts || probing || editing;
     for (i, f) in functions.iter().enumerate() {
         let s = state[i];
-        let plain = |p: &Param| p.mode == Mode::Value && !matches!(p.ty, Ty::Named(_) | Ty::Unit);
+        let plain = |p: &Param| p.mode == Mode::Value && (p.ty.numeric() || p.ty == Ty::Bool);
         let root = match goal {
             Goal::Probe => {
                 let own = f.module.is_none() && f.native.is_none();
                 own && s.effects == 0
+                    && f.ret.object().is_none()
                     && f.name != "main"
                     && !f.generic()
                     && f.params.iter().all(plain)
@@ -445,6 +461,7 @@ pub fn compile_inner(
                     Mode::Write => format!("(rw {})", records.name(p.ty)),
                     Mode::List => format!("(list {})", records.name(p.ty)),
                     Mode::Dict => "dict".into(),
+                    Mode::Map => format!("(dict {})", records.name(p.ty)),
                     Mode::Value => records.name(p.ty),
                 };
                 json!({"name":p.name,"type":ty})
@@ -465,9 +482,17 @@ pub fn compile_inner(
     // If even unreachable declarations fit, a validation with no storage
     // budget needs neither the reachability walk nor a pool layout.
     let quick = matches!(goal, Goal::Validate | Goal::Facts) && storage_limit.is_none();
-    let fixed = |b: &Body| b.lists.is_empty() && b.tables == 0;
-    let quick = quick && (budget.is_none() || groups == 0 && bodies.iter().all(fixed));
+    let fixed = |b: &Body| b.lists.is_empty() && b.tables == 0 && b.heap == 0;
+    // Recursive frames and growing memory have limits even without a budget.
+    let quick = quick && groups == 0 && bodies.iter().all(fixed);
+    let save = |bodies| {
+        if let Some((cache, _)) = session {
+            cache.bodies = bodies;
+            cache.starts = functions.iter().map(|f| f.span.start).collect();
+        }
+    };
     if quick && bodies.iter().map(|b| b.buffers).sum::<u64>() <= max {
+        save(bodies);
         return Ok(Program {
             facts,
             ..Program::default()
@@ -489,6 +514,7 @@ pub fn compile_inner(
     let mut frames = vec![0; groups as usize + 1];
     // The most that memory can grow to, and the addresses to reserve for it.
     let (mut growing, mut space) = (0u64, 0u64);
+    let mut heap = ir::build::Heap::default();
     while let Some(i) = pending.pop() {
         if live[i] {
             continue;
@@ -501,6 +527,13 @@ pub fn compile_inner(
         } else {
             (ir::LOCAL, ir::NEST)
         };
+        heap.bytes = heap.bytes.saturating_add(bodies[i].heap * levels);
+        if group == 0 {
+            for &(at, ty) in &bodies[i].sites {
+                heap.sites.insert((i, at), heap.fixed);
+                heap.fixed += records.block(ty);
+            }
+        }
         for list in &bodies[i].lists {
             let most = list.unwrap_or(usual);
             growing = growing.saturating_add(most * levels);
@@ -540,6 +573,10 @@ pub fn compile_inner(
         growing = growing.saturating_add(frame * ir::NEST);
         space = space.saturating_add(ir::region(frame * ir::NEST));
     }
+    if heap.bytes != 0 {
+        growing = growing.saturating_add(heap.bytes);
+        space = space.saturating_add(ir::region(heap.bytes));
+    }
     if space > ir::ARENA {
         let text = "growing memory needs more than 64 TiB of addresses, give lists a limit";
         return Err(Span::default().err("E_LENGTH", text));
@@ -563,7 +600,15 @@ pub fn compile_inner(
             picks.extend(calls.map(|c| ((i, c.span.start), c.target)));
         }
         let names = (&symbols, &picks);
-        ir::build::build(&functions, names, &records, &live, level, &roots, goal)
+        ir::build::build(
+            &functions,
+            names,
+            &records,
+            (&live, heap),
+            level,
+            &roots,
+            goal,
+        )
     });
     let checking = matches!(goal, Goal::Check | Goal::Validate | Goal::Facts);
     let module = match module {
@@ -585,6 +630,7 @@ pub fn compile_inner(
         };
         return Err(Span::default().err("E_STORAGE", text));
     }
+    save(bodies);
     if brief {
         return Ok(Program {
             tests,
@@ -627,13 +673,9 @@ pub fn compile_inner(
     if !libraries.is_empty() {
         summary["libraries"] = Value::Object(libraries);
     }
-    if session.is_some() {
+    if editing {
         summary["reused_functions"] = json!(reused);
         summary["checked_functions"] = json!(functions.len() - reused);
-    }
-    if let Some((cache, _)) = session {
-        cache.bodies = bodies;
-        cache.starts = functions.iter().map(|f| f.span.start).collect();
     }
     Ok(Program {
         report: summary,

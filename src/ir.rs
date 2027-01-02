@@ -139,6 +139,8 @@ pub enum Host {
     Sum8,
     /// address bytes
     Zero,
+    /// Clear a list range, returning complete pages where possible.
+    Release,
     /// source length destination
     Copy,
     /// a length b length -> equal
@@ -377,6 +379,8 @@ pub struct Module {
     pub regs: Vec<Ty>,
     pub data: Vec<u8>,
     pub storage: u32,
+    /// Cursor and free list heads after the arena address, in bytes.
+    pub heap_state: u32,
     /// Growing memory, in order. If there is any, storage begins with a word
     /// for its address.
     pub areas: Vec<Area>,

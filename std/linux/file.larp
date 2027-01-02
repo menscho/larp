@@ -1,0 +1,77 @@
+(extern "linux" fs
+  (_path_call "host_linux" ((nr i64) (p (text u8)) (flags i64) (mode i64)) i64)
+  (_rename "host_linux" ((nr i64) (from (text u8)) (to (text u8)) (zero i64)) i64)
+  (_fd "host_linux" ((nr i64) (fd i64) (at i64) (opt i64)) i64)
+  (_read "host_linux" ((nr i64) (fd i64) (b (rw u8)) (n (len b))) i64)
+  (_write "host_linux" ((nr i64) (fd i64) (b (ro u8)) (n (len b))) i64)
+  (_stat "host_linux" ((nr i64) (fd i64) (b (rw i64)) (zero i64)) i64))
+
+(fn _path ((s (ro u8)) (to (rw u8))) bool
+  (if (or (== (len s) 0) (>= (len s) (len to)) (!= (count_eq s 0) 0) (not (utf8_valid s))) (return false))
+  (copy s to)
+  (put to (len s) 0)
+  true)
+
+(fn _open ((path (ro u8)) (flags i64)) i64
+  (buf p u8 4096)
+  (if (not (_path path p)) (return -1))
+  (max (_path_call 2 p (| flags 524288) 438) -1))
+
+(fn file_open ((path (ro u8)) (mode (ro u8))) i64
+  (cond
+    ((text_eq mode "r") (_open path 0))
+    ((text_eq mode "w") (_open path 577))
+    ((text_eq mode "a") (_open path 1089))
+    ((text_eq mode "rw") (_open path 66))
+    (else -1)))
+
+(fn file_read_into ((h i64) (to (rw u8))) i64 (max (_read 0 h to) -1))
+(fn file_write_all ((h i64) (from (ro u8))) bool
+  (var at 0)
+  (while (< at (len from))
+    (let n (_write 1 h (slice from at (len from))))
+    (if (<= n 0) (return false))
+    (+= at (u64 n)))
+  true)
+
+(fn file_seek ((h i64) (at i64)) bool (and (>= at 0) (== (_fd 8 h at 0) at)))
+(fn file_size ((h i64)) i64
+  (buf info i64 18)
+  (if (== (_stat 5 h info 0) 0) (get info 6) -1))
+(fn file_close ((h i64)) bool (== (_fd 3 h 0 0) 0))
+(fn file_remove ((path (ro u8))) bool
+  (buf p u8 4096)
+  (and (_path path p) (== (_path_call 87 p 0 0) 0)))
+(fn file_rename ((from (ro u8)) (to (ro u8))) bool
+  (buf a u8 4096)
+  (buf b u8 4096)
+  (and (_path from a) (_path to b) (== (_rename 82 a b 0) 0)))
+
+; getdents64 records have their length at byte 16, type at 18 and name at 19.
+(fn _entries ((h i64) (to (list u8))) bool
+  (buf b u8 8192)
+  (while true
+    (let n (_read 217 h b))
+    (if (<= n 0) (return (== n 0)))
+    (var at 0)
+    (while (< at (u64 n))
+      (if (< (- (u64 n) at) 20) (return false))
+      (let end (+ at (u64 (get b (+ at 16))) (* (u64 (get b (+ at 17))) 256)))
+      (if (or (< end (+ at 20)) (> end (u64 n))) (return false))
+      (let name (slice b (+ at 19) end))
+      (let text (slice name 0 (find_eq name 0)))
+      (if (not (or (text_eq text ".") (text_eq text "..")))
+        (do
+          (if (not (utf8_valid text)) (return false))
+          (append to text (if (== (get b (+ at 18)) 4) "/\n" "\n"))))
+      (set at end)))
+  false)
+
+(fn dir_read_all ((path (ro u8)) (to (list u8))) bool
+  (let h (_open path 65536))
+  (if (== h -1) (return false))
+  (let start (len to))
+  (let ok (_entries h to))
+  (let _ (file_close h))
+  (if (not ok) (resize to start))
+  ok)

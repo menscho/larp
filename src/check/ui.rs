@@ -329,6 +329,11 @@ impl<'a> Check<'a> {
         };
         match (op, args) {
             ("close", []) => Ok(Ty::Unit),
+            ("enable", [id, flag]) => {
+                control(id)?;
+                self.typed(flag, Ty::Bool)?;
+                Ok(Ty::Unit)
+            }
             ("show" | "show_hex" | "read_text", [id, value]) => {
                 let (_, kind) = control(id)?;
                 match (op, kind) {
@@ -363,7 +368,7 @@ impl<'a> Check<'a> {
                 }
                 Ok(Ty::Unit)
             }
-            ("show" | "show_hex" | "read_text" | "close", _) => {
+            ("enable" | "show" | "show_hex" | "read_text" | "close", _) => {
                 Err(span.err("E_ARITY", "expected a control name and a value"))
             }
             _ if !win.advanced => Err(bad()),

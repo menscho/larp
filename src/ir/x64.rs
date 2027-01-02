@@ -92,6 +92,412 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+/// Fuse `x * (2 | 6 | 10 | 18) + y` into 1 or 2 `lea` instructions.
+fn mul_add_lea(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, Src, u64, bool)> {
+    let [
+        Op::Bin {
+            op: Bin::Mul,
+            ty,
+            d: tmp,
+            a,
+            b,
+        },
+        Op::Bin {
+            op: Bin::Add,
+            ty: out,
+            d,
+            a: p,
+            b: q,
+        },
+        ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if ty != out || !matches!(ty, Ty::U(32 | 64) | Ty::I(64)) || !single(*tmp) {
+        return None;
+    }
+    let (x, factor) = match (a, b) {
+        (x, Src::K(k)) | (Src::K(k), x) => (*x, *k),
+        _ => return None,
+    };
+    if !matches!(factor, 2 | 6 | 10 | 18) {
+        return None;
+    }
+    let y = match (p, q) {
+        (Src::R(r), y) | (y, Src::R(r)) if r == tmp && *y != Src::R(*tmp) => *y,
+        _ => return None,
+    };
+    Some((*d, x, y, factor, ty.bits() == 64))
+}
+
+// True when an Op::Host can be emitted inline without a call or register saves.
+fn inline_host_kind(op: &Op, const_data: &[Option<usize>], data_len: usize) -> bool {
+    let Op::Host { h, args, d } = op else {
+        return false;
+    };
+    match h {
+        Host::Copy => matches!(args.as_ref(), [_, Src::K(0..=16), _]) && d.is_empty(),
+        Host::Equal => {
+            let [pa, na, pb, nb] = args.as_ref() else {
+                return false;
+            };
+            d.len() == 1
+                && (literal_data(*pa, *na, const_data, data_len).is_some()
+                    || literal_data(*pb, *nb, const_data, data_len).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn literal_data(
+    ptr: Src,
+    len: Src,
+    const_data: &[Option<usize>],
+    data_len: usize,
+) -> Option<(usize, usize)> {
+    let (Src::R(r), Src::K(n @ 1..=16)) = (ptr, len) else {
+        return None;
+    };
+    let at = const_data.get(r as usize).copied().flatten()?;
+    (at.checked_add(n as usize)? <= data_len).then_some((at, n as usize))
+}
+
+// Compute registers defined exactly once as Op::Addr { data: true }.
+fn const_data_regs(params: &[Reg], ops: &[Op], reg_count: usize) -> Vec<Option<usize>> {
+    let mut defs = vec![0u32; reg_count];
+    let mut addr = vec![None; reg_count];
+    for &p in params {
+        defs[p as usize] += 1;
+    }
+    for op in ops {
+        if let Op::Addr { d, at, data: true } = *op {
+            addr[d as usize] = Some(at as usize);
+        }
+        writes(op, |r| defs[r as usize] += 1);
+    }
+    for (i, slot) in addr.iter_mut().enumerate() {
+        if defs[i] != 1 {
+            *slot = None;
+        }
+    }
+    addr
+}
+
+// True when every predecessor of a hardware Div ends with a matching Rem (optionally
+// followed by a zero test on the remainder) so RAX already holds the exact quotient.
+fn div_from_rax_table(ops: &[Op], dead: &[bool], moves_at: &[bool]) -> Vec<bool> {
+    let n = ops.len();
+    let mut incoming = vec![0u32; n];
+    let mut preds = vec![Vec::<usize>::new(); n];
+    for (j, op) in ops.iter().enumerate() {
+        if let Op::Branch { to, .. } | Op::Jump { to } = op {
+            let t = *to as usize;
+            if t < n {
+                incoming[t] += 1;
+                preds[t].push(j);
+            }
+        }
+        if j + 1 < n
+            && !matches!(
+                op,
+                Op::Jump { .. } | Op::Trap { .. } | Op::Exit { .. } | Op::Ret { .. }
+            )
+        {
+            preds[j + 1].push(j);
+        }
+    }
+    let mut out = vec![false; n];
+    for (k, op) in ops.iter().enumerate() {
+        let Op::Bin {
+            op: Bin::Div,
+            ty: ty @ (Ty::U(64) | Ty::I(64)),
+            a: a @ Src::R(_),
+            b: b @ Src::R(_),
+            ..
+        } = *op
+        else {
+            continue;
+        };
+        if moves_at[k] || preds[k].is_empty() || dead[k] {
+            continue;
+        }
+        let ok = preds[k].iter().all(|&p| {
+            if dead[p] || moves_at[p] {
+                return false;
+            }
+            match ops[p] {
+                Op::Bin {
+                    op: Bin::Rem,
+                    ty: rty,
+                    d: rem,
+                    a: ra,
+                    b: rb,
+                } => rty == ty && ra == a && rb == b && Src::R(rem) != a && Src::R(rem) != b,
+                Op::Branch {
+                    op: Bin::Eq | Bin::Ne,
+                    ty: bty,
+                    a: Src::R(rem),
+                    b: Src::K(0),
+                    ..
+                } if p > 0 && bty == ty && incoming[p] == 0 && !dead[p - 1] && !moves_at[p - 1] => {
+                    matches!(
+                        ops[p - 1],
+                        Op::Bin {
+                            op: Bin::Rem,
+                            ty: rty,
+                            d: rd,
+                            a: ra,
+                            b: rb,
+                        } if rd == rem
+                            && rty == ty
+                            && ra == a
+                            && rb == b
+                            && Src::R(rem) != a
+                            && Src::R(rem) != b
+                    )
+                }
+                _ => false,
+            }
+        });
+        out[k] = ok;
+    }
+    out
+}
+
+// When `if cmp(a, b) { idx = other }` immediately precedes `dst = load(base, idx)`
+// and `a`/`b` are already loaded from `(base, other)` and `(base, idx)`, select
+// both the index and value with cmov to avoid the mispredicted branch and reload.
+struct SelectLoad {
+    v_other: Reg,
+    v_idx: Reg,
+    idx: Reg,
+    other: Reg,
+    dst: Reg,
+    skip_to: usize,
+    recheck_guard: Option<(Src, u64)>,
+}
+
+fn select_index_and_load(
+    ops: &[Op],
+    k: usize,
+    incoming: &[u8],
+    dead: &[bool],
+    moves_at: &[bool],
+) -> Option<SelectLoad> {
+    let Op::Branch {
+        ty,
+        a: Src::R(ba),
+        b: Src::R(bb),
+        to,
+        ..
+    } = ops[k]
+    else {
+        return None;
+    };
+    if ty.float()
+        || to as usize != k + 2
+        || k + 2 >= ops.len()
+        || incoming[k + 1] != 0
+        || dead[k + 1]
+        || moves_at[k + 1]
+        || moves_at[k + 2]
+    {
+        return None;
+    }
+    let Op::Set {
+        d: idx,
+        s: Src::R(other),
+    } = ops[k + 1]
+    else {
+        return None;
+    };
+    if idx == other {
+        return None;
+    }
+    let (load_pc, guard_info) = match &ops[k + 2] {
+        Op::Load { .. } => (k + 2, None),
+        Op::Guard {
+            op: Bin::Lt,
+            ty: Ty::U(64),
+            a: Src::R(ga),
+            b,
+            trap,
+        } if *ga == idx && k + 3 < ops.len() && incoming[k + 3] == 0 && !moves_at[k + 3] => {
+            (k + 3, Some((*b, u64::from(*trap))))
+        }
+        _ => return None,
+    };
+    let guard_lim = guard_info.map(|(b, _)| b);
+    let Op::Load {
+        ty: lty,
+        d: dst,
+        base,
+        i: Src::R(li),
+    } = ops[load_pc]
+    else {
+        return None;
+    };
+    if li != idx || lty != ty {
+        return None;
+    }
+    let mut other_load = None::<(usize, Reg)>;
+    let mut idx_load = None::<(usize, Reg)>;
+    let mut guarded_other = false;
+    let mut guarded_idx = false;
+    for p in (k.saturating_sub(8)..k).rev() {
+        match ops[p] {
+            Op::Load {
+                ty: t,
+                d,
+                base: b,
+                i: Src::R(ri),
+            } if t == lty && b == base => {
+                if ri == other && other_load.is_none() {
+                    other_load = Some((p, d));
+                } else if ri == idx && idx_load.is_none() {
+                    idx_load = Some((p, d));
+                }
+            }
+            Op::Guard {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(ga),
+                b,
+                ..
+            } if Some(b) == guard_lim => {
+                if ga == other && other_load.is_some() {
+                    guarded_other = true;
+                }
+                if ga == idx && idx_load.is_some() {
+                    guarded_idx = true;
+                }
+            }
+            Op::Branch {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(ga),
+                b,
+                when: false,
+                ..
+            } if Some(b) == guard_lim => {
+                if ga == other && other_load.is_some() {
+                    guarded_other = true;
+                }
+                if ga == idx && idx_load.is_some() {
+                    guarded_idx = true;
+                }
+            }
+            Op::Store { .. } | Op::Call { .. } | Op::Host { .. } | Op::Jump { .. } => break,
+            Op::Branch { .. } => break,
+            _ => {}
+        }
+        if incoming[p] != 0 {
+            break;
+        }
+    }
+    let (Some((p_other, v_other)), Some((p_idx, v_idx))) = (other_load, idx_load) else {
+        return None;
+    };
+    if v_other == v_idx || !((ba == v_other && bb == v_idx) || (ba == v_idx && bb == v_other)) {
+        return None;
+    }
+    let recheck_guard = guard_info.filter(|_| !guarded_other || !guarded_idx);
+    let start = p_other.min(p_idx);
+    for op in &ops[start + 1..k] {
+        let mut ok = true;
+        writes(op, |w| {
+            ok &= w != idx
+                && w != other
+                && Src::R(w) != base
+                && Some(Src::R(w)) != guard_lim
+                && (w != v_other || op_is_load_at(ops, p_other, v_other))
+                && (w != v_idx || op_is_load_at(ops, p_idx, v_idx));
+        });
+        if !ok {
+            return None;
+        }
+    }
+    // Check v_other and v_idx are not clobbered strictly after their own loads.
+    for op in &ops[p_other + 1..k] {
+        let mut ok = true;
+        writes(op, |w| ok &= w != v_other);
+        if !ok {
+            return None;
+        }
+    }
+    for op in &ops[p_idx + 1..k] {
+        let mut ok = true;
+        writes(op, |w| ok &= w != v_idx);
+        if !ok {
+            return None;
+        }
+    }
+    Some(SelectLoad {
+        v_other,
+        v_idx,
+        idx,
+        other,
+        dst,
+        skip_to: load_pc + 1,
+        recheck_guard,
+    })
+}
+
+fn op_is_load_at(ops: &[Op], at: usize, d: Reg) -> bool {
+    matches!(ops[at], Op::Load { d: ld, .. } if ld == d)
+}
+
+/// A reference count or field update with no live intermediate value.
+/// A following last-owner test can use the zero flag from the subtraction.
+fn word_step(ops: &[Op], uses: impl Fn(Reg) -> u8) -> Option<(Src, Src, Alu, Option<u32>)> {
+    let [
+        Op::Load {
+            ty: U64,
+            d,
+            base,
+            i: i @ Src::K(_),
+        },
+        Op::Bin {
+            op: op @ (Bin::Add | Bin::Sub),
+            ty: U64,
+            d: out,
+            a: Src::R(x),
+            b: Src::K(1),
+        },
+        Op::Store {
+            ty: U64,
+            base: to,
+            i: j,
+            v: Src::R(y),
+        },
+        rest @ ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if base != to || i != j || x != d || y != out || uses(*d) != 17 {
+        return None;
+    }
+    let target = match (uses(*out), rest.first()) {
+        (17, _) => None,
+        (
+            18,
+            Some(Op::Branch {
+                op: Bin::Ne,
+                ty: U64,
+                a: Src::R(r),
+                b: Src::K(0),
+                when: true,
+                to,
+            }),
+        ) if r == out => Some(*to),
+        _ => return None,
+    };
+    let alu = if *op == Bin::Add { Alu::Add } else { Alu::Sub };
+    Some((*base, *i, alu, target))
+}
+
 // A predicted branch can start a dependent load before the comparison
 // finishes. Both a conditional move and a carry would serialize it.
 fn indexed_after(update: &Op, ops: &[Op]) -> bool {
@@ -743,6 +1149,17 @@ impl Gen<'_> {
                 );
                 self.a.alu(whole, Alu::Add, t, Rm::Reg(t));
             }
+            (Bin::Mul, Loc::R(x), Loc::K(k), _)
+                if (whole || (!signed && bits == 32))
+                    && x != t
+                    && shift_add_sub(k, whole).is_some() =>
+            {
+                let (sh, sub) = shift_add_sub(k, whole).unwrap();
+                self.a.load(t, Rm::Reg(x));
+                self.a.shift(whole, Shift::Shl, t, Some(sh));
+                self.a
+                    .alu(whole, if sub { Alu::Sub } else { Alu::Add }, t, Rm::Reg(x));
+            }
             (Bin::Mul, Loc::R(_) | Loc::S(_), _, Some(k)) => {
                 let x = self.rm(x);
                 self.a.imul_imm(whole, t, x, k);
@@ -879,6 +1296,12 @@ impl Gen<'_> {
                 self.a
                     .unary(true, 4, if magnitude { Rm::Reg(RDX) } else { x });
                 self.a.shift(true, Shift::Shr, RDX, Some(s as u8));
+            } else if let Some((k, m, s)) = even_div_magic(by) {
+                self.a.load(RDX, x);
+                self.a.imm(RAX, m);
+                self.a.shift(true, Shift::Shr, RDX, Some(k));
+                self.a.unary(true, 4, Rm::Reg(RDX));
+                self.a.shift(true, Shift::Shr, RDX, Some(s));
             } else {
                 // One more bit of precision, added back without overflow.
                 let m = (1u128 << (64 + s + 1)) / u128::from(by) + 1;
@@ -1188,8 +1611,13 @@ impl Gen<'_> {
             })
             .collect();
         self.copy(&moves);
-        let symbol = self.symbol(&f.symbol);
-        self.a.call_import(symbol);
+        if f.at.is_none() && f.parts().0 == "linux" {
+            let symbol = self.symbol(f.parts().1);
+            self.a.call_symbol(symbol);
+        } else {
+            let symbol = self.symbol(&f.symbol);
+            self.a.call_import(symbol);
+        }
         if let [d] = d {
             match self.at(*d) {
                 Loc::Gone => {}
@@ -1199,7 +1627,136 @@ impl Gen<'_> {
         }
     }
 
-    fn host(&mut self, h: Host, args: &[Src], d: &[Reg]) {
+    fn inline_copy(&mut self, src: Src, n: u64, dst: Src) {
+        if n == 0 {
+            return;
+        }
+        let s = self.int(src, RAX);
+        match n {
+            1 | 2 | 4 => {
+                self.a.extend(RCX, Rm::Mem(s, None, 0), 8 * n as u8, false);
+                let d = self.int(dst, RDX);
+                self.a.store_low(n as u8, Rm::Mem(d, None, 0), RCX);
+            }
+            3 => {
+                self.a.extend(RCX, Rm::Mem(s, None, 0), 16, false);
+                self.a.extend(RAX, Rm::Mem(s, None, 2), 8, false);
+                let d = self.int(dst, RDX);
+                self.a.store_low(2, Rm::Mem(d, None, 0), RCX);
+                self.a.store_low(1, Rm::Mem(d, None, 2), RAX);
+            }
+            5..=7 => {
+                self.a.extend(RCX, Rm::Mem(s, None, 0), 32, false);
+                self.a
+                    .extend(RAX, Rm::Mem(s, None, (n - 4) as i32), 32, false);
+                let d = self.int(dst, RDX);
+                self.a.store_low(4, Rm::Mem(d, None, 0), RCX);
+                self.a.store_low(4, Rm::Mem(d, None, (n - 4) as i32), RAX);
+            }
+            8 => {
+                self.a.load(RCX, Rm::Mem(s, None, 0));
+                let d = self.int(dst, RDX);
+                self.a.store(Rm::Mem(d, None, 0), RCX);
+            }
+            9..=16 => {
+                self.a.load(RCX, Rm::Mem(s, None, (n - 8) as i32));
+                self.a.load(RAX, Rm::Mem(s, None, 0));
+                let d = self.int(dst, RDX);
+                self.a.store(Rm::Mem(d, None, 0), RAX);
+                self.a.store(Rm::Mem(d, None, (n - 8) as i32), RCX);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn inline_equal_literal(&mut self, ptr: Src, n_src: Src, at: usize, len: usize, out: Reg) {
+        if matches!(self.at(out), Loc::Gone) {
+            return;
+        }
+        let bytes = &self.m.data[at..at + len];
+        let t = self.out(out);
+        let l = self.int(n_src, RCX);
+        self.a.alu_imm(true, Alu::Cmp, Rm::Reg(l), len as i32);
+        let ne = self.a.branch(cc::NE);
+        let p = self.int(ptr, RAX);
+        match len {
+            1 => self.a.cmp_byte(Rm::Mem(p, None, 0), bytes[0]),
+            2 => {
+                let w = u16::from_le_bytes([bytes[0], bytes[1]]);
+                self.a.extend(RCX, Rm::Mem(p, None, 0), 16, false);
+                self.a.alu_imm(false, Alu::Cmp, Rm::Reg(RCX), i32::from(w));
+            }
+            3 => {
+                let w = u16::from_le_bytes([bytes[0], bytes[1]]);
+                self.a.extend(RCX, Rm::Mem(p, None, 0), 16, false);
+                self.a.alu_imm(false, Alu::Xor, Rm::Reg(RCX), i32::from(w));
+                self.a.extend(RDX, Rm::Mem(p, None, 2), 8, false);
+                self.a
+                    .alu_imm(false, Alu::Xor, Rm::Reg(RDX), i32::from(bytes[2]));
+                self.a.alu(false, Alu::Or, RCX, Rm::Reg(RDX));
+            }
+            4 => {
+                let v = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                self.a.extend(RCX, Rm::Mem(p, None, 0), 32, false);
+                self.a.alu_imm(false, Alu::Cmp, Rm::Reg(RCX), v as i32);
+            }
+            5..=7 => {
+                let lo = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(bytes[len - 4..].try_into().unwrap());
+                self.a.extend(RCX, Rm::Mem(p, None, 0), 32, false);
+                self.a
+                    .extend(RDX, Rm::Mem(p, None, (len - 4) as i32), 32, false);
+                self.a.imm(RAX, u64::from(lo));
+                self.a.alu(false, Alu::Xor, RCX, Rm::Reg(RAX));
+                self.a.imm(RAX, u64::from(hi));
+                self.a.alu(false, Alu::Xor, RDX, Rm::Reg(RAX));
+                self.a.alu(false, Alu::Or, RCX, Rm::Reg(RDX));
+            }
+            8 => {
+                let v = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                self.a.load(RCX, Rm::Mem(p, None, 0));
+                self.a.imm(RDX, v);
+                self.a.alu(true, Alu::Cmp, RCX, Rm::Reg(RDX));
+            }
+            9..=16 => {
+                let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(bytes[len - 8..].try_into().unwrap());
+                self.a.load(RCX, Rm::Mem(p, None, 0));
+                self.a.load(RDX, Rm::Mem(p, None, (len - 8) as i32));
+                self.a.imm(RAX, lo);
+                self.a.alu(true, Alu::Xor, RCX, Rm::Reg(RAX));
+                self.a.imm(RAX, hi);
+                self.a.alu(true, Alu::Xor, RDX, Rm::Reg(RAX));
+                self.a.alu(true, Alu::Or, RCX, Rm::Reg(RDX));
+            }
+            _ => unreachable!(),
+        }
+        self.a.setcc(cc::E, RAX);
+        self.a.extend(t, Rm::Reg(RAX), 8, false);
+        let done = self.a.jump();
+        self.a.here(ne);
+        self.a.imm(t, 0);
+        self.a.here(done);
+        self.done(out, t);
+    }
+
+    fn host(&mut self, h: Host, args: &[Src], d: &[Reg], const_data: &[Option<usize>]) {
+        if h == Host::Copy
+            && d.is_empty()
+            && let [src, Src::K(n @ 0..=16), dst] = *args
+        {
+            return self.inline_copy(src, n, dst);
+        }
+        if h == Host::Equal
+            && let ([pa, na, pb, nb], [out]) = (args, d)
+        {
+            if let Some((at, len)) = literal_data(*pa, *na, const_data, self.m.data.len()) {
+                return self.inline_equal_literal(*pb, *nb, at, len, *out);
+            }
+            if let Some((at, len)) = literal_data(*pb, *nb, const_data, self.m.data.len()) {
+                return self.inline_equal_literal(*pa, *na, at, len, *out);
+            }
+        }
         if let Host::Native(k) = h {
             return self.native(k, args, d);
         }
@@ -1312,6 +1869,14 @@ impl Gen<'_> {
             saves,
             base,
         } = self.regs.plan(self.m, index)?;
+        let mut moves_at = vec![false; ops.len() + 1];
+        for m in &moves {
+            if m.0 <= ops.len() {
+                moves_at[m.0] = true;
+            }
+        }
+        let const_data = const_data_regs(&self.m.funcs[index].params, &ops, self.m.regs.len());
+        let div_from_rax = div_from_rax_table(&ops, &dead, &moves_at);
         let mut changes_at = moves.into_iter().peekable();
         let n = ops.len();
         // Prologue.
@@ -1341,6 +1906,7 @@ impl Gen<'_> {
         let mut call_saves = saves.into_iter();
         let mut skip = 0;
         let mut flags = None;
+        let mut range_rax: Option<(Src, u64)> = None;
         // A few instructions that fit one line of the decoded code must not
         // lie across two.
         let small = |k: usize| {
@@ -1352,10 +1918,12 @@ impl Gen<'_> {
             if k < skip {
                 continue;
             }
+            let mut copied = false;
             while changes_at.peek().is_some_and(|m| m.0 == k) {
                 let (_, i, to, copy) = changes_at.next().unwrap();
                 let from = std::mem::replace(&mut self.regs.locs[i], to);
                 if copy {
+                    copied = true;
                     self.copy(&[(to, from)]);
                 }
             }
@@ -1368,11 +1936,28 @@ impl Gen<'_> {
             let previous = flags
                 .take()
                 .filter(|_| incoming[k] == 0 && !(k > 0 && tested(k - 1)));
+            let prev_rax = range_rax
+                .take()
+                .filter(|_| !copied && incoming[k] == 0 && !(k > 0 && tested(k - 1)));
             if dead[k] {
                 continue;
             }
 
             let single = |r: Reg| uses[self.regs.local[r as usize] as usize] == 17;
+            if matches!(ops[k], Op::Load { ty: U64, .. })
+                && let Some((base, i, alu, target)) =
+                    word_step(&ops[k..], |r| uses[self.regs.local[r as usize] as usize])
+                && !(k + 1..k + 3 + usize::from(target.is_some()))
+                    .any(|p| heads[p] || dead[p] || moves_at[p])
+            {
+                let mem = self.memory(U64, base, i, 0);
+                self.a.alu_imm(true, alu, mem, 1);
+                if let Some(to) = target {
+                    jumps.push((self.a.branch(cc::NE), to as usize));
+                }
+                skip = k + 3 + usize::from(target.is_some());
+                continue;
+            }
             // An immediate rotate can take its input directly from the
             // preceding ALU operation. The two original shifts are dead.
             if k + 3 < n
@@ -1516,6 +2101,77 @@ impl Gen<'_> {
                     _ => {}
                 }
             }
+            if let Some((rx, lo)) = prev_rax
+                && k + 3 < n
+                && !heads[k + 1..k + 4].contains(&true)
+                && !dead[k + 1..k + 4].contains(&true)
+                && let (
+                    Op::Bin {
+                        op: Bin::Mul,
+                        ty: Ty::U(64),
+                        d: tmp,
+                        a: acc,
+                        b: Src::K(10),
+                    },
+                    Op::Bin {
+                        op: Bin::Sub,
+                        ty: Ty::U(8),
+                        d: dig,
+                        a: src_c,
+                        b: Src::K(sub_lo),
+                    },
+                    Op::Cast {
+                        from: Ty::U(8),
+                        to: Ty::U(64),
+                        d: wide,
+                        a: Src::R(dig_r),
+                    },
+                    Op::Bin {
+                        op: Bin::Add,
+                        ty: Ty::U(64),
+                        d: out,
+                        a: add_a,
+                        b: add_b,
+                    },
+                ) = (&ops[k], &ops[k + 1], &ops[k + 2], &ops[k + 3])
+                && *src_c == rx
+                && *sub_lo == lo
+                && *dig_r == *dig
+                && single(*tmp)
+                && single(*dig)
+                && single(*wide)
+                && matches!((*add_a, *add_b), (Src::R(p), Src::R(q)) | (Src::R(q), Src::R(p)) if p == *tmp && q == *wide)
+                && let Loc::R(ar) = self.src(*acc)
+            {
+                let t = self.out(*out);
+                self.a.lea(true, t, Rm::Mem(ar, Some((ar, 2)), 0));
+                self.a.lea(true, t, Rm::Mem(RAX, Some((t, 1)), 0));
+                self.done(*out, t);
+                skip = k + 4;
+                continue;
+            }
+            if !heads[k + 1]
+                && !dead[k + 1]
+                && let Some((d, x, y, factor, wide)) = mul_add_lea(&ops[k..], single)
+                && let (Loc::R(xr), Loc::R(yr)) = (self.src(x), self.src(y))
+            {
+                let t = self.out(d);
+                if factor == 2 {
+                    self.a.lea(wide, t, Rm::Mem(yr, Some((xr, 1)), 0));
+                } else {
+                    let s = (factor / 2 - 1).trailing_zeros() as u8;
+                    if t != yr {
+                        self.a.lea(wide, t, Rm::Mem(xr, Some((xr, s)), 0));
+                        self.a.lea(wide, t, Rm::Mem(yr, Some((t, 1)), 0));
+                    } else {
+                        self.a.lea(wide, RAX, Rm::Mem(xr, Some((xr, s)), 0));
+                        self.a.lea(wide, t, Rm::Mem(yr, Some((RAX, 1)), 0));
+                    }
+                }
+                self.done(d, t);
+                skip = k + 2;
+                continue;
+            }
             if !heads[k + 1]
                 && !dead[k + 1]
                 && let Some((d, x, scale, off, wide)) = scaled(&ops[k..], single)
@@ -1539,13 +2195,46 @@ impl Gen<'_> {
             {
                 if let Some((x, mask, len)) = membership(&ops[k..], &incoming[k..]) {
                     let r = self.int(x, RCX);
+                    let exit = match ops.get(k + len) {
+                        Some(Op::Jump { to: fail })
+                            if incoming[k + len] == 0 && to as usize == k + len + 1 =>
+                        {
+                            Some(Ok(*fail as usize))
+                        }
+                        Some(Op::Trap { trap })
+                            if incoming[k + len] == 0 && to as usize == k + len + 1 =>
+                        {
+                            Some(Err(u64::from(*trap)))
+                        }
+                        _ => None,
+                    };
                     // BT masks its index modulo 64.
-                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(r), 64);
-                    jumps.push((self.a.branch(cc::AE), k + len));
+                    let top = if mask == 0 {
+                        0
+                    } else {
+                        63 - mask.leading_zeros() as i32
+                    };
+                    self.a.alu_imm(true, Alu::Cmp, Rm::Reg(r), top);
+                    let over = self.a.branch(cc::A);
                     self.a.imm(RAX, mask);
                     self.a.bt(RAX, r);
-                    jumps.push((self.a.branch(cc::B), to as usize));
-                    skip = k + len;
+                    match exit {
+                        Some(Ok(fail)) => {
+                            jumps.push((over, fail));
+                            jumps.push((self.a.branch(cc::AE), fail));
+                            skip = k + len + 1;
+                        }
+                        Some(Err(trap)) => {
+                            self.traps.push((trap, over as u64));
+                            self.traps.push((trap, self.a.branch(cc::AE) as u64));
+                            skip = k + len + 1;
+                        }
+                        None => {
+                            jumps.push((over, k + len));
+                            jumps.push((self.a.branch(cc::B), to as usize));
+                            skip = k + len;
+                        }
+                    }
                     continue;
                 }
                 if incoming[k + 1] == 0
@@ -1572,6 +2261,53 @@ impl Gen<'_> {
                         skip = end;
                     } else {
                         jumps.push((self.a.branch(cc::A), end));
+                        if lo >= 0
+                            && width >= 0
+                            && lo + width <= 255
+                            && matches!(x, Src::R(r) if self.m.regs[r as usize] == Ty::U(8))
+                        {
+                            range_rax = Some((x, lo as u64));
+                        }
+                        skip = k + 2;
+                    }
+                    continue;
+                }
+                if let Some(sl) = select_index_and_load(&ops, k, &incoming, &dead, &moves_at)
+                    && let Loc::R(t_idx) = self.at(sl.idx)
+                    && let Loc::R(vo) = self.at(sl.v_other)
+                    && let Loc::R(vi) = self.at(sl.v_idx)
+                    && t_idx != vo
+                    && t_idx != vi
+                    && (dead[sl.skip_to - 1]
+                        || matches!(self.at(sl.dst), Loc::R(t_dst) if t_dst != t_idx))
+                    && let Op::Branch {
+                        op, ty, a, b, when, ..
+                    } = ops[k]
+                {
+                    let c = self.compare(op, ty, a, b);
+                    let cond = c ^ u8::from(when);
+                    self.a.cmov(cond, t_idx, self.rm(self.at(sl.other)));
+                    if !dead[sl.skip_to - 1]
+                        && let Loc::R(t_dst) = self.at(sl.dst)
+                    {
+                        if t_dst == vo {
+                            self.a.cmov(cond ^ 1, t_dst, Rm::Reg(vi));
+                        } else {
+                            if t_dst != vi {
+                                self.a.load(t_dst, Rm::Reg(vi));
+                            }
+                            self.a.cmov(cond, t_dst, Rm::Reg(vo));
+                        }
+                    }
+                    if let Some((lim, trap)) = sl.recheck_guard {
+                        let gc = self.compare(Bin::Lt, Ty::U(64), Src::R(sl.idx), lim);
+                        self.traps.push((trap, self.a.branch(gc ^ 1) as u64));
+                    }
+                    if incoming[k + 2] == 0 {
+                        skip = sl.skip_to;
+                    } else {
+                        // A side edge (e.g. missing right child) still enters the shared Guard/Load.
+                        jumps.push((self.a.jump(), sl.skip_to));
                         skip = k + 2;
                     }
                     continue;
@@ -1624,7 +2360,12 @@ impl Gen<'_> {
                 }
             }
             let save = if matches!(ops[k], Op::Call { .. } | Op::Host { .. }) {
-                call_saves.next().unwrap()
+                let s = call_saves.next().unwrap();
+                if inline_host_kind(&ops[k], &const_data, self.m.data.len()) {
+                    0
+                } else {
+                    s
+                }
             } else {
                 0
             };
@@ -1655,6 +2396,9 @@ impl Gen<'_> {
                     self.a.shift(ty.bits() == 64, Shift::Rol, t, count);
                     self.done(*d, t);
                 }
+                Op::Bin {
+                    op: Bin::Div, d, ..
+                } if div_from_rax[k] => self.done(*d, RAX),
                 Op::Bin { op, ty, d, a, b } => self.bin(*op, *ty, *d, *a, *b),
                 Op::Un { op, ty, d, a } => self.un(*op, *ty, *d, *a),
                 Op::Cast { from, to, d, a } => self.cast(*from, *to, *d, *a),
@@ -1719,6 +2463,45 @@ impl Gen<'_> {
                 }
                 Op::Jump { to } => {
                     let to = *to as usize;
+                    // Duplicate a two-op `i += 1; if i < end goto head` loop latch
+                    // to remove the extra unconditional jump on hot if/else arms.
+                    if to > k
+                        && to + 1 < n
+                        && !moves_at[to]
+                        && !moves_at[to + 1]
+                        && let Some(Op::Bin {
+                            op: Bin::Add,
+                            ty: Ty::U(64),
+                            d: r,
+                            a: Src::R(r2),
+                            b: Src::K(1),
+                        }) = ops.get(to)
+                        && r == r2
+                        && matches!(self.at(*r), Loc::R(_))
+                        && let Some(Op::Branch {
+                            op: Bin::Lt,
+                            ty: Ty::U(64),
+                            a: Src::R(r3),
+                            b: lim,
+                            when: true,
+                            to: head,
+                        }) = ops.get(to + 1)
+                        && r3 == r
+                        && *lim != Src::R(*r)
+                        && (*head as usize) <= k
+                        && matches!(self.src(*lim), Loc::R(_) | Loc::K(_))
+                        && !loops[to]
+                        && incoming[to + 1] == 0
+                    {
+                        let r = *r;
+                        self.bin(Bin::Add, Ty::U(64), r, Src::R(r), Src::K(1));
+                        let c = self.compare(Bin::Lt, Ty::U(64), Src::R(r), *lim);
+                        jumps.push((self.a.branch(c), *head as usize));
+                        if to + 2 != k + 1 {
+                            jumps.push((self.a.jump(), to + 2));
+                        }
+                        continue;
+                    }
                     // Repeat the test of a loop at its end.
                     if let Some(Op::Branch {
                         op,
@@ -1863,7 +2646,7 @@ impl Gen<'_> {
                         .collect();
                     self.copy(&moves);
                 }
-                Op::Host { h, args, d } => self.host(*h, args, d),
+                Op::Host { h, args, d } => self.host(*h, args, d, &const_data),
                 Op::Ret { v } => {
                     let moves: Vec<_> = rets
                         .iter()
@@ -2063,9 +2846,76 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     Some(image)
 }
 
+fn shift_add_sub(k: u64, whole: bool) -> Option<(u8, bool)> {
+    let limit = if whole { 64 } else { 32 };
+    if k >= 7 && k.wrapping_add(1).is_power_of_two() {
+        let sh = k.wrapping_add(1).trailing_zeros() as u8;
+        return (sh < limit).then_some((sh, true));
+    }
+    if k >= 17 && (k - 1).is_power_of_two() {
+        let sh = (k - 1).trailing_zeros() as u8;
+        return (sh < limit).then_some((sh, false));
+    }
+    None
+}
+
+// For even non-power-of-two u64 divisors by = odd * 2^k (k >= 1, odd >= 3),
+// shifting right by k guarantees x >> k < 2^(64-k), so odd's round-up magic
+// fits in 64 bits and needs no overflow fixup for any u64 dividend.
+fn even_div_magic(by: u64) -> Option<(u8, u64, u8)> {
+    let k = by.trailing_zeros() as u8;
+    if k == 0 || by.is_power_of_two() {
+        return None;
+    }
+    let odd = by >> k;
+    let s = odd.ilog2() as u8;
+    let m = ((1u128 << (64 + u32::from(s))) / u128::from(odd)) + 1;
+    Some((k, m as u64, s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_owner_test_requires_the_same_word_and_no_other_users() {
+        let mut ops = [
+            Op::Load {
+                ty: U64,
+                d: 1,
+                base: Src::R(0),
+                i: Src::K(0),
+            },
+            Op::Bin {
+                op: Bin::Sub,
+                ty: U64,
+                d: 2,
+                a: Src::R(1),
+                b: Src::K(1),
+            },
+            Op::Store {
+                ty: U64,
+                base: Src::R(0),
+                i: Src::K(0),
+                v: Src::R(2),
+            },
+            Op::Branch {
+                op: Bin::Ne,
+                ty: U64,
+                a: Src::R(2),
+                b: Src::K(0),
+                when: true,
+                to: 8,
+            },
+        ];
+        let uses = |r| if r == 1 { 17 } else { 18 };
+        assert_eq!(word_step(&ops, uses).unwrap().3, Some(8));
+        assert!(word_step(&ops, |_| 19).is_none());
+        if let Op::Store { i, .. } = &mut ops[2] {
+            *i = Src::K(1);
+        }
+        assert!(word_step(&ops, uses).is_none());
+    }
 
     #[test]
     fn membership_stops_before_a_label_or_large_key() {
@@ -2395,5 +3245,193 @@ mod tests {
         };
         assert_eq!(displacement(&sub, &mut load, |r| r == 1), Some(-4));
         assert!(matches!(load, Op::Load { i: Src::R(0), .. }));
+    }
+
+    #[test]
+    fn fuse_mul_add_into_lea() {
+        let ops = [
+            Op::Bin {
+                op: Bin::Mul,
+                ty: Ty::U(64),
+                d: 1,
+                a: Src::R(0),
+                b: Src::K(10),
+            },
+            Op::Bin {
+                op: Bin::Add,
+                ty: Ty::U(64),
+                d: 0,
+                a: Src::R(1),
+                b: Src::R(2),
+            },
+        ];
+        assert_eq!(
+            mul_add_lea(&ops, |r| r == 1),
+            Some((0, Src::R(0), Src::R(2), 10, true))
+        );
+        assert_eq!(mul_add_lea(&ops, |_| false), None);
+    }
+
+    #[test]
+    fn even_divisor_strips_trailing_zeros() {
+        let cases = [
+            6u64,
+            10,
+            12,
+            24,
+            60,
+            500,
+            1000,
+            10000,
+            120000,
+            990000,
+            3000000,
+            2 * u32::MAX as u64,
+            (1u64 << 63) - 2,
+            u64::MAX - 1,
+        ];
+        for by in cases {
+            let (k, m, s) = even_div_magic(by).unwrap();
+            for x in [
+                0u64,
+                1,
+                by - 1,
+                by,
+                by + 1,
+                2 * by - 1,
+                1u64 << 32,
+                1u64 << 63,
+                u64::MAX - by,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                let q = (((u128::from(x >> k)) * u128::from(m)) >> (64 + u32::from(s))) as u64;
+                assert_eq!(q, x / by, "by={by} x={x}");
+            }
+        }
+        assert_eq!(even_div_magic(7), None);
+        assert_eq!(even_div_magic(64), None);
+    }
+
+    #[test]
+    fn shift_add_sub_multipliers() {
+        assert_eq!(shift_add_sub(31, true), Some((5, true)));
+        assert_eq!(shift_add_sub(33, true), Some((5, false)));
+        assert_eq!(shift_add_sub(127, false), Some((7, true)));
+        assert_eq!(shift_add_sub(257, false), Some((8, false)));
+        assert_eq!(shift_add_sub(u32::MAX as u64, true), Some((32, true)));
+        assert_eq!(shift_add_sub(u32::MAX as u64, false), None);
+        assert_eq!(shift_add_sub(10, true), None);
+    }
+
+    #[test]
+    fn select_index_and_value_without_reload() {
+        let ops = [
+            Op::Branch {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(2),
+                b: Src::K(100),
+                when: false,
+                to: 9,
+            },
+            Op::Load {
+                ty: Ty::U(64),
+                d: 3,
+                base: Src::R(0),
+                i: Src::R(2),
+            },
+            Op::Guard {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(1),
+                b: Src::K(100),
+                trap: 0,
+            },
+            Op::Load {
+                ty: Ty::U(64),
+                d: 4,
+                base: Src::R(0),
+                i: Src::R(1),
+            },
+            Op::Branch {
+                op: Bin::Gt,
+                ty: Ty::U(64),
+                a: Src::R(3),
+                b: Src::R(4),
+                when: false,
+                to: 6,
+            },
+            Op::Set { d: 1, s: Src::R(2) },
+            Op::Guard {
+                op: Bin::Lt,
+                ty: Ty::U(64),
+                a: Src::R(1),
+                b: Src::K(100),
+                trap: 1,
+            },
+            Op::Load {
+                ty: Ty::U(64),
+                d: 4,
+                base: Src::R(0),
+                i: Src::R(1),
+            },
+            Op::Exit { v: Src::R(4) },
+        ];
+        let sl = select_index_and_load(&ops, 4, &[0; 9], &[false; 9], &[false; 10]).unwrap();
+        assert_eq!(sl.v_other, 3);
+        assert_eq!(sl.v_idx, 4);
+        assert_eq!(sl.idx, 1);
+        assert_eq!(sl.other, 2);
+        assert_eq!(sl.dst, 4);
+        assert_eq!(sl.skip_to, 8);
+    }
+
+    #[test]
+    fn div_reuses_rax_after_matching_rem_loop() {
+        let ops = [
+            Op::Bin {
+                op: Bin::Rem,
+                ty: Ty::U(64),
+                d: 2,
+                a: Src::R(0),
+                b: Src::R(1),
+            },
+            Op::Branch {
+                op: Bin::Ne,
+                ty: Ty::U(64),
+                a: Src::R(2),
+                b: Src::K(0),
+                when: true,
+                to: 6,
+            },
+            Op::Bin {
+                op: Bin::Div,
+                ty: Ty::U(64),
+                d: 0,
+                a: Src::R(0),
+                b: Src::R(1),
+            },
+            Op::Bin {
+                op: Bin::Rem,
+                ty: Ty::U(64),
+                d: 3,
+                a: Src::R(0),
+                b: Src::R(1),
+            },
+            Op::Branch {
+                op: Bin::Eq,
+                ty: Ty::U(64),
+                a: Src::R(3),
+                b: Src::K(0),
+                when: true,
+                to: 2,
+            },
+            Op::Jump { to: 6 },
+            Op::Exit { v: Src::R(0) },
+        ];
+        let table = div_from_rax_table(&ops, &[false; 7], &[false; 8]);
+        assert!(table[2]);
+        assert!(!table[0]);
     }
 }

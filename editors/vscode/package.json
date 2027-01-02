@@ -1,10 +1,13 @@
 {
   "name": "larp-language",
   "displayName": "Larp",
-  "description": "Larp source files, language icon, highlighting and native program snippets.",
+  "description": "Larp diagnostics, completion, hover, local definitions, highlighting and snippets.",
   "version": "0.6.0",
   "publisher": "larp-local",
   "private": true,
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:larp"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
   "icon": "larp.png",
   "engines": {
     "vscode": "^1.86.0"
@@ -14,6 +17,16 @@
     "Snippets"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Larp",
+      "properties": {
+        "larp.compiler": {
+          "type": "string",
+          "default": "larp",
+          "description": "Path to the Larp compiler used for checks and documentation."
+        }
+      }
+    },
     "languages": [
       {
         "id": "larp",

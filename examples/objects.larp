@@ -1,0 +1,11 @@
+; Two names for one object. A box owns a separate snapshot.
+(struct Counter (value u64))
+
+(fn increment ((c (shared Counter))) void
+  (+= (field c value) 1))
+
+(let a (shared (new Counter 41)))
+(let b a)
+(let snapshot (box (unbox a)))
+(increment b)
+(print (field a value) " " (field b value) " " (field snapshot value))

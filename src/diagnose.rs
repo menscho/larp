@@ -242,15 +242,7 @@ fn usage(op: &str) -> Option<String> {
     if let Some(text) = spec["forms"][op].as_str() {
         return Some(text.into());
     }
-    let groups = spec["operators"].as_object()?;
-    groups.iter().find_map(|(_, group)| {
-        let text = match group.get(op) {
-            Some(text) => text,
-            None if group["names"].as_array()?.iter().any(|n| n == op) => &group["usage"],
-            None => return None,
-        };
-        Some(text.as_str()?.replace("OP", op))
-    })
+    crate::advisor::operator(&spec, op).map(|(_, text)| text)
 }
 
 /// Another name for the text at the error, if one is clearly meant.
@@ -315,9 +307,20 @@ fn repair(
             (start, start + 3, "var".into())
         }
         "E_FN" | "E_BUFFER" => {
-            // For E_FN the span covers the whole call; for E_BUFFER it is the name.
             if e.code == "E_BUFFER" {
                 (a, b, similar?.into())
+            } else if let Some(name) = src
+                .get(a + text.find(|c: char| c != '(' && !c.is_whitespace())?..)
+                .and_then(|s| {
+                    s.split(|c: char| c.is_whitespace() || "();\"".contains(c))
+                        .next()
+                })
+                && !name.starts_with('_')
+                && let Some(module) = crate::modules::offers(name)
+            {
+                let at = src.len() - src.trim_start_matches('\u{feff}').len();
+                let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
+                (at, at, format!("(import \"{module}\"){nl}"))
             } else {
                 let head = a + text.find(|c: char| c != '(' && !c.is_whitespace())?;
                 let end = src[head..].find(|c: char| c.is_whitespace() || "();\"".contains(c))?;
@@ -330,6 +333,15 @@ fn repair(
                 && let Some(ty) = rest.split_whitespace().next()
                 && !text.is_empty()
             {
+                let to = Ty::parse(ty)?;
+                let from = Ty::parse(e.message.split("found ").nth(1)?.split(',').next()?)?;
+                if matches!((from, to), (Ty::I(_), Ty::U(_)))
+                    || from.bits() > to.bits()
+                    || from.float() && !to.float()
+                    || from.integer() && to.float() && from.bits() >= to.bits()
+                {
+                    return None;
+                }
                 (a, b, format!("({ty} {text})"))
             } else {
                 return None;
@@ -351,7 +363,7 @@ fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Va
     match (e.code, nodes, op) {
         ("E_ARITY" | "E_LIST", Some(nodes), Some(op)) => {
             let module = || {
-                let all = crate::modules::library(nodes).ok()?;
+                let all = crate::modules::library(nodes, crate::driver::linux_x64("host")).ok()?;
                 all.iter().find_map(|m| signature(&m.1, op))
             };
             let own = signature(nodes, op).or_else(module);
@@ -412,6 +424,9 @@ fn advise(e: &Diagnostic, src: &str, nodes: Option<&[Node]>, total: usize) -> Va
         };
         if left < total {
             diag["fix"] = json!({"start":lo,"end":hi,"replacement":text});
+            if e.code == "E_TYPE" && e.message.contains("only after checking") {
+                diag["fix"]["requires_review"] = json!(true);
+            }
             break;
         }
     }
@@ -445,6 +460,16 @@ pub fn mismatch(expected: Ty, found: Ty) -> String {
     let mut text = format!("expected {expected}, found {found}");
     if expected.numeric() && (found.numeric() || found == Ty::Bool) {
         text.push_str(&format!(", convert with ({expected} VALUE)"));
+        if found != Ty::Bool
+            && (found.bits() > expected.bits()
+                || matches!(
+                    (found, expected),
+                    (Ty::I(_), Ty::U(_)) | (Ty::U(_), Ty::I(_))
+                )
+                || found.float() != expected.float())
+        {
+            text.push_str(" only after checking sign, range and precision");
+        }
     }
     text
 }
@@ -462,6 +487,7 @@ mod tests {
             .unwrap();
         let diags = all(&err, src);
         assert_eq!(diags[0]["fix"]["replacement"].as_str(), Some("(i64 x)"));
+        assert_eq!(diags[0]["fix"]["requires_review"].as_bool(), Some(true));
 
         let src2 = "(list items u64) (push itemz 1)";
         let nodes2 = syntax::parse(src2).unwrap();
@@ -470,6 +496,17 @@ mod tests {
             .unwrap();
         let diags2 = all(&err2, src2);
         assert_eq!(diags2[0]["similar"].as_str(), Some("items"));
+
+        let src3 = "(print (time_ms))";
+        let nodes3 = syntax::parse(src3).unwrap();
+        let err3 = program::compile(&nodes3, program::Goal::Validate, None, None)
+            .err()
+            .unwrap();
+        let diags3 = all(&err3, src3);
+        assert_eq!(
+            diags3[0]["fix"]["replacement"].as_str(),
+            Some("(import \"std/time\")\n")
+        );
 
         assert!(!ALIASES.iter().any(|&(k, _)| k == "match"));
     }

@@ -39,7 +39,7 @@ static int l_next_line(l_items *s) {
         l_refill(s);
     }
 }
-#define L_SPACE(c) ((c) == ' ' || (c) == '\n' || (c) == '\r' || (c) == '\t')
+#define L_SPACE(c) ((c) <= 32 && ((0x100002600ULL >> (c)) & 1))
 /* The first white space at or after n, or the end. */
 static inline uint64_t l_word_end(const uint8_t *p, uint64_t n, uint64_t end) {
 #ifdef L_HOST_AVX2
