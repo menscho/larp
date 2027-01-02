@@ -327,7 +327,7 @@ pub fn link(objects: &[Object], entry: &str, elf: bool) -> Option<Image> {
 pub const ARM_PAGE: u32 = 65536;
 pub const MAC_PAGE: u32 = 16384;
 pub fn arm(code: Object, linux: bool) -> Option<Image> {
-    let common = Object::parse(include_bytes!("ir/arm.obj"))?;
+    let common = Object::parse(embedded!("src/ir/arm.obj"))?;
     let (io, entry) = if linux {
         (&include_bytes!("ir/arm_linux.obj")[..], "linux_start")
     } else {
@@ -377,7 +377,7 @@ pub fn mac_x64(mut code: Object) -> Option<Image> {
         public: true,
     });
     layout(
-        &[code, Object::parse(include_bytes!("ir/mac.obj"))?],
+        &[code, Object::parse(embedded!("src/ir/mac.obj"))?],
         "mac_start",
         Format::Mac,
         false,

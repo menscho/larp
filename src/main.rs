@@ -1,4 +1,21 @@
 //! The compiler. `start.rs` is the program around it.
+mod unpack;
+
+// A check or an edit need not load the runtimes for every target.
+macro_rules! embedded {
+    ($name:literal) => {{
+        static DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            crate::unpack::unpack(include_bytes!(concat!(env!("OUT_DIR"), "/", $name)))
+        });
+        DATA.as_slice()
+    }};
+}
+macro_rules! embedded_text {
+    ($name:literal) => {
+        std::str::from_utf8(embedded!($name)).unwrap()
+    };
+}
+
 mod advisor;
 mod agent;
 mod check;
@@ -491,7 +508,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
     match opt.cmd.as_str() {
         "serve" => return agent::serve(),
         "doc" if opt.file.is_empty() => {
-            print!("{}", include_str!("../docs/card.md"));
+            print!("{}", embedded_text!("docs/card.md"));
             return Ok(0);
         }
         "doc" => {
@@ -507,7 +524,7 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
             return Ok(0);
         }
         "spec" => {
-            println!("{}", advisor::SPEC);
+            println!("{}", advisor::contract());
             return Ok(0);
         }
         _ => {}

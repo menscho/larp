@@ -12,42 +12,20 @@ use std::{
     path::{Path, PathBuf},
 };
 /// The built-in library, in the order in which modules may use each other.
-const LIBRARY: &[(&str, &str)] = &[
-    (
-        "std/time",
-        concat!(
-            include_str!("../std/time.larp"),
-            "\n",
-            include_str!("../std/dates.larp")
-        ),
-    ),
-    (
-        "std/file",
-        concat!(
-            include_str!("../std/file.larp"),
-            "\n",
-            include_str!("../std/read_all.larp")
-        ),
-    ),
-    ("std/net", include_str!("../std/net.larp")),
-    (
-        "std/http",
-        concat!(
-            include_str!("../std/http.larp"),
-            "\n",
-            include_str!("../std/http_server.larp"),
-            "\n",
-            include_str!("../std/http_client.larp")
-        ),
-    ),
-    ("std/sql", include_str!("../std/sql.larp")),
-    ("std/text", include_str!("../std/text.larp")),
-    ("std/collections", include_str!("../std/collections.larp")),
-    ("std/csv", include_str!("../std/csv.larp")),
-    ("std/json", include_str!("../std/json.larp")),
-    ("std/process", include_str!("../std/process.larp")),
+type Library = (&'static str, fn() -> &'static str);
+const LIBRARY: &[Library] = &[
+    ("std/time", || embedded_text!("std/time.larp")),
+    ("std/file", || embedded_text!("std/file.larp")),
+    ("std/net", || embedded_text!("std/net.larp")),
+    ("std/http", || embedded_text!("std/http.larp")),
+    ("std/sql", || embedded_text!("std/sql.larp")),
+    ("std/text", || embedded_text!("std/text.larp")),
+    ("std/collections", || embedded_text!("std/collections.larp")),
+    ("std/csv", || embedded_text!("std/csv.larp")),
+    ("std/json", || embedded_text!("std/json.larp")),
+    ("std/process", || embedded_text!("std/process.larp")),
     #[cfg(test)]
-    ("std/handle", tests::HANDLE),
+    ("std/handle", || tests::HANDLE),
 ];
 
 /// The name of a module that a form imports from the built-in library.
@@ -65,38 +43,20 @@ fn standard<'a>(n: &'a Node) -> Option<(&'a str, Span)> {
 pub fn text(name: &str, linux: bool) -> &'static str {
     if linux {
         match name {
-            "std/net" => return include_str!("../std/linux/net.larp"),
-            "std/http" => {
-                return concat!(
-                    include_str!("../std/linux/http.larp"),
-                    "\n",
-                    include_str!("../std/http_server.larp")
-                );
-            }
-            "std/file" => {
-                return concat!(
-                    include_str!("../std/linux/file.larp"),
-                    "\n",
-                    include_str!("../std/read_all.larp")
-                );
-            }
-            "std/time" => {
-                return concat!(
-                    include_str!("../std/linux/time.larp"),
-                    "\n",
-                    include_str!("../std/dates.larp")
-                );
-            }
+            "std/net" => return embedded_text!("std/linux/net.larp"),
+            "std/http" => return embedded_text!("std/linux/http.larp"),
+            "std/file" => return embedded_text!("std/linux/file.larp"),
+            "std/time" => return embedded_text!("std/linux/time.larp"),
             _ => {}
         }
     }
-    LIBRARY.iter().find(|m| m.0 == name).map_or("", |m| m.1)
+    LIBRARY.iter().find(|m| m.0 == name).map_or("", |m| m.1())
 }
 
 /// The module that defines a function, if the program does not import it.
 pub fn offers(name: &str) -> Option<&'static str> {
     let head = format!("(fn {name} ");
-    LIBRARY.iter().find(|m| m.1.contains(&head)).map(|m| m.0)
+    LIBRARY.iter().find(|m| m.1().contains(&head)).map(|m| m.0)
 }
 
 /// The modules that a program uses, each after those that it uses itself.

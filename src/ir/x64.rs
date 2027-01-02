@@ -3,7 +3,6 @@ use super::asm::*;
 use super::build::system::Sys;
 use super::*;
 use crate::link::{self, Object};
-static HOST: &[u8] = include_bytes!("host.obj");
 
 const INT_ARGS: [u8; 7] = [RCX, RDX, 8, 9, 10, 11, RAX];
 const INT_RETS: [u8; 7] = [RAX, RDX, RCX, 8, 9, 10, 11];
@@ -2718,18 +2717,18 @@ pub fn compile(m: &Module, config: &Config) -> Option<link::Image> {
     }
     object.entry(entry_end, 40);
     let (host, entry) = if config.linux {
-        (&include_bytes!("linux.obj")[..], "linux_start")
+        (embedded!("src/ir/linux.obj"), "linux_start")
     } else {
-        (HOST, "start")
+        (embedded!("src/ir/host.obj"), "start")
     };
     let needs = |prefix: &str| object.symbols.iter().any(|s| s.name.starts_with(prefix));
     let (system, windows) = (needs("sys_"), needs("win_"));
     let mut objects = vec![object, Object::parse(host)?];
     if system {
-        objects.push(Object::parse(include_bytes!("system.obj"))?);
+        objects.push(Object::parse(embedded!("src/ir/system.obj"))?);
     }
     if windows {
-        objects.push(Object::parse(include_bytes!("windows.obj"))?);
+        objects.push(Object::parse(embedded!("src/ir/windows.obj"))?);
     }
     for o in objects.iter_mut().skip(1).filter(|_| !config.linux) {
         o.io(config.buffered || config.max_output.is_some(), m.threads());

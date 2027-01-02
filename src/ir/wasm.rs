@@ -2,8 +2,6 @@
 //! (including float bits) travel as i64. Only memory addresses use i32.
 use super::*;
 
-const HOST: &[u8] = include_bytes!("host.wasm");
-
 fn uint(src: &mut &[u8]) -> u32 {
     let mut n = 0;
     for shift in (0..35).step_by(7) {
@@ -618,7 +616,8 @@ impl Gen {
 // Read only the trusted, embedded runtime. Its imports are all functions
 // and it defines one unbounded memory. Preserve every existing index.
 pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
-    let mut src = &HOST[8..];
+    let host = embedded!("src/ir/host.wasm");
+    let mut src = &host[8..];
     let mut sections = [&[][..]; 12];
     while !src.is_empty() {
         let id = uint(&mut src);
@@ -753,7 +752,7 @@ pub fn compile(m: &Module, limit: Option<u64>) -> Vec<u8> {
         g.b.extend([0x0b, 0x0b]);
         code.blob(&g.b);
     }
-    let mut out = HOST[..8].to_vec();
+    let mut out = host[..8].to_vec();
     for (id, mut s) in sections.into_iter().enumerate() {
         if s.is_empty() {
             continue;

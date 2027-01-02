@@ -5,10 +5,12 @@ use crate::{
 };
 
 /// The machine-readable language contract, stored once.
-pub static SPEC: &str = include_str!("../docs/spec.json");
+pub fn contract() -> &'static str {
+    embedded_text!("docs/spec.json")
+}
 
 pub fn spec() -> Value {
-    json::parse(SPEC).ok().expect("a valid contract")
+    json::parse(contract()).ok().expect("a valid contract")
 }
 
 pub fn operator<'a>(spec: &'a Value, name: &str) -> Option<(&'a str, String)> {
