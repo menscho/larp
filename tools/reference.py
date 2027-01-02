@@ -1093,6 +1093,44 @@ class Machine:
             return next((i for i, v in enumerate(view.items()) if v == key), view.len)
         return "u64", go
 
+    def do_has(self, a, want, s, at):
+        t, b = self.buffer(a[0], s)
+        x = self.typed(a[1], t, s)
+        def go(e):
+            view, key = b(e), x(e)
+            return any(v == key for v in view.items())
+        return "bool", go
+
+    def do_swap(self, a, want, s, at):
+        _, b = self.buffer(a[0], s)
+        i, j = self.typed(a[1], "u64", s), self.typed(a[2], "u64", s)
+        def go(e):
+            view, p, q = b(e), i(e), j(e)
+            if p >= view.len:
+                raise Trap("R_BOUNDS", a[1].start)
+            if q >= view.len:
+                raise Trap("R_BOUNDS", a[2].start)
+            view.data[view.at + p], view.data[view.at + q] = view.data[view.at + q], view.data[view.at + p]
+        return "void", go
+
+    def do_first(self, a, want, s, at):
+        t, b = self.buffer(a[0], s)
+        def go(e):
+            view = b(e)
+            if not view.len:
+                raise Trap("R_BOUNDS", at)
+            return view.data[view.at]
+        return t, go
+
+    def do_last(self, a, want, s, at):
+        t, b = self.buffer(a[0], s)
+        def go(e):
+            view = b(e)
+            if not view.len:
+                raise Trap("R_BOUNDS", at)
+            return view.data[view.at + view.len - 1]
+        return t, go
+
     def transform(self, a, s, keep):
         t, b = self.buffer(a[1], s)
         s.append({a[0].value: ("let", t)})
@@ -1403,6 +1441,25 @@ class Machine:
             write(f(e))
         return "void", go
 
+    def do_step(self, op, a, want, s, at):
+        t, open = self.place(a[0], s)
+        if t not in INTS and t not in FLOATS:
+            raise Unsupported(op)
+        def go(e):
+            read, write = open(e)
+            v = read()
+            if t in FLOATS:
+                write(narrow(v + 1.0 if op == "inc" else v - 1.0, t))
+            else:
+                write(wrap(v + 1 if op == "inc" else v - 1, t))
+        return "void", go
+
+    def do_inc(self, a, want, s, at):
+        return self.do_step("inc", a, want, s, at)
+
+    def do_dec(self, a, want, s, at):
+        return self.do_step("dec", a, want, s, at)
+
     # Lists.
     def listed(self, n, s):
         kind, t = self.find(s, n.value)
@@ -1654,6 +1711,17 @@ class Machine:
 
     def do_unwrap(self, a, want, s, at):
         return self.result(a, s, at, True)
+
+    def do_unwrap_or(self, a, want, s, at):
+        t, f = self.expr(a[0], None, s)
+        if t not in self.types or self.types[t][0] != "result":
+            raise Unsupported("unwrap_or")
+        inner = self.types[t][1]
+        g = self.typed(a[1], inner, s)
+        def go(e):
+            v = f(e)
+            return v[1] if v[0] else g(e)
+        return inner, go
 
     def do_error(self, a, want, s, at):
         return self.result(a, s, at, False)

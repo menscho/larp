@@ -329,7 +329,7 @@ impl<'a> Check<'a> {
             ) => return self.service(op, args, span),
             (
                 "new" | "field" | "variant" | "ok" | "err" | "is_ok" | "is_err" | "unwrap"
-                | "error",
+                | "unwrap_or" | "error",
                 _,
             ) => {
                 return self.record(op, args, span);
@@ -341,6 +341,15 @@ impl<'a> Check<'a> {
                     Some(base) => self.combine(base, ty, place.span, x)?,
                     None => self.typed(x, ty)?,
                 };
+            }
+            ("inc" | "dec", [place]) => {
+                if !self.place(place)?.numeric() {
+                    return Err(span.err("E_TYPE", "inc and dec take numbers"));
+                }
+            }
+            ("swap", [a, i, j]) => {
+                self.access(a, i, true)?;
+                self.access(a, j, true)?;
             }
             ("zero", [a]) => {
                 self.buffer(a, true)?;
@@ -366,15 +375,16 @@ impl<'a> Check<'a> {
                 self.scopes.pop();
                 return Ok(if op == "map" { Ty::Unit } else { U64 });
             }
-            ("find_eq" | "count_eq", [a, x]) => {
+            ("find_eq" | "count_eq" | "has", [a, x]) => {
                 let b = self.buffer(a, false)?;
                 if !self.records.compares(b.ty) {
                     let text = "only numbers, bools and enums compare";
                     return Err(a.span.err("E_TYPE", text));
                 }
                 self.typed(x, b.ty)?;
-                return Ok(U64);
+                return Ok(if op == "has" { Ty::Bool } else { U64 });
             }
+            ("first" | "last", [a]) => return Ok(self.buffer(a, false)?.ty),
             ("for", [id, source, body @ ..]) if !body.is_empty() && self.stream(source) => {
                 let item = self.open_stream(source)?;
                 self.scopes.push(HashMap::default());
