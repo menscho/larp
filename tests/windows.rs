@@ -128,6 +128,44 @@ fn the_file_module() {
 }
 
 #[test]
+fn the_env_and_process_modules() {
+    let name = format!("LARP_PROC_TEST_{}", std::process::id());
+    let src = format!(
+        r#"(import "std/env")
+        (import "std/process")
+        (assert (env_set "{name}" "v\u00e4lue"))
+        (list got u8)
+        (assert (env_get "{name}" got))
+        (print got)
+        (assert (env_remove "{name}"))
+        (clear got)
+        (assert (not (env_get "{name}" got)))
+        (assert (== (len got) 0))
+        (assert (not (env_get "" got)))
+        (buf bad u8 2)
+        (put bad 0 255)
+        (put bad 1 254)
+        (assert (not (env_set "{name}" bad)))
+        (assert (not (env_set "{name}" "a\u0000b")))
+        (list dir u8)
+        (assert (current_dir dir))
+        (assert (> (len dir) 2))
+        (list tmp u8)
+        (assert (temp_dir tmp))
+        (assert (> (len tmp) 2))
+        (list out u8)
+        (assert (== (process_run "echo hello" out) 0))
+        (print out)
+        (clear out)
+        (assert (== (process_run "cmd /c exit 3" out) 3))
+        (print (len out))
+        (assert (== (process_run "a\u0000b" out) -1))
+        (assert (== (len out) 0))"#
+    );
+    run(&src, "v\u{e4}lue\nhello\r\n\n0\n".as_bytes());
+}
+
+#[test]
 fn the_sql_module() {
     let expected = "1 a'\u{fc}|0.0| 0 0 true 0 true
 2 |0.5| 0.5 0 true 0 true

@@ -110,6 +110,16 @@
       "(file_rename FROM TO) -> bool, replaces TO in one step",
       "(dir_read_all PATH U8_LIST) -> bool, appends one name per line, folders end with /"
     ],
+    "std/env": [
+      "(env_get NAME U8_LIST) -> bool, appends the value, false when missing, empty or over 4096 UTF-16 units",
+      "(env_set NAME VALUE) -> bool, sets for this program and its children. Names over 1024 or values over 4096 UTF-16 units fail",
+      "(env_remove NAME) -> bool, removes an environment variable",
+      "(current_dir U8_LIST) -> bool, appends the working directory, no trailing slash except at a root",
+      "(temp_dir U8_LIST) -> bool, appends the temporary folder with its trailing slash"
+    ],
+    "std/process": [
+      "(process_run COMMAND U8_LIST) -> i64 exit code or -1. Runs cmd.exe /c COMMAND, collects stdout and stderr, at most 1 MiB. On failure the list keeps its length"
+    ],
     "std/net": [
       "(net_connect HOST U16_PORT U32_MILLISECONDS) -> i64 TCP socket or -1",
       "(net_listen ADDRESS U16_PORT) -> i64 or -1. \"\" is every address, port 0 a free one",

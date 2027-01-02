@@ -17,6 +17,8 @@ const LIBRARY: &[(&str, &str)] = &[
     ("std/list", include_str!("../std/list.larp")),
     ("std/time", include_str!("../std/time.larp")),
     ("std/file", include_str!("../std/file.larp")),
+    ("std/env", include_str!("../std/env.larp")),
+    ("std/process", include_str!("../std/process.larp")),
     ("std/net", include_str!("../std/net.larp")),
     ("std/http", include_str!("../std/http.larp")),
     ("std/sql", include_str!("../std/sql.larp")),
