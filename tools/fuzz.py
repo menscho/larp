@@ -552,6 +552,40 @@ class Generator:
         show = f"(for i 0 (len {args[0]}) (print (get {args[0]} i)))" if params[0][0] in (*NUMBERS, "bool") else ""
         return f"(parallel {count} {name} {' '.join(args)}) {show}"
 
+    def classes(self):
+        """A loop that treats two classes of bytes in different ways."""
+        r, c = self.r, self.name("c")
+        vs = [(self.name("v"), r.choice(["u64", "u64", "i64", "u32", "i16", "u8"])) for _ in range(r.randint(1, 3))]
+        lo = r.choice([48, 97, 0, 200, r.randrange(256)])
+        hi = min(255, lo + r.choice([9, 25, 0, r.randrange(256)]))
+        others = r.choices([10, 13, 32, 9, 44, 63, 64, 255, 0], k=r.randint(1, 4))
+        near = [x for x in range(lo, hi + 1) if x < 128] + [x for x in others if x < 128] * 9 or [65]
+        strict = r.random() < .5
+        text = "".join(chr(r.choice(near)) for _ in range(r.randrange(40)))
+        if not strict or r.random() < self.traps:
+            text += chr(r.randrange(128))
+
+        def arm(first):
+            out = []
+            for _ in range(r.randint(0, 3)):
+                v, t = r.choice(vs)
+                w = r.choice([f"({t} (- {c} {lo}))" if first else f"({t} {c})", r.choice(vs)[0], str(r.randrange(100)), f"({t} {c})"])
+                w = f"({t} {w})"
+                x = r.choice([w, f"({t} 0)", f"(+ {v} {w})", f"(+ {w} (* {v} 10))", f"(- {v} {w})", f"(^ {v} {w})", f"(& {v} {w})",
+                              f"(<< {v} {r.randint(1, 7)})"])
+                out.append(f"(set {v} {x})")
+            return out
+
+        test = f"(and (>= {c} {lo}) (<= {c} {hi}))"
+        test = test if strict else r.choice([test, f"(or (< {c} {lo}) (> {c} {hi}))", f"(< {c} {lo})", f"(== {c} {lo})"])
+        known = f"(or {' '.join(f'(== {c} {x})' for x in others)})" if len(others) > 1 else f"(== {c} {others[0]})"
+        check = [f"(assert {known})"] * strict
+        b = self.view("u8")
+        over = b[0] if b and not strict and r.random() < .5 else json.dumps(text)
+        return (" ".join(f"(var {v} ({t} {r.randrange(200)}))" for v, t in vs)
+                + f" (for {c} {over} (if {test} (do {' '.join(arm(True))}) (do {' '.join(check + arm(False))}))) "
+                + f"(print {' " " '.join(v for v, _ in vs)})")
+
     def block(self, count, d):
         """Statements in a fresh scope, as source text."""
         mark, bufs, dicts, lists = len(self.scope), len(self.bufs), len(self.dicts), len(self.lists)
@@ -563,10 +597,12 @@ class Generator:
         r = self.r
         kind = r.choice(["let", "let", "var", "var", "set", "set", "add", "print", "print", "if", "for", "while",
                          "put", "put", "buf", "map", "filter", "each", "assert", "sort", "copy", "write",
-                         "items", "line", "view", "update", "leave", "total", "stop",
+                         "items", "line", "view", "classes", "update", "leave", "total", "stop",
                          "dict", "slot", "slot", "slot", "element", "element",
                          "list", "push", "push", "push", "push", "push", "field", "field", "record",
                          *["parallel"] * 12 * bool(self.parts)])
+        if kind == "classes":
+            return f"(do {self.classes()})"
         if kind == "parallel":
             text = None if self.cyclic else self.parallel()
             if text:

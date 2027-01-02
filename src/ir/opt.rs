@@ -2,6 +2,7 @@
 use super::*;
 use Src::{K, R};
 mod batch;
+mod blend;
 mod bounds;
 mod count;
 mod hoist;
@@ -46,6 +47,8 @@ pub fn optimize(m: &mut Module) {
     simplify::simplify(m);
     check(m);
     batch::batch(m);
+    check(m);
+    blend::blend(m);
     check(m);
 }
 

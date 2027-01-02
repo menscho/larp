@@ -2074,3 +2074,33 @@ fn parts_share_nothing_that_one_of_them_writes() {
         rejects(&src, code);
     }
 }
+
+/// Both arms of a byte test run at once in generated code.
+#[test]
+fn loops_over_two_classes_of_bytes() {
+    let scan = r#"(buf b u8 64) (let n (read b))
+        (var sum 0) (var value 0) (var last (i16 -3)) (var turns (i64 5))
+        (for c (slice b 0 n)
+          (if (and (>= c '0') (<= c '9'))
+            (do (set value (+ (* value 10) (u64 (- c '0')))) (set turns (- turns 1)))
+            (do (assert (or (== c ' ') (== c 10) (== c ',')))
+                (+= sum value) (set value 0) (set last (i16 c)))))
+        (print sum " " value " " last " " turns)"#;
+    prints(scan, "12 7,300\n45", "319 45 10 -3\n");
+    prints(scan, "", "0 0 -3 5\n");
+    prints(scan, "18446744073709551617 ", "1 0 32 -15\n");
+    let at = scan.find("(assert").unwrap();
+    for bad in ["12x", "1 2\u{7f}", "é", "5/", ":"] {
+        let o = Program::new(scan).all(bad.as_bytes(), &[]);
+        let want = format!("R_ASSERT@{at}\n");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{bad}");
+    }
+    // The values of one arm come from the other.
+    prints(
+        r#"(buf b u8 64) (let n (read b)) (var x 1) (var y 2)
+        (for c (slice b 0 n) (if (< c 'n') (do (let t x) (set x y) (set y (+ t 1))) (set y x)))
+        (print x " " y)"#,
+        "azbzzcab",
+        "3 4\n",
+    );
+}

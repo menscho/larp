@@ -1910,7 +1910,7 @@ impl Gen<'_> {
         // A few instructions that fit one line of the decoded code must not
         // lie across two.
         let small = |k: usize| {
-            let end = n.min(k + 16);
+            let end = n.min(k + 8);
             (k..end).any(|i| target(&ops[i]).is_some_and(|t| t + 1 == k || t == k))
         };
 
@@ -1944,6 +1944,45 @@ impl Gen<'_> {
             }
 
             let single = |r: Reg| uses[self.regs.local[r as usize] as usize] == 17;
+            // A member of a constant set below 64, which the check before proves.
+            if let Some(
+                [
+                    Op::Bin {
+                        op: Bin::Shr,
+                        ty: Ty::U(64),
+                        d: v,
+                        a: Src::K(set),
+                        b: x @ Src::R(_),
+                    },
+                    Op::Bin {
+                        op: Bin::And,
+                        ty: Ty::U(64),
+                        d: bit,
+                        a: Src::R(y),
+                        b: Src::K(1),
+                    },
+                    Op::Guard {
+                        op: Bin::Ne,
+                        ty: Ty::U(64),
+                        a: Src::R(z),
+                        b: Src::K(0),
+                        trap,
+                    },
+                ],
+            ) = ops.get(k..k + 3)
+                && (v, bit) == (y, z)
+                && single(*v)
+                && single(*bit)
+                && !(heads[k + 1] || heads[k + 2] || moves_at[k + 1] || moves_at[k + 2])
+            {
+                self.a.imm(RAX, *set);
+                let r = self.int(*x, RCX);
+                self.a.bt(RAX, r);
+                self.traps
+                    .push((u64::from(*trap), self.a.branch(cc::AE) as u64));
+                skip = k + 3;
+                continue;
+            }
             if matches!(ops[k], Op::Load { ty: U64, .. })
                 && let Some((base, i, alu, target)) =
                     word_step(&ops[k..], |r| uses[self.regs.local[r as usize] as usize])
@@ -2326,6 +2365,36 @@ impl Gen<'_> {
                     let c = self.compare(op, ty, a, b);
                     self.a.cmov(c ^ u8::from(when), t, self.rm(self.at(src)));
                     skip = k + 2;
+                    // The same test can move more values.
+                    while let Some(
+                        [
+                            Op::Branch {
+                                op: o,
+                                ty: u,
+                                a: x,
+                                b: y,
+                                when,
+                                to,
+                            },
+                            Op::Set { d, s: Src::R(src) },
+                        ],
+                    ) = ops.get(skip..skip + 2)
+                        && (*o, *u, *x, *y) == (op, ty, a, b)
+                        && *to as usize == skip + 2
+                        && incoming[skip + 1] == 0
+                        && incoming[skip] <= 1
+                        && !loops[skip]
+                        && !dead[skip + 1]
+                        && !moves_at[skip]
+                        && !moves_at[skip + 1]
+                        && let Op::Set { d: last, .. } = ops[skip - 1]
+                        && Src::R(last) != a
+                        && Src::R(last) != b
+                        && let Loc::R(t) = self.at(*d)
+                    {
+                        self.a.cmov(c ^ u8::from(*when), t, self.rm(self.at(*src)));
+                        skip += 2;
+                    }
                     continue;
                 }
                 if to as usize == k + 2

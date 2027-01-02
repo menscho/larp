@@ -87,6 +87,10 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/bytes.larp"),
             include_str!("plain/bytes.txt"),
         ),
+        (
+            include_str!("plain/sums.larp"),
+            include_str!("plain/sums.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }
