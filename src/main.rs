@@ -1,6 +1,7 @@
 //! The compiler. `start.rs` is the program around it.
 mod advisor;
 mod agent;
+mod bench;
 mod check;
 mod diagnose;
 mod driver;
@@ -50,6 +51,8 @@ const HELP: &str = concat!(
   larp build FILE [-o EXE] [--json]     build a native executable
   larp run FILE [-- ARG...]             run at once with inherited stdio and status
   larp eval FILE [-- ARG...]            run in the portable evaluator
+  larp bench FILE [--rounds N] [--warmup N] [--json] [--backend auto|fast] [-- ARG...]
+                                        time generated code with empty stdin; 5 rounds, 1 warmup
   larp test FILE [--json] [-k TEXT]     run embedded tests and report every failure
   larp test FILE --list                 list the tests instead of running them
   --jobs N   run up to N tests at once, 1 to 64, four by default
@@ -91,6 +94,10 @@ struct Options {
     list: bool,
     /// Tests to run at once, 1 to 64, four by default.
     jobs: Option<usize>,
+    /// Timed runs of bench, 1 to 64, five by default.
+    rounds: Option<usize>,
+    /// Untimed runs before the rounds of bench, 0 to 64, one by default.
+    warmup: Option<usize>,
 }
 
 #[cold]
@@ -150,8 +157,19 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             }
             "--" => {
                 opt.args.extend(it.by_ref());
-                if !matches!(opt.cmd.as_str(), "run" | "eval") {
-                    return Err(invalid("program arguments require run or eval"));
+                if !matches!(opt.cmd.as_str(), "run" | "eval" | "bench") {
+                    return Err(invalid("program arguments require run, eval or bench"));
+                }
+            }
+            "--rounds" | "--warmup" => {
+                let n: usize = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| invalid(&format!("{s} needs an unsigned integer")))?;
+                if s == "--rounds" {
+                    opt.rounds = Some(n.clamp(1, 64));
+                } else {
+                    opt.warmup = Some(n.clamp(0, 64));
                 }
             }
             "-o" => opt.output = Some(it.next().ok_or_else(|| invalid("-o needs a path"))?.into()),
@@ -198,6 +216,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             | "eval"
             | "compact"
             | "test"
+            | "bench"
     ) {
         return Err(invalid("unknown command, use larp --help"));
     }
@@ -221,7 +240,15 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
         return Err(invalid("--fresh and --native require build"));
     }
     if opt.json && matches!(opt.cmd.as_str(), "run" | "compact") {
-        return Err(invalid("--json supports check, build, test and spec"));
+        return Err(invalid(
+            "--json supports check, build, test, bench and spec",
+        ));
+    }
+    if (opt.rounds.is_some() || opt.warmup.is_some()) && opt.cmd != "bench" {
+        return Err(invalid("--rounds and --warmup require bench"));
+    }
+    if opt.cmd == "bench" && opt.backend == "direct" {
+        return Err(invalid("--backend direct does not run bench"));
     }
     if opt.timeout.is_some() && !matches!(opt.cmd.as_str(), "run" | "test") {
         return Err(invalid("--timeout-ms requires run or test"));
@@ -736,6 +763,9 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
             &format!("{status}{}  {bytes} bytes  {summary}", dest.display()),
         );
         return Ok(0);
+    }
+    if opt.cmd == "bench" {
+        return bench::run(&p, opt);
     }
     // The evaluator reports every failure and needs no build. With --backend
     // fast the tests run as generated, optimized code instead, which is much

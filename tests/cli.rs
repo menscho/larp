@@ -1653,3 +1653,109 @@ fn doc_unknown_topic_suggests_the_nearest_entry() {
     let far = invoke(&["doc", "zzzzzz"], b"");
     assert_eq!(far.status.code(), Some(1));
 }
+
+#[test]
+fn bench_measures_generated_code_without_printing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("one.larp");
+    std::fs::write(&file, "(print 1)").unwrap();
+    let path = file.to_str().unwrap();
+    let args = ["bench", path, "--rounds", "3", "--warmup", "1", "--json"];
+    let a = invoke(&args, b"");
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    let v: Value = serde_json::from_slice(&a.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["file"], path);
+    assert_eq!(v["rounds"], 3);
+    assert_eq!(v["warmup"], 1);
+    assert_eq!(v["backend"], "fast");
+    assert_eq!(v["exit"], 0);
+    assert_eq!(v["out_bytes"], 2);
+    // FNV-1a of "1\n".
+    assert_eq!(v["out_hash"], "05eb07a2");
+    let wall = &v["wall_ms"];
+    let (min, med, max) = (
+        wall["min"].as_f64().unwrap(),
+        wall["median"].as_f64().unwrap(),
+        wall["max"].as_f64().unwrap(),
+    );
+    assert!(0.0 < min && min <= med && med <= max, "{v}");
+    #[cfg(windows)]
+    {
+        assert!(v["cycles"]["median"].as_u64().unwrap() > 0, "{v}");
+        assert!(v["peak_kib"].as_u64().unwrap() > 0, "{v}");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(v["cycles"].is_null(), "{v}");
+        assert!(v["peak_kib"].is_null(), "{v}");
+    }
+    let b = invoke(&args, b"");
+    let w: Value = serde_json::from_slice(&b.stdout).unwrap();
+    assert_eq!(w["out_hash"], v["out_hash"]);
+
+    let text = invoke(
+        &["bench", "-", "--rounds", "2", "--warmup", "0"],
+        b"(print 1)",
+    );
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let s = String::from_utf8(text.stdout).unwrap();
+    assert_eq!(s.lines().count(), 1, "{s}");
+    assert!(s.starts_with("bench -: "), "{s}");
+    assert!(s.contains("exit 0, out 2 bytes 05eb07a2"), "{s}");
+    assert!(s.contains(" ms median ("), "{s}");
+    #[cfg(windows)]
+    assert!(s.contains(" cycles, ") && s.contains(" KiB peak, "), "{s}");
+
+    let clamped = invoke(&["bench", "-", "--rounds", "0", "--json"], b"(print 1)");
+    let v: Value = serde_json::from_slice(&clamped.stdout).unwrap();
+    assert_eq!(v["rounds"], 1, "{v}");
+    assert_eq!(v["warmup"], 1, "{v}");
+
+    let bad = invoke(&["check", "-", "--rounds", "2"], b"(print 1)");
+    assert!(!bad.status.success());
+    let bad = invoke(&["bench", "-", "--backend", "direct"], b"(print 1)");
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn bench_reports_a_nonzero_exit() {
+    let out = invoke(
+        &["bench", "-", "--rounds", "2", "--warmup", "0", "--json"],
+        b"(fn main () i32 3)",
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    let d = &v["diagnostics"][0];
+    assert_eq!(d["code"], "E_BENCH", "{v}");
+    assert!(d["message"].as_str().unwrap().contains("status 3"), "{v}");
+
+    let text = invoke(
+        &["bench", "-", "--rounds", "1", "--warmup", "0"],
+        b"(print (/ 1 0))",
+    );
+    assert_eq!(text.status.code(), Some(1));
+    assert!(text.stdout.is_empty());
+    let err = String::from_utf8_lossy(&text.stderr);
+    assert!(err.contains("E_BENCH"), "{err}");
+    assert!(err.contains("status 101"), "{err}");
+
+    let stdin = invoke(&["bench", "-", "--json"], b"(print (sum (ints)))");
+    assert_eq!(stdin.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&stdin.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "E_BENCH", "{v}");
+    assert!(
+        v["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reads stdin"),
+        "{v}"
+    );
+}
