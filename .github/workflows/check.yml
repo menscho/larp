@@ -25,6 +25,7 @@ jobs:
           python tools/test_linux.py
           python tools/test_csv.py --seed ${{ github.run_number }}
           python bench/agents/edits.py
+          python bench/agents/locate.py
           python tools/test_targets.py
           python tools/test_deps.py
           node tools/test_editor.js
@@ -66,6 +67,8 @@ jobs:
           python tools/test_csv.py --seed ${{ github.run_number }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python bench/agents/edits.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python bench/agents/locate.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/test_diff.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

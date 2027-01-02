@@ -92,7 +92,7 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | [huffman](examples/huffman.larp) | Codes from a heap of trees, with a round trip |
 | [bignum](examples/bignum.larp) | Exact numbers of any size |
 | [index](examples/index.larp) | The words of a text with their lines |
-| [report](examples/report.larp) | Quoted CSV fields, groups and a sort by a condition |
+| [report](examples/report.larp) | Group and sort CSV records, including quoted multiline fields split across input chunks |
 | [csv](examples/csv.larp) | Parse and rewrite CSV records including quoted newlines |
 | [stats](examples/stats.larp) | Mean and deviation of decimal numbers with checked parsing |
 | [dashboard](examples/dashboard.larp) | Timed CPU and RAM readings with native meters |

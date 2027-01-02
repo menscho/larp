@@ -166,6 +166,18 @@ Berlin    2  8.25  4.12  -2.25  10.50
 ",
     );
     shows("report", &["a", "c"], "a,b\n1,2\n", "no column c\n");
+    shows(
+        "report",
+        &["key", "n"],
+        "key,memo,n\r\nA,\"first\r\nsecond\",4\r\nB,q,3",
+        "group  rows  sum  mean  low  high\nA      1  4.00  4.00  4.00  4.00\nB      1  3.00  3.00  3.00  3.00\n",
+    );
+    shows(
+        "report",
+        &["key", "n"],
+        "key,memo,n\nA,\"unterminated,90\n",
+        "invalid CSV at byte 30\n",
+    );
 }
 
 #[test]
