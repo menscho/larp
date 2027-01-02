@@ -171,6 +171,50 @@ fn document_edits_invalidate_dependencies_and_rollback() {
     assert_eq!(r[9]["result"]["source"], "");
 }
 #[test]
+fn ping_stats_and_find_keep_the_open_revision_across_rejected_edits() {
+    let src = "(fn a () u64 1)(fn b () u64 (a))(test t (== (b) 1))(print (b))";
+    let reqs = [
+        json!({"op":"open","source":src}),
+        json!({"op":"apply","base":"stale","edits":[{"put":"(fn a () u64 nope)"}]}),
+        json!({"op":"ping"}),
+        json!({"op":"stats"}),
+        json!({"op":"find","text":"a"}),
+    ];
+    let input = reqs
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = invoke(&["serve"], &input);
+    let r: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let rev = r[0]["result"]["rev"].as_str().unwrap();
+    assert_eq!(r[1]["diagnostics"][0]["code"], "E_STALE", "{r:?}");
+    assert_eq!(r[2]["result"], json!({"pong":true,"rev":rev}), "{r:?}");
+    let stats = &r[3]["result"];
+    assert_eq!(stats["rev"], rev);
+    assert_eq!(
+        stats["definitions"],
+        json!({"fn":2,"test":1,"struct":0,"enum":0,"result":0,"extern":0,"import":0})
+    );
+    assert_eq!(stats["tests"], json!(["t"]));
+    assert_eq!(stats["statements"], 1);
+    assert_eq!(
+        r[4]["result"]["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+    assert_eq!(r[4]["result"]["tests"], json!([]));
+}
+
+#[test]
 fn verified_fixes_and_advisor() {
     for s in ["(prnt 42)", "(print 1", "(print 1))", "(let n 5)(set n 42)"] {
         let r = check(s);

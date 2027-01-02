@@ -44,6 +44,10 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("doc", &["id", "op", "name"]),
     ("get", &["id", "op", "name"]),
     ("list", &["id", "op"]),
+    ("ping", &["id", "op"]),
+    ("stats", &["id", "op"]),
+    ("find", &["id", "op", "text"]),
+    ("snippet", &["id", "op", "name"]),
     ("close", &["id", "op"]),
     (
         "run",
@@ -125,6 +129,95 @@ fn text<'a>(req: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| bad(format!("{name} must be a string")))
 }
 
+fn snippet(req: &Value) -> Result<Value> {
+    let name = text(req, "name")?;
+    let v = crate::advisor::doc(name)?;
+    let mut r = json!({"name": name});
+    if v.get("usage").is_some() {
+        if let Some(section) = v.get("section") {
+            r["section"] = section.clone();
+        }
+        r["usage"] = v["usage"].clone();
+    } else {
+        r["usage"] = v;
+    }
+    Ok(r)
+}
+
+/// Edits to turn one name into the other, counting a swap of neighbors once.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len().abs_diff(b.len()) > 3 {
+        return usize::MAX;
+    }
+    let mut rows = [
+        vec![0; b.len() + 1],
+        (0..=b.len()).collect(),
+        vec![0; b.len() + 1],
+    ];
+    for i in 1..=a.len() {
+        rows[2][0] = i;
+        for j in 1..=b.len() {
+            let same = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (rows[1][j - 1] + same)
+                .min(rows[1][j] + 1)
+                .min(rows[2][j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(rows[0][j - 2] + 1);
+            }
+            rows[2][j] = v;
+        }
+        rows.rotate_left(1);
+    }
+    rows[1][b.len()]
+}
+
+/// The one candidate that is clearly closest.
+fn nearest<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = match name.len() {
+        0..=2 => return None,
+        3..=5 => 1,
+        6..=9 => 2,
+        _ => 3,
+    };
+    let (mut best, mut found) = (limit + 1, None);
+    for c in all {
+        let d = distance(name, c);
+        if d < best {
+            (best, found) = (d, Some(c));
+        } else if d == best && found != Some(c) {
+            found = None;
+        }
+    }
+    found.filter(|c| *c != name)
+}
+
+fn nearest_spec(name: &str) -> Option<String> {
+    let spec = crate::advisor::spec();
+    let mut all: Vec<&str> = spec
+        .as_object()
+        .map(|m| m.keys().collect())
+        .unwrap_or_default();
+    for section in ["forms", "effects", "report", "modules"] {
+        if let Some(m) = spec[section].as_object() {
+            all.extend(m.keys());
+        }
+    }
+    if let Some(groups) = spec["operators"].as_object() {
+        for (_, group) in groups.iter() {
+            if let Some(ops) = group.as_object() {
+                all.extend(ops.keys());
+                if let Some(names) = ops.get("names").and_then(Value::as_array) {
+                    all.extend(names.iter().filter_map(Value::as_str));
+                }
+            } else if let Some(names) = group.as_array() {
+                all.extend(names.iter().filter_map(Value::as_str));
+            }
+        }
+    }
+    nearest(name, all.into_iter()).map(str::to_owned)
+}
+
 // Definitions live in four namespaces. The script is everything else.
 #[derive(PartialEq, Clone, Copy)]
 enum Class {
@@ -149,6 +242,21 @@ fn definition<'a>(n: &'a Node) -> Option<(Class, &'a str)> {
         _ => return None,
     };
     Some((class, args.first()?.name().ok()?))
+}
+
+const KINDS: &[&str] = &["fn", "test", "struct", "enum", "result", "extern", "import"];
+
+fn kind_of(class: Class, op: Option<&str>) -> &'static str {
+    match (class, op) {
+        (Class::Fn, _) => "fn",
+        (Class::Test, _) => "test",
+        (Class::Library, Some("extern")) => "extern",
+        (Class::Library, _) => "import",
+        (Class::Type, Some("struct")) => "struct",
+        (Class::Type, Some("enum")) => "enum",
+        (Class::Type, Some("result")) => "result",
+        _ => "definition",
+    }
 }
 
 /// Apply every edit to a copy. Untouched text keeps its comments and layout.
@@ -678,6 +786,57 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     match op {
         "spec" => return Ok(crate::advisor::spec()),
         "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
+        "ping" => return Ok(json!({"pong":true,"rev":doc.rev()})),
+        "stats" => {
+            let forms = syntax::parse(&doc.source)?;
+            let mut counts = [0u64; KINDS.len()];
+            let mut tests = Vec::new();
+            let mut statements = 0u64;
+            for n in &forms {
+                if let Some((class, name)) = definition(n) {
+                    let kind = kind_of(class, n.call().ok().map(|c| c.0));
+                    if let Some(i) = KINDS.iter().position(|&k| k == kind) {
+                        counts[i] += 1;
+                    }
+                    if class == Class::Test {
+                        tests.push(json!(name));
+                    }
+                } else {
+                    statements += 1;
+                }
+            }
+            let mut by_kind = Map::new();
+            for (&kind, &count) in KINDS.iter().zip(&counts) {
+                by_kind.insert(kind, json!(count));
+            }
+            let test_count = tests.len();
+            return Ok(json!({"source_bytes":doc.source.len(),"rev":doc.rev(),
+                "definitions":Value::Object(by_kind),"tests":tests,"test_count":test_count,
+                "statements":statements}));
+        }
+        "find" => {
+            let needle = text(req, "text")?;
+            let forms = syntax::parse(&doc.source)?;
+            let mut definitions = Vec::new();
+            let mut tests = Vec::new();
+            for n in &forms {
+                let Some((class, name)) = definition(n) else {
+                    continue;
+                };
+                if !name.contains(needle) {
+                    continue;
+                }
+                let kind = kind_of(class, n.call().ok().map(|c| c.0));
+                let (line, column) = syntax::position(&doc.source, n.span.start as usize);
+                definitions.push(json!({"kind":kind,"name":name,"start":n.span.start,
+                    "end":n.span.end,"line":line,"column":column}));
+                if class == Class::Test {
+                    tests.push(json!(name));
+                }
+            }
+            return Ok(json!({"definitions":definitions,"tests":tests}));
+        }
+        "snippet" => return snippet(req),
         "list" => {
             let forms = syntax::parse(&doc.source)?;
             let mut definitions = Vec::new();
@@ -686,16 +845,7 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
                 let Some((class, name)) = definition(n) else {
                     continue;
                 };
-                let kind = match (class, n.call().ok().map(|c| c.0)) {
-                    (Class::Fn, _) => "fn",
-                    (Class::Test, _) => "test",
-                    (Class::Library, Some("extern")) => "extern",
-                    (Class::Library, _) => "import",
-                    (Class::Type, Some("struct")) => "struct",
-                    (Class::Type, Some("enum")) => "enum",
-                    (Class::Type, Some("result")) => "result",
-                    _ => "definition",
-                };
+                let kind = kind_of(class, n.call().ok().map(|c| c.0));
                 let (line, column) = syntax::position(&doc.source, n.span.start as usize);
                 let mut row = json!({"kind":kind,"name":name,"start":n.span.start,
                     "end":n.span.end,"line":line,"column":column});
@@ -794,6 +944,15 @@ fn response(bytes: &[u8], encoded: &mut String, doc: &mut Document) {
             let rejected = doc.rejected.take();
             let source = rejected.as_deref().unwrap_or(src);
             for (i, mut diag) in crate::diagnose::all(&err, source).into_iter().enumerate() {
+                if req.and_then(|r| r["op"].as_str()) == Some("snippet")
+                    && diag["code"].as_str() == Some("E_NAME")
+                    && let Some(name) = req.and_then(|r| r["name"].as_str())
+                    && let Some(near) = nearest_spec(name)
+                {
+                    diag["similar"] = json!(near);
+                    diag["message"] =
+                        json!(format!("unknown topic '{name}', did you mean '{near}'?"));
+                }
                 if rejected.is_some() {
                     // The client never saw this text, so quote the line.
                     let at = diag["start"].as_u64().unwrap_or(0) as usize;

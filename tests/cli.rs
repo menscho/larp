@@ -1395,6 +1395,101 @@ fn serve_lists_definitions_with_signatures() {
 }
 
 #[test]
+fn serve_pings_counts_finds_and_snippets_without_compiling() {
+    let source = "(struct Reading (total u64)) (enum Status ready) (result Average u64) \
+        (fn scale ((x u64)) u64 (* x 3)) (test scale_ok (== (scale 2) 6)) (print (scale 1))";
+    let reqs = [
+        serde_json::json!({"id":1,"op":"open","source":source,"reply":"brief"}),
+        serde_json::json!({"id":2,"op":"ping"}),
+        serde_json::json!({"id":3,"op":"stats"}),
+        serde_json::json!({"id":4,"op":"find","text":"scale"}),
+        serde_json::json!({"id":5,"op":"find","text":"Reading"}),
+        serde_json::json!({"id":6,"op":"find","text":"Scale"}),
+        serde_json::json!({"id":7,"op":"snippet","name":"if"}),
+        serde_json::json!({"id":8,"op":"snippet","name":"not"}),
+        serde_json::json!({"id":9,"op":"snippet","name":"prnt"}),
+        serde_json::json!({"id":10,"op":"find","text":"a","extra":1}),
+    ];
+    let input = reqs
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = invoke(&["serve"], input.as_bytes());
+    let r: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(r.len(), reqs.len());
+    let rev = r[0]["result"]["rev"].as_str().unwrap();
+    assert_eq!(r[1]["result"], serde_json::json!({"pong":true,"rev":rev}));
+
+    let stats = &r[2]["result"];
+    assert_eq!(stats["source_bytes"], source.len());
+    assert_eq!(stats["rev"], rev);
+    assert_eq!(
+        stats["definitions"],
+        serde_json::json!({"fn":1,"test":1,"struct":1,"enum":1,"result":1,"extern":0,"import":0})
+    );
+    assert_eq!(stats["tests"], serde_json::json!(["scale_ok"]));
+    assert_eq!(stats["test_count"], 1);
+    assert_eq!(stats["statements"], 1);
+
+    let found = &r[3]["result"];
+    assert_eq!(
+        found["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["scale", "scale_ok"]
+    );
+    assert_eq!(
+        found["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["fn", "test"]
+    );
+    assert_eq!(found["tests"], serde_json::json!(["scale_ok"]));
+    for d in found["definitions"].as_array().unwrap() {
+        let start = d["start"].as_u64().unwrap() as usize;
+        assert_eq!(d["line"], 1);
+        assert_eq!(d["column"], start + 1);
+        assert!(d["end"].as_u64().unwrap() > start as u64);
+    }
+    let reading = &r[4]["result"];
+    assert_eq!(reading["definitions"][0]["name"], "Reading");
+    assert_eq!(reading["definitions"][0]["kind"], "struct");
+    assert_eq!(reading["tests"], serde_json::json!([]));
+    assert_eq!(r[5]["result"]["definitions"], serde_json::json!([]));
+
+    assert_eq!(r[6]["result"]["name"], "if");
+    assert_eq!(r[6]["result"]["section"], "forms");
+    assert!(r[6]["result"]["usage"].as_str().unwrap().contains("(if "));
+    assert_eq!(r[7]["result"]["section"], "unary");
+    assert!(
+        r[7]["result"]["usage"]
+            .as_str()
+            .unwrap()
+            .contains("(not BOOL)")
+    );
+    assert_eq!(r[8]["diagnostics"][0]["code"], "E_NAME");
+    assert_eq!(r[8]["diagnostics"][0]["similar"], "print");
+    assert!(
+        r[8]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("print")
+    );
+    assert_eq!(r[9]["diagnostics"][0]["code"], "E_REQUEST");
+}
+
+#[test]
 fn serve_filters_tests() {
     let req = serde_json::json!({
         "id": 1,
