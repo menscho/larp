@@ -83,6 +83,10 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/unset.larp"),
             include_str!("plain/unset.txt"),
         ),
+        (
+            include_str!("plain/bytes.larp"),
+            include_str!("plain/bytes.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }
@@ -142,6 +146,11 @@ fn types_are_checked_before_the_start() {
     rejects("print(y)\n", "E_NAME");
     rejects("print([1, [2]])\n", "E_TYPE");
     rejects("print([1] in {2})\n", "E_TYPE");
+    rejects("s = set()\ns.add((1, [2]))\n", "E_TYPE");
+    // The type of the tuple is known late here.
+    let late = "q = []\nout = []\nw = 'a 1'.split()\nfor i in range(2): q.append((w[i], i))\n\
+                while q:\n    name, k = q.pop()\n    if k: q.append((out, 0))\n    else: out.append(name)\n";
+    rejects(late, "E_TYPE");
     rejects("print('a'.encode(''))\n", "E_PLAIN");
 }
 

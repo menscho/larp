@@ -16,7 +16,7 @@ const MODULES: &[&str] = &[
 const BUILTINS: &[(&str, &str)] = &[
     (
         "",
-        "abs all any ascii bin bool bytes chr dict divmod enumerate exit filter float format",
+        "abs all any ascii bin bool bytearray bytes chr dict divmod enumerate exit filter float format",
     ),
     (
         "",
@@ -694,9 +694,9 @@ impl<'a> Plain<'a> {
                 Ok(self.bool(t))
             }
             "sorted" => {
-                let list = self.list_of(v, at)?;
-                let len = self.length(&list);
-                let list = self.part_of(&list, Src::K(0), len, at)?;
+                let c = self.cell_at(n, "sorted");
+                let list = self.empty(T::List(c), 0);
+                self.extend(&list, v, at)?;
                 self.sort(&list, None, None, n)?;
                 Ok(list)
             }
@@ -706,7 +706,8 @@ impl<'a> Plain<'a> {
             }
             "list" | "collections.deque" => {
                 let list = self.list_of(v, at)?;
-                if matches!(list.t, T::List(c) if self.queue(c)) != (name != "list") {
+                let other = matches!(list.t, T::List(c) if self.queue(c) || self.array(c));
+                if other != (name != "list") {
                     return Err(at.err("E_PLAIN", format!("call {name} with its value here")));
                 }
                 let len = self.length(&list);
@@ -879,6 +880,7 @@ impl<'a> Plain<'a> {
         let t = self.of(c);
         let key = key.filter(|k| !k.is("None"));
         if let (T::Int | T::Nat, None) = (t, key) {
+            self.thicken(c);
             // Equal integers cannot be told apart.
             let data = self.load_word(U64, list.p[0], Src::K(0));
             let len = self.length(list);
@@ -1099,18 +1101,17 @@ impl<'a> Plain<'a> {
             ("bool", []) => Ok(flag(false)),
             ("bytes", [x]) => {
                 let v = self.load_at(x)?;
-                if matches!(v.t, T::Bytes | T::Any) {
-                    return Ok(v);
+                match v.t {
+                    T::Int | T::Nat | T::Bool => self.blank_bytes(&v, span),
+                    _ => self.frozen(&v, span),
                 }
-                let list = self.list_of(&v, x.span)?;
-                let T::List(c) = list.t else { unreachable!() };
-                if !matches!(self.of(c), T::Int | T::Any) || v.t == T::Str {
-                    return self.wrong(x.span, "a list of int", v.t);
-                }
-                let r = self.lib("_bytes", &[list], span)?;
-                let [p, len] = r.p[..] else { return Ok(r) };
-                self.check(Bin::Ne, U64, p, Src::K(0), "R_VALUE", span);
-                Ok(Value::new(T::Bytes, &[p, len]))
+            }
+            ("bytearray", []) => Ok(self.new_array(n, "")),
+            ("bytearray", [x]) => {
+                let v = self.bytes_from(x)?;
+                let list = self.new_array(n, "");
+                self.extend(&list, &v, span)?;
+                Ok(list)
             }
             ("round", [x, digits]) => {
                 let v = self.load_at(x)?;
@@ -1369,6 +1370,10 @@ impl<'a> Plain<'a> {
                         ("write", [x]) => {
                             let v = self.expr(x)?;
                             let v = self.solo(&v, mix::STR, "R_TYPE", x.span);
+                            let v = match self.is_array(&v) {
+                                true => self.view(&v, x.span)?,
+                                false => v,
+                            };
                             if !matches!(v.t, T::Str | T::Bytes | T::Any) {
                                 return self.wrong(x.span, "str", v.t);
                             }
@@ -1745,7 +1750,16 @@ impl<'a> Plain<'a> {
                 return Ok(v);
             }
             T::Str | T::Bytes => self.text_method(&v, name, &all, &named, n)?,
-            T::List(_) => self.list_method(&v, name, &all, &named, n)?,
+            T::List(c) => {
+                let bytes = match self.array(c) {
+                    true => self.array_method(&v, name, &all)?,
+                    false => None,
+                };
+                match bytes {
+                    Some(v) => self.text_method(&v, name, &all, &named, n)?,
+                    None => self.list_method(&v, name, &all, &named, n)?,
+                }
+            }
             T::Row(_) if matches!(name, "index" | "count") => {
                 let v = self.list_of(&v, n.span)?;
                 self.list_method(&v, name, &all, &named, n)?
@@ -1967,6 +1981,7 @@ impl<'a> Plain<'a> {
                     _ => self.lib("_pad", &[s, w, fill, Self::int(62)], at)?,
                 }
             }
+            ("hex", []) if v.t == T::Bytes => self.lib("_hex", &[s], at)?,
             ("encode" | "decode", _) if (v.t == T::Str) == (name == "encode") => {
                 let code = args.first().copied().or_else(|| take(named, "encoding"));
                 let code = match code.map(|n| &n.form) {
@@ -2052,10 +2067,9 @@ impl<'a> Plain<'a> {
                     self.each(x, &mut |p, v| p.append(&list, v, x.span))?;
                 } else {
                     let v = match x.call() {
-                        Ok(("call", _)) => self.collect(x)?,
+                        Ok(("call", _)) if !self.array(c) => self.collect(x)?,
                         _ => self.load_at(x)?,
                     };
-                    let v = self.list_of(&v, x.span)?;
                     self.extend(&list, &v, at)?;
                 }
             }
@@ -2065,8 +2079,7 @@ impl<'a> Plain<'a> {
                     _ => Self::int(0),
                 };
                 let v = self.expr(x)?;
-                self.merge(c, v.t, "an element", x.span)?;
-                let v = self.coerce(&v, self.of(c), x.span);
+                let v = self.settle(c, &v, x.span)?;
                 let f = if i.p[0] == Src::K(0) {
                     "_push_front"
                 } else {
@@ -2077,8 +2090,7 @@ impl<'a> Plain<'a> {
             }
             ("extendleft", [x]) => {
                 self.each(x, &mut |p, v| {
-                    p.merge(c, v.t, "an element", x.span)?;
-                    let v = p.coerce(v, p.of(c), x.span);
+                    let v = p.settle(c, v, x.span)?;
                     p.lib("_push_front", &[list.clone(), Self::int(0), v], at)?;
                     Ok(())
                 })?;
@@ -2116,7 +2128,7 @@ impl<'a> Plain<'a> {
                 let x = self.expr(x)?;
                 return self.lib("_count_of", &[list, x], at).map(Some);
             }
-            ("sort", []) => {
+            ("sort", []) if !self.array(c) => {
                 self.sort(&list, take(named, "key"), take(named, "reverse"), n)?;
             }
             ("reverse", []) => {
@@ -2473,7 +2485,7 @@ impl<'a> Plain<'a> {
             }
             "_wipe" => {
                 let T::List(c) = v[0].t else { unreachable!() };
-                let size = Src::K(self.stride(self.of(c)).0);
+                let size = Src::K(self.stride(c));
                 let data = self.load_word(U64, a(0), Src::K(0));
                 let from = self.b.bin(Bin::Mul, U64, a(1), size);
                 let count = self.b.bin(Bin::Sub, U64, a(2), a(1));
@@ -2486,11 +2498,13 @@ impl<'a> Plain<'a> {
             "_head" => int(a(0)),
             "_size" => {
                 let T::List(c) = v[0].t else { unreachable!() };
-                let size = self.stride(self.of(c)).0;
+                let size = self.stride(c);
                 int(Src::K(size))
             }
             "_alike" => Ok(flag(match (v[0].t, v[1].t) {
-                (T::List(a), T::List(b)) => self.alike(self.of(a), self.of(b)),
+                (T::List(a), T::List(b)) => {
+                    self.thin(a) == self.thin(b) && self.alike(self.of(a), self.of(b))
+                }
                 _ => false,
             })),
             "_raw" => int(a(0)),

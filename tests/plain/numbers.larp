@@ -23,3 +23,10 @@ for sep in ["", "-"]:
         print("empty")
 x = -9223372036854775807 - 1
 print(bin(x), hex(x), oct(x), f"{x:b} {x:,}", abs(x + 1), str(x))
+print([x ** k for x in [1.05, -3.3, 0.6, 2.5e-3] for k in [3, 7, 10, 23, -1, -6, 0, 1]])
+print(1e155 ** -2, 2.0 ** -1074, 1.0000001 ** 1000000, float("inf") ** 2, (-2.0) ** 3)
+for text in "1e200 1e10 0 9".split():
+    for k in 2, 31, -1:
+        try: print(float(text) ** k)
+        except OverflowError: print("large")
+        except ZeroDivisionError: print("zero")

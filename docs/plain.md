@@ -14,7 +14,7 @@ for word, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
 
 ## What works
 
-Functions with defaults and named arguments, nested functions, recursion, `global` and `nonlocal`, all loops and comprehensions, `try` with own exception classes, f-strings and `%` formats, slices, unpacking, `bool int float str bytes list tuple dict set`, `deque`, `defaultdict`, `Counter`, `lru_cache`, and the usual functions of `sys`, `math`, `collections`, `heapq`, `functools`, `bisect` and `string`.
+Functions with defaults and named arguments, nested functions, recursion, `global` and `nonlocal`, all loops and comprehensions, `try` with own exception classes, f-strings and `%` formats, slices, unpacking, `bool int float str bytes bytearray list tuple dict set`, `deque`, `defaultdict`, `Counter`, `lru_cache`, and the usual functions of `sys`, `math`, `collections`, `heapq`, `functools`, `bisect` and `string`.
 
 ## Types
 

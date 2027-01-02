@@ -25,7 +25,8 @@ TYPES = SCALARS + ["list[int]", "list[str]", "list[list[int]]", "dict[str, int]"
                    "dict[str, list[int]]", "set[int]", "set[str]", "tuple[int, str]",
                    "list[tuple[int, str]]", "int | None", "dict[tuple[int, str], int]",
                    "num", "any", "maybe", "list[num]", "list[any]", "list[maybe]", "set[num]",
-                   "dict[num, str]", "dict[any, num]", "dict[str, any]", "tuple[num, any]"]
+                   "dict[num, str]", "dict[any, num]", "dict[str, any]", "tuple[num, any]",
+                   "bytes", "bytearray"]
 # Values whose kind is only known at run time.
 MIXED = """import math
 NUM = [0, 1, 2.0, 0.5, -3, -2.25, 7, 1e3, 1.0, 2]
@@ -100,6 +101,11 @@ class Gen:
         if ty == "int | None":
             return self.pick("None", self.small())
         n = r.randint(0, 3)
+        if ty.startswith("byte"):
+            text = repr(bytes(r.choice([0, 1, 7, 32, 65, 97, 98, 200, 255]) for _ in range(n)))
+            return text if ty == "bytes" else f"bytearray({text})"
+        if ty == "list[int]" and r.random() < 0.4:
+            return f"([{self.pick(0, 0, 1, 255, 256)}] * {n})"
         if ty.startswith("list["):
             return "[" + ", ".join(self.literal(ty[5:-1], d) for _ in range(n)) + "]"
         if ty.startswith("set["):
@@ -143,6 +149,9 @@ class Gen:
             lambda: f"round({self.literal('float')})",
             lambda: f"{e('list[str]')}.index({e('str')})",
             lambda: f"{self.pick('int', 'round', 'math.floor')}({e('num')})",
+            lambda: f"{self.pick('sum', 'len', 'max')}({e(self.pick('bytes', 'bytearray'))})",
+            lambda: f"{e(self.pick('bytes', 'bytearray'))}[{self.small()}]",
+            lambda: f"{e(self.pick('bytes', 'bytearray'))}.{self.pick('count', 'find')}({self.literal('bytes')})",
             lambda: f"{self.pick('int', 'len')}({e('any')})",
             lambda: f"{e(self.pick('list[num]', 'list[any]'))}.{self.pick('count', 'index')}({e(self.pick('num', 'any'))})",
         ])()
@@ -254,6 +263,8 @@ class Gen:
             lambda: f"({e('set[int]')} {self.pick('<=', '==', '<', '>=')} {e('set[int]')})",
             lambda: f"({e('dict[str, int]')} == {e('dict[str, int]')})",
             lambda: f"bool({e(self.pick(*TYPES))})",
+            lambda: f"({e('bytearray')} {self.pick('==', '!=', '<', '>=')} {e(self.pick('bytes', 'bytearray'))})",
+            lambda: f"({self.pick(self.literal('bytes'), '97', '0')} in {e('bytearray')})",
         ])()
 
     def x_float(self, e, d):
@@ -309,7 +320,9 @@ class Gen:
         ]
         v = self.name()
         if ty == "list[int]":
-            options += [lambda: f"list(range({self.range()}))", lambda: f"sorted({e('set[int]')})",
+            options += [lambda: f"list({e(self.pick('bytes', 'bytearray'))})", lambda: f"sorted({e('bytearray')})",
+                        lambda: f"[1 if {v} > {self.small()} else 0 for {v} in {e(ty)}]",
+                        lambda: f"list(range({self.range()}))", lambda: f"sorted({e('set[int]')})",
                         lambda: f"list({e('dict[str, int]')}.values())", lambda: f"list(map(len, {e('list[str]')}))",
                         lambda: f"sorted({e(ty)}, key=lambda {v}: (-{v} % 3, {v}))",
                         lambda: f"[{v} for {v} in {e('list[int]')} if {v} > {self.small()}]"]
@@ -329,6 +342,24 @@ class Gen:
                         lambda: f"sorted({e(ty)}, key=lambda {v}: {v}[{self.pick(0, 1, -1)}])",
                         lambda: f"list({e('dict[int, str]')}.items())"]
         return self.r.choice(options)()
+
+    def x_bytes(self, e, d):
+        return self.r.choice([
+            lambda: f"({e('bytes')} + {e(self.pick('bytes', 'bytearray'))})",
+            lambda: f"bytes({e(self.pick('bytearray', 'list[int]', 'bytes'))})",
+            lambda: f"bytes({self.r.randint(-1, 4)})",
+            lambda: f"{e('bytes')}[{self.bound()}:{self.bound()}]",
+            lambda: f"{e('str')}.encode()",
+        ])()
+
+    def x_bytearray(self, e, d):
+        return self.r.choice([
+            lambda: f"({e('bytearray')} + {e(self.pick('bytes', 'bytearray'))})",
+            lambda: f"bytearray({e(self.pick('bytearray', 'list[int]', 'bytes'))})",
+            lambda: f"bytearray({self.r.randint(-1, 9)})",
+            lambda: f"({e('bytearray')} * {self.r.randint(0, 3)})",
+            lambda: f"{e('bytearray')}[{self.bound()}:{self.bound()}{self.pick('', ':2', ':-1')}]",
+        ])()
 
     def x_dict(self, e, d, ty=None):
         key, value = PAIRS[ty]
@@ -438,7 +469,8 @@ class Gen:
         r = self.r
         e = lambda t: self.expr(t, 2)
         ty = r.choice(["list[int]", "list[str]", "dict[str, int]", "set[int]", "int", "str", "dict[str, list[int]]", "float", "list[list[int]]",
-                       "num", "num", "any", "list[num]", "list[any]", "set[num]", "dict[any, num]", "dict[str, any]"])
+                       "num", "num", "any", "list[num]", "list[any]", "set[num]", "dict[any, num]", "dict[str, any]",
+                       "bytearray", "bytearray", "bytes"])
         names = self.known(ty)
         if not names:
             return self.line("pass")
@@ -449,6 +481,18 @@ class Gen:
             return self.line(f"{n} {self.pick('+=', '-=', '*=')} {e('float')}")
         if ty == "str":
             return self.line(f"{n} += {e('str')}")
+        if ty == "bytes":
+            return self.line(f"{n} += {e('bytes')}")
+        if ty == "bytearray":
+            source = e(self.pick("bytes", "bytearray", "list[int]"))
+            text = e(self.pick("bytes", "bytearray"))
+            byte = self.pick("0", "7", "255", "256", e("int"))
+            return self.line(self.pick(
+                f"{n}[{self.small()}] = {byte}", f"{n}[{self.small()}] = {byte}", f"{n}.append({byte})",
+                f"{n}.insert({self.small()}, {byte})", f"{n}.extend({source})", f"{n} += {text}", f"{n}.pop()",
+                f"{n}.pop({self.small()})", f"{n}.reverse()", f"{n}[{self.bound()}:{self.bound()}] = {text}",
+                f"{n}[::2] = bytes(len({n}[::2]))", f"{n}[1::2] = b'\\x01' * len({n}[1::2])", f"{n}[::3] = {text}",
+                f"{n}[0] ^= 1", f"del {n}[{self.small()}]", f"{n}.remove({byte})", f"{n}.clear()"))
         if ty == "num":
             return self.line(f"{n} {self.pick('+=', '-=', '*=', '/=', '//=', '%=')} {e(self.pick('num', 'int', 'float'))}")
         if ty == "any":
@@ -466,6 +510,10 @@ class Gen:
         if ty == "dict[str, list[int]]":
             return self.line(self.pick(f"{n}.setdefault({e('str')}, []).append({e('int')})", f"{n}[{e('str')}] = {e('list[int]')}"))
         item = ty[5:-1]
+        if ty == "list[int]" and r.random() < 0.3:
+            return self.line(self.pick(
+                f"{n}[{self.small()}] = {self.pick(0, 1, 255)}", f"{n}.append(1)", f"{n}[::2] = [1] * len({n}[::2])",
+                f"{n}[{self.small()}] = {n}[{self.small()}]", f"{n}[1:3] = [0, 0]", f"{n} += [0] * 3"))
         self.line(self.pick(
             f"{n}.append({e(item)})", f"{n}.append({e(item)})", f"{n}.insert({self.small()}, {e(item)})", f"{n}.pop()",
             f"{n}.pop({self.small()})", f"{n}[{self.small()}] = {e(item)}", f"{n}.extend({e(ty)})", f"{n} += {e(ty)}",
@@ -508,7 +556,8 @@ PAIRS = {"dict[str, int]": ("str", "int"), "dict[int, str]": ("int", "str"),
          "dict[num, str]": ("num", "str"), "dict[any, num]": ("any", "num"), "dict[str, any]": ("str", "any"),
          "dict[str, list[int]]": ("str", "list[int]"), "dict[tuple[int, str], int]": ("tuple[int, str]", "int")}
 KEYS = {"int": "int", "str": "str", "bool": "bool", "float": "float", "tuple[int, str]": "tuple", "int | None": "opt",
-        "num": "num", "any": "any", "maybe": "maybe", "tuple[num, any]": "pair"}
+        "num": "num", "any": "any", "maybe": "maybe", "tuple[num, any]": "pair",
+        "bytes": "bytes", "bytearray": "bytearray"}
 for _t in TYPES:
     if _t not in KEYS:
         _kind = _t.split("[")[0]

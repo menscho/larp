@@ -10,6 +10,7 @@ use crate::syntax::{Error, Result, Span};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod bytes;
 mod calls;
 mod format;
 mod loops;
@@ -205,6 +206,10 @@ struct Plain<'a> {
     named: HashMap<(usize, usize, &'a str), Cell>,
     /// The lists that are deques.
     queues: BTreeSet<Cell>,
+    /// The lists that are bytearrays.
+    arrays: BTreeSet<Cell>,
+    /// Whether a cell of integers got one that may need more than a byte.
+    large: Vec<bool>,
     groups: HashMap<(usize, usize), u32>,
     insts: Vec<Inst<'a>>,
     functions: HashMap<(usize, &'a str), usize>,
@@ -295,6 +300,8 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         tuples: Vec::new(),
         named: HashMap::default(),
         queues: BTreeSet::default(),
+        arrays: BTreeSet::default(),
+        large: Vec::new(),
         groups: HashMap::default(),
         insts: Vec::new(),
         functions: HashMap::default(),
@@ -772,6 +779,7 @@ impl<'a> Plain<'a> {
     fn cell(&mut self, t: T) -> Cell {
         let c = self.cells.len() as Cell;
         self.cells.push((c, t));
+        self.large.push(t == T::Int);
         c
     }
     fn root(&self, mut c: Cell) -> Cell {
@@ -787,6 +795,26 @@ impl<'a> Plain<'a> {
     fn queue(&self, c: Cell) -> bool {
         let c = self.root(c);
         self.queues.iter().any(|q| self.root(*q) == c)
+    }
+    fn array(&self, c: Cell) -> bool {
+        let c = self.root(c);
+        self.arrays.iter().any(|q| self.root(*q) == c)
+    }
+    /// Whether the elements of a list take one byte each.
+    fn thin(&self, c: Cell) -> bool {
+        match self.of(c) {
+            T::Bool => true,
+            T::Int => !self.large[self.root(c) as usize] || self.array(c),
+            _ => false,
+        }
+    }
+    /// Give integers in a list all their bits.
+    fn thicken(&mut self, c: Cell) {
+        let c = self.root(c) as usize;
+        if self.cells[c].1 == T::Int && !self.large[c] {
+            self.large[c] = true;
+            self.changed = true;
+        }
     }
     /// The cell that belongs to a place in the source, inside one function.
     fn cell_at(&mut self, n: &Node<'a>, name: &'a str) -> Cell {
@@ -831,10 +859,20 @@ impl<'a> Plain<'a> {
         let t = self.cells[b as usize].1;
         self.cells[b as usize].0 = a;
         self.changed = true;
-        self.join(a, t)
+        let large = self.large[b as usize];
+        self.large[a as usize] |= large;
+        self.join_small(a, t)
     }
     /// Move a cell up so that it also holds `t`. False when nothing does.
     fn join(&mut self, c: Cell, t: T) -> bool {
+        let fits = self.join_small(c, t);
+        if t == T::Int {
+            self.thicken(c);
+        }
+        fits
+    }
+    /// The same for what fits into a byte if it is an integer.
+    fn join_small(&mut self, c: Cell, t: T) -> bool {
         let before = self.of(c);
         // A failed attempt must not leave a mark.
         if !self.agree(before, t, false, 0) {
@@ -860,7 +898,11 @@ impl<'a> Plain<'a> {
             (Any | None, _) | (_, Any | None) => true,
             (Opt(x), y) => self.agree(self.of(x), y, strict, depth + 1),
             (x, Opt(y)) => self.agree(x, self.of(y), strict, depth + 1),
-            (List(x), List(y)) | (Set(x), Set(y)) | (Row(x), Row(y)) => inner(x, y),
+            (List(x), List(y)) => {
+                let open = self.of(x) == Any || self.of(y) == Any;
+                (open || self.array(x) == self.array(y)) && inner(x, y)
+            }
+            (Set(x), Set(y)) | (Row(x), Row(y)) => inner(x, y),
             (Dict(k, v, f), Dict(l, w, g)) => {
                 (f == g || f < 3 || g < 3) && inner(k, l) && inner(v, w)
             }
@@ -966,6 +1008,28 @@ impl<'a> Plain<'a> {
         let (a, b) = (self.show(now), self.show(t));
         Err(at.err("E_TYPE", format!("{what} is {a} elsewhere and {b} here")))
     }
+    /// The elements of one list go into another one.
+    fn pour(&mut self, c: Cell, from: Cell, at: Span) -> Result<()> {
+        let t = self.of(from);
+        if !self.thin(from) {
+            return self.merge(c, t, "an element", at);
+        }
+        self.lay(c, t, at)
+    }
+    fn lay(&mut self, c: Cell, t: T, at: Span) -> Result<()> {
+        if self.join_small(c, t) {
+            return Ok(());
+        }
+        self.merge(c, t, "an element", at)
+    }
+    /// Whether a value is an integer that fits into a byte for sure.
+    fn tiny(&self, v: &Value) -> bool {
+        v.t == T::Int
+            && match v.p[0] {
+                Src::K(k) => k < 256,
+                Src::R(r) => matches!(self.b.m.regs[r as usize], Ty::Bool | Ty::U(8)),
+            }
+    }
     fn show(&self, t: T) -> String {
         self.describe(t, 0)
     }
@@ -984,6 +1048,7 @@ impl<'a> Plain<'a> {
             T::Float => "float".into(),
             T::Str => "str".into(),
             T::Bytes => "bytes".into(),
+            T::List(a) if self.array(a) => "bytearray".into(),
             T::List(a) => format!("list[{}]", c(a)),
             T::Set(a) => format!("set[{}]", c(a)),
             T::Dict(k, v, _) => format!("dict[{}, {}]", c(k), c(v)),
@@ -1096,6 +1161,7 @@ impl<'a> Plain<'a> {
         let (kind, message) = match code {
             "R_BOUNDS" => ("IndexError", "index out of range"),
             "R_ZERO" => ("ZeroDivisionError", "division by zero"),
+            "R_LARGE" => ("OverflowError", "the result is too large"),
             "R_KEY" => ("KeyError", "missing key"),
             "R_UNSET" => ("NameError", "a name is not defined"),
             "R_NONE" => ("TypeError", "the value is None"),
@@ -1850,7 +1916,7 @@ impl<'a> Plain<'a> {
         }
     }
     /// The value of a test that is known now.
-    fn fixed(&mut self, n: &Node) -> Option<bool> {
+    fn fixed(&mut self, n: &'a Node<'a>) -> Option<bool> {
         if n.is("True") || n.is("1") {
             return Some(true);
         }
@@ -1861,6 +1927,13 @@ impl<'a> Plain<'a> {
         match n.call() {
             Ok(("==", [a, b])) if a.is("__name__") => {
                 Some(matches!(&b.form, Form::Text(s) if &**s == "__main__"))
+            }
+            // Asked by the library about a list.
+            Ok(("call", [f, xs])) if f.is("_thin") && self.library_code() => {
+                let T::List(c) = self.expr(xs).ok()?.t else {
+                    return None;
+                };
+                Some(self.thin(c))
             }
             _ => None,
         }

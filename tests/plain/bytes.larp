@@ -1,0 +1,89 @@
+a = bytearray(5)
+print(a, len(a), list(a))
+a[0] = 65
+a[1] = 255
+a[-1] = 10
+print(a, a[1], sum(a), max(a))
+a[1:3] = b"hello"
+print(a)
+a.append(66)
+a.extend(b"xyz")
+a += b"!!"
+a.extend([1, 2, 3])
+print(a, bytes(a), a.hex())
+b = a[2:5]
+print(b, b == b"llo", b == a[2:5], b < b"m", b"ll" in a, 66 in a)
+print(a.count(b"x"), a.count(33), a.find(b"z"), a[:3].decode())
+c = bytearray(b"abc") * 3
+print(c, c + b"d", b"d" + c, type(c) == bytearray, isinstance(c, list))
+n = 50
+s = bytearray([1]) * (n + 1)
+s[0] = s[1] = 0
+for i in range(2, 8):
+    if s[i]:
+        s[i * i::i] = bytes(len(range(i * i, n + 1, i)))
+print([i for i in range(n + 1) if s[i]])
+t = bytearray(b"\x01") * (n + 1)
+t[4::2] = b"\x00" * len(t[4::2])
+print(list(t))
+t[0:4] = bytearray(2)
+print(len(t), sorted(c), c.pop(), c.pop(0))
+c.reverse()
+c.insert(1, 120)
+print(c, c.copy(), bytearray(), bytes(3), bytearray(i for i in range(5)))
+for x in c: print(x, end=" ")
+print()
+def f(x, d: bytearray):
+    d[0] = x
+f(7, c)
+print(c)
+try:
+    c[0] = 256
+except ValueError:
+    print("value")
+xs = [0] * 10
+xs[3] = 1
+xs[2::3] = [1] * len(xs[2::3])
+ys = xs + [5, 6]
+zs = xs + [500]
+print(xs, ys, zs, xs == [0] * 10)
+ys[0] = -1
+ys.extend([1000])
+print(ys, sorted(ys))
+g = [[0] * 4 for _ in range(3)]
+g[1][2] = 1
+h = [r[:] for r in g]
+h[0][0] = 300
+print(g, h)
+e = [1, 0, 1]
+e.sort()
+e.reverse()
+e.insert(1, 7)
+e.pop(0)
+print(e)
+w = [0] * 3
+for i in range(3): w[i] += i * 100
+print(w)
+def late(xs, v):
+    xs.append(v)
+    return len(xs)
+flags = [1] * 6
+print(late(flags, 1), late(flags, 70000), flags)
+d = {"a": [0, 0], "b": [1, 2]}
+d["a"][1] = -5
+print(d)
+m = [x % 2 for x in range(5)]
+k = [1 if x > 2 else 0 for x in range(5)]
+k[0] = 256
+print(m, k, list(b"\x00\xff"), max(k))
+k[1:3] = list(b"abc")
+k[0] -= 400
+print(k, sum(k), (0, 1) + tuple([0] * 2))
+b = bytearray(b"12 34")
+b[2:3] = b","
+print(b.decode().split(","), b[::-1], bytes(b) in {b"12,34": 1})
+def told(n):
+    print("told", n)
+    return n
+print(list(range(told(3))), sorted(range(told(5), 0, -2)), bytes([3, 2 ** 3]))
+print(bytearray(b"it's"), bytearray(b"\x00a\"'"), b"it's")

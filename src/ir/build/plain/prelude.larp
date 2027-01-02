@@ -201,17 +201,17 @@ def _store(xs, a, step, ys):
 
 # One value at every step.
 def _paint(xs, a, step, k, x):
-    if _size(xs) == 1:
+    if _thin(xs):
         p = _word(_head(xs)) + a
         while k > 0:
             _setbyte(p, _raw(x))
             p += step
             k -= 1
-        return
-    while k > 0:
-        xs[a] = x
-        a += step
-        k -= 1
+    else:
+        while k > 0:
+            xs[a] = x
+            a += step
+            k -= 1
 
 def _splice(xs, a, b, ys):
     b = max(a, b)
@@ -1073,6 +1073,12 @@ def _round(x):
     if f - 2.0 * _floor(f * 0.5) == 1.0: return f + 1.0
     return f
 
+# CPython escapes this quote here even inside the other one.
+def _quote_array(s):
+    t = _quote(s, True)
+    if _at(t, 1) == 34: return _replace(t, "'", "\\'", -1)
+    return t
+
 def _quote(s, b):
     q = 39
     if _among(39, s) and not _among(34, s): q = 34
@@ -1224,6 +1230,19 @@ def _bytes(xs):
         i += 1
     return p, n
 
+def _hex(s):
+    n = len(s)
+    p = _alloc(2 * n)
+    i = 0
+    while i < 2 * n:
+        c = _at(s, i >> 1)
+        if i & 1 == 0: c = c >> 4
+        c = (c & 15) + 48
+        if c > 57: c += 39
+        _setbyte(p + i, c)
+        i += 1
+    return _text(p, 2 * n)
+
 def _without(s, x, last):
     n = len(s)
     k = len(x)
@@ -1281,6 +1300,52 @@ def _power(x, n, m):
         n = n >> 1
     if r < 0: r = r + m
     return r
+
+# What rounding took from the product p of two floats.
+def _lost(a, b, p):
+    c = 134217729.0 * a
+    x = c - (c - a)
+    y = a - x
+    c = 134217729.0 * b
+    v = c - (c - b)
+    w = b - v
+    return ((x * v - p) + x * w + y * v) + y * w
+
+# Pairs of floats carry twice the digits, so only the end rounds.
+def _float_power(x, n, under):
+    r = 1.0
+    s = 0.0
+    a = x
+    b = 0.0
+    k = n
+    while k > 0:
+        if k & 1:
+            p = r * a
+            e = _lost(r, a, p) + (r * b + s * a)
+            r = p + e
+            s = e - (r - p)
+        k = k >> 1
+        if k > 0:
+            p = a * a
+            e = _lost(a, a, p) + 2.0 * a * b
+            a = p + e
+            b = e - (a - p)
+    # The split itself overflows for numbers near the limit.
+    if r - r != 0.0:
+        r = 1.0
+        if under: x = 1.0 / x
+        while n > 0:
+            if n & 1: r = r * x
+            x = x * x
+            n = n >> 1
+        return r
+    if not under: return r
+    q = 1.0 / r
+    p = q * r
+    e = (1.0 - p) - _lost(q, r, p) - q * s
+    p = q + q * e
+    if p - p != 0.0: return q
+    return p
 
 def _gcd(a, b):
     while b != 0:

@@ -87,6 +87,13 @@ impl<'a> Plain<'a> {
                 let quoted = Value::new(T::Str, &v.p);
                 self.lib("_quote", &[quoted, calls::flag(v.t == T::Bytes)], at)
             }
+            T::List(c) if self.array(c) => {
+                let v = self.view(v, at)?;
+                let text = Value::new(T::Str, &v.p);
+                let text = self.lib("_quote_array", &[text], at)?;
+                let (a, b) = (b"bytearray(".to_vec(), b")".to_vec());
+                self.glue(vec![Piece::Text(a), Piece::Value(text), Piece::Text(b)], at)
+            }
             T::List(c) => {
                 let (a, b) = match self.queue(c) {
                     true => ("deque([", "])"),

@@ -76,6 +76,16 @@ impl<'a> Plain<'a> {
             _ => Err(n.span.err("E_ARGS", "range takes one to three numbers")),
         }
     }
+    fn ranged(&mut self, [from, end, by]: [Src; 3]) -> Iter<'a> {
+        let left = if matches!(by, Src::K(1 | u64::MAX)) {
+            None
+        } else {
+            let n = self.count_of(from, end, by);
+            Some(self.start(n))
+        };
+        let i = self.start(from);
+        Iter::Range { i, end, by, left }
+    }
     /// How many values a range has.
     pub fn count_of(&mut self, from: Src, end: Src, by: Src) -> Src {
         let d = self.b.reg(U64);
@@ -131,15 +141,8 @@ impl<'a> Plain<'a> {
             if let Some(name) = self.path(f) {
                 match (name.as_str(), args) {
                     ("range", _) => {
-                        let [from, end, by] = self.range_of(args, n)?;
-                        let left = if matches!(by, Src::K(1 | u64::MAX)) {
-                            None
-                        } else {
-                            let n = self.count_of(from, end, by);
-                            Some(self.start(n))
-                        };
-                        let i = self.start(from);
-                        return Ok(Iter::Range { i, end, by, left });
+                        let all = self.range_of(args, n)?;
+                        return Ok(self.ranged(all));
                     }
                     ("enumerate", [x, rest @ ..]) => {
                         let it = Box::new(self.open(x)?);
@@ -546,10 +549,18 @@ impl<'a> Plain<'a> {
                 f(p, &v)
             });
         }
-        let mut it = self.open(source)?;
+        let it = self.open(source)?;
+        self.drain(it, source.span, f)
+    }
+    fn drain(
+        &mut self,
+        mut it: Iter<'a>,
+        at: Span,
+        f: &mut dyn FnMut(&mut Self, &Value) -> Result<()>,
+    ) -> Result<()> {
         let (head, stop) = (self.b.label(), self.b.label());
         self.b.mark(head);
-        let v = self.step(&mut it, stop, source.span)?;
+        let v = self.step(&mut it, stop, at)?;
         let before = self.known.clone();
         f(self, &v)?;
         self.known = before;
@@ -567,7 +578,7 @@ impl<'a> Plain<'a> {
         if n.atom().is_ok() {
             let v = self.load_at(n)?;
             if let T::List(from) = v.t {
-                self.merge(c, self.of(from), "an element", n.span)?;
+                self.pour(c, from, n.span)?;
                 let list = self.empty(T::List(c), 0);
                 self.lib("_extend", &[list.clone(), v], n.span)?;
                 return Ok(list);
@@ -575,10 +586,13 @@ impl<'a> Plain<'a> {
         }
         let list = self.empty(T::List(c), 0);
         if self.is_range(n) {
-            let [from, end, by] = self.range_of(&n.call()?.1[1..], n)?;
+            let all = self.range_of(&n.call()?.1[1..], n)?;
             self.merge(c, T::Int, "an element", n.span)?;
-            let n = self.count_of(from, end, by);
-            self.reserve(&list, n)?;
+            let room = self.count_of(all[0], all[1], all[2]);
+            self.reserve(&list, room)?;
+            let it = self.ranged(all);
+            self.drain(it, n.span, &mut |p, v| p.append(&list, v, n.span))?;
+            return Ok(list);
         }
         self.each(n, &mut |p, v| p.append(&list, v, n.span))?;
         Ok(list)

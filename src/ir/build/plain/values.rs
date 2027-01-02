@@ -110,13 +110,31 @@ impl<'a> Plain<'a> {
                 }
                 p
             }
-            _ => v.p.clone(),
+            (a, b) => {
+                // A step before must have joined the types. Zero is blank for all.
+                if !self.same_shape(a, b) && v.p.iter().any(|p| *p != Src::K(0)) {
+                    let text = format!("{} and {} have no common type", self.show(a), self.show(b));
+                    self.errors.push(at.err("E_TYPE", text));
+                }
+                v.p.clone()
+            }
         };
         let n = self.parts(to).len();
         if p.len() != n {
             return self.zero(to);
         }
         Value { t: to, p }
+    }
+    fn same_shape(&self, a: T, b: T) -> bool {
+        let same = |a, b| self.root(a) == self.root(b);
+        match (a, b) {
+            (T::Bool, T::Int) => true,
+            (T::List(a), T::List(b)) | (T::Set(a), T::Set(b)) | (T::Row(a), T::Row(b)) => {
+                same(a, b)
+            }
+            (T::Dict(a, b, _), T::Dict(c, d, _)) => same(a, c) && same(b, d),
+            _ => false,
+        }
     }
     fn as_row(&mut self, v: &Value, c: Cell, at: Span) -> Value {
         let list = self.empty(T::List(c), v.p.len() as u64);
@@ -771,6 +789,9 @@ impl<'a> Plain<'a> {
     /// -1, 0 or 1 for values of a type that has an order.
     pub fn order(&mut self, a: &Value, b: &Value, at: Span) -> Result<Src> {
         let (a, b) = (self.unwrap(a, at), self.unwrap(b, at));
+        if let Some([a, b]) = self.both_bytes(&a, &b, at)? {
+            return self.order(&a, &b, at);
+        }
         Ok(match (a.t, b.t) {
             (T::Any, _) | (_, T::Any) => Src::K(0),
             (T::Mix(_), _) | (_, T::Mix(_)) => {
@@ -828,6 +849,9 @@ impl<'a> Plain<'a> {
     }
     pub fn equal(&mut self, a: &Value, b: &Value, at: Span) -> Result<Test> {
         use T::*;
+        if let Some([a, b]) = self.both_bytes(a, b, at)? {
+            return self.equal(&a, &b, at);
+        }
         let zero = Src::K(0);
         Ok(match (a.t, b.t) {
             (Any, _) | (_, Any) => Self::never(),
@@ -1088,6 +1112,11 @@ impl<'a> Plain<'a> {
             T::List(_) | T::Set(_) | T::Dict(..) => {
                 self.wrong(at, "a key that cannot change, use tuple(...)", t)
             }
+            T::Row(c) | T::Opt(c) => self.hashable(self.of(c), at),
+            T::Tuple(_) => self
+                .elements(t)
+                .into_iter()
+                .try_for_each(|t| self.hashable(t, at)),
             _ => Ok(()),
         }
     }
@@ -1160,6 +1189,11 @@ impl<'a> Plain<'a> {
         }
         let c = self.load_at(n)?;
         let c = self.solo(&c, mix::STR | mix::BYTES, "R_TYPE", at);
+        let c = if self.is_array(&c) && v.t == T::Bytes {
+            self.view(&c, at)?
+        } else {
+            c
+        };
         let (T::List(k) | T::Set(k) | T::Dict(k, ..)) = c.t else {
             if let (T::Str, T::Str) | (T::Bytes, T::Bytes) = (v.t, c.t) {
                 let end = Value::new(T::Int, &[c.p[1]]);
@@ -1286,13 +1320,23 @@ impl<'a> Plain<'a> {
                 let t = if op == "/" { Float } else { t };
                 return Ok(if t == Any { self.any() } else { self.zero(t) });
             }
+            ("+", List(_), _) | ("+", _, List(_)) if self.bytes_pair(a, b) => {
+                let v = self.view(b, at)?;
+                if a.t == Bytes {
+                    return self.lib("_concat", &[a.clone(), v], at);
+                }
+                let r = self.new_array(n, "sum");
+                self.extend(&r, a, at)?;
+                self.extend(&r, &v, at)?;
+                return Ok(r);
+            }
             ("+", Str, Str) | ("+", Bytes, Bytes) => {
                 return self.lib("_concat", &[a.clone(), b.clone()], at);
             }
             ("+", List(x), List(y)) => {
                 let c = self.cell_at(n, "sum");
-                self.merge(c, self.of(x), "an element", at)?;
-                self.merge(c, self.of(y), "an element", at)?;
+                self.pour(c, x, at)?;
+                self.pour(c, y, at)?;
                 let r = self.empty(List(c), 0);
                 self.lib("_extend", &[r.clone(), a.clone()], at)?;
                 self.lib("_extend", &[r.clone(), b.clone()], at)?;
@@ -1676,49 +1720,71 @@ impl<'a> Plain<'a> {
         }
         let t = if a.t == T::Bool { T::Int } else { a.t };
         let (x, y) = (Value::new(t, &a.p), self.as_int(b, at)?.p[0]);
-        let times = |p: &mut Self, x: Src, y: Src| match t {
-            T::Float => p.b.bin(Bin::Mul, F64, x, y),
-            T::Nat => p.exactly(Bin::Mul, U64, x, y, at),
-            _ => p.exactly(Bin::Mul, I64, x, y, at),
+        let ty = match t {
+            T::Float => F64,
+            T::Nat => U64,
+            _ => I64,
         };
         if y == Src::K(2) {
-            let r = times(self, x.p[0], x.p[0]);
+            let r = match t {
+                T::Float => self.b.bin(Bin::Mul, F64, x.p[0], x.p[0]),
+                _ => self.exactly(Bin::Mul, ty, x.p[0], x.p[0], at),
+            };
+            if t == T::Float {
+                self.still_finite(x.p[0], r, at);
+            }
             return Ok(Value::new(t, &[r]));
         }
-        if t != T::Float {
-            self.limit(Bin::Ge, I64, y, Src::K(0), "R_POWER", at);
+        if t == T::Float {
+            return self.float_power(x.p[0], y, at);
         }
+        self.limit(Bin::Ge, I64, y, Src::K(0), "R_POWER", at);
         let regs = self.fresh(t);
         let (r, base) = (regs[0], self.fresh(t)[0]);
         let k = self.b.reg(I64);
         let (head, skip, end) = (self.b.label(), self.b.label(), self.b.label());
-        let one = if t == T::Float { 1f64.to_bits() } else { 1 };
-        self.b.set(r, Src::K(one));
+        self.b.set(r, Src::K(1));
         self.b.set(base, x.p[0]);
-        let up = self.magnitude(y);
-        self.b.set(k, up);
-        self.b.branch(Bin::Eq, I64, Src::R(k), Src::K(0), true, end);
+        self.b.set(k, y);
+        self.b.branch(Bin::Eq, I64, y, Src::K(0), true, end);
         self.b.mark(head);
         let odd = self.b.bin(Bin::And, I64, Src::R(k), Src::K(1));
         self.b.branch(Bin::Eq, I64, odd, Src::K(0), true, skip);
-        let v = times(self, Src::R(r), Src::R(base));
+        let v = self.exactly(Bin::Mul, ty, Src::R(r), Src::R(base), at);
         self.b.set(r, v);
         self.b.mark(skip);
         let half = self.b.bin(Bin::Shr, I64, Src::R(k), Src::K(1));
         self.b.set(k, half);
         self.b.branch(Bin::Eq, I64, half, Src::K(0), true, end);
-        let v = times(self, Src::R(base), Src::R(base));
+        let v = self.exactly(Bin::Mul, ty, Src::R(base), Src::R(base), at);
         self.b.set(base, v);
         self.b.jump(head);
         self.b.mark(end);
-        if t == T::Float && !matches!(y, Src::K(k) if k as i64 >= 0) {
-            let fine = self.b.label();
-            self.b.branch(Bin::Ge, I64, y, Src::K(0), true, fine);
-            let v = self.b.bin(Bin::Div, F64, Src::K(one), Src::R(r));
-            self.b.set(r, v);
-            self.b.mark(fine);
-        }
         Ok(Value::new(t, &[Src::R(r)]))
+    }
+    fn float_power(&mut self, x: Src, y: Src, at: Span) -> Result<Value> {
+        let negative = self.b.bin(Bin::Lt, I64, y, Src::K(0));
+        let zero = self.b.bin(Bin::Eq, F64, x, Src::K(0));
+        let pole = self.b.bin(Bin::And, Ty::Bool, negative, zero);
+        self.check(Bin::Eq, Ty::Bool, pole, Src::K(0), "R_ZERO", at);
+        let args = [
+            Value::new(T::Float, &[x]),
+            Value::new(T::Int, &[self.magnitude(y)]),
+            Value::new(T::Bool, &[negative]),
+        ];
+        let r = self.lib("_float_power", &args, at)?;
+        self.still_finite(x, r.p[0], at);
+        Ok(r)
+    }
+    /// A finite number must not become infinite.
+    fn still_finite(&mut self, x: Src, r: Src, at: Span) {
+        let sub = Bin::Sub;
+        let a = self.b.bin(sub, F64, x, x);
+        let b = self.b.bin(sub, F64, r, r);
+        let fine = self.b.bin(Bin::Eq, F64, b, Src::K(0));
+        let before = self.b.bin(Bin::Ne, F64, a, Src::K(0));
+        let fine = self.b.bin(Bin::Or, Ty::Bool, fine, before);
+        self.check(Bin::Ne, Ty::Bool, fine, Src::K(0), "R_LARGE", at);
     }
     pub fn magnitude(&mut self, v: Src) -> Src {
         if let Src::K(k) = v {
@@ -1747,12 +1813,12 @@ impl<'a> Plain<'a> {
     }
 
     // Containers.
-    /// Bytes of one element, and whether it is a single byte.
-    pub fn stride(&mut self, t: T) -> (u64, bool) {
-        if t == T::Bool {
-            return (1, true);
+    /// Bytes of one element of a list.
+    pub fn stride(&self, c: Cell) -> u64 {
+        if self.thin(c) {
+            return 1;
         }
-        (8 * self.parts(t).len() as u64, false)
+        8 * self.parts(self.of(c)).len() as u64
     }
     pub fn empty(&mut self, t: T, room: u64) -> Value {
         let zero = Src::K(0);
@@ -1760,7 +1826,7 @@ impl<'a> Plain<'a> {
         let v = Value::new(t, &[head]);
         match t {
             T::List(c) => {
-                let (size, _) = self.stride(self.of(c));
+                let size = self.stride(c);
                 let data = if room * size > 0 {
                     self.alloc(Src::K(room * size))
                 } else {
@@ -1834,12 +1900,10 @@ impl<'a> Plain<'a> {
         let t = self.of(c);
         let data = self.load_word(U64, list.p[0], Src::K(0));
         let types = self.parts(t);
-        if t == T::Bool {
-            let d = self.b.reg(Ty::Bool);
-            let base = data;
-            let ty = Ty::Bool;
-            self.b.ops.push(Op::Load { ty, d, base, i });
-            return Value::new(t, &[Src::R(d)]);
+        if self.thin(c) {
+            let ty = if t == T::Bool { Ty::Bool } else { BYTE };
+            let v = self.b.load(ty, data, i);
+            return Value::new(t, &[v]);
         }
         let first = self.b.bin(Bin::Mul, U64, i, Src::K(types.len() as u64));
         let mut p = Vec::new();
@@ -1851,25 +1915,44 @@ impl<'a> Plain<'a> {
     }
     pub fn set_element(&mut self, list: &Value, i: Src, v: &Value, at: Span) -> Result<()> {
         let T::List(c) = list.t else { return Ok(()) };
-        self.merge(c, v.t, "an element", at)?;
-        let t = self.of(c);
-        let v = self.coerce(v, t, at);
+        let v = self.settle(c, v, at)?;
+        self.place(list, c, i, &v);
+        Ok(())
+    }
+    /// Store a value that fits.
+    fn place(&mut self, list: &Value, c: Cell, i: Src, v: &Value) {
         let data = self.load_word(U64, list.p[0], Src::K(0));
-        if t == T::Bool {
-            self.b.store(Ty::Bool, data, i, v.p[0]);
-            return Ok(());
+        if self.thin(c) {
+            let ty = if v.t == T::Bool { Ty::Bool } else { BYTE };
+            self.b.store(ty, data, i, v.p[0]);
+            return;
         }
         let first = self.b.bin(Bin::Mul, U64, i, Src::K(v.p.len() as u64));
         for (k, s) in v.p.iter().enumerate() {
             let at = self.b.bin(Bin::Add, U64, first, Src::K(k as u64));
             self.b.store(U64, data, at, *s);
         }
-        Ok(())
+    }
+    /// A value as the element of a list, which learns its type.
+    pub fn settle(&mut self, c: Cell, v: &Value, at: Span) -> Result<Value> {
+        if self.array(c) {
+            let v = self.as_int(v, at)?;
+            if !self.tiny(&v) && !self.library_code() {
+                self.check(Bin::Le, U64, v.p[0], Src::K(255), "R_VALUE", at);
+            }
+            return Ok(v);
+        }
+        if self.tiny(v) {
+            self.lay(c, v.t, at)?;
+        } else {
+            self.merge(c, v.t, "an element", at)?;
+        }
+        Ok(self.coerce(v, self.of(c), at))
     }
     /// Make room for `n` elements in all.
     pub fn reserve(&mut self, list: &Value, n: Src) -> Result<()> {
         let T::List(c) = list.t else { return Ok(()) };
-        let size = self.stride(self.of(c)).0;
+        let size = self.stride(c);
         let cap = self.load_word(U64, list.p[0], Src::K(2));
         let fine = self.b.label();
         self.b.branch(Bin::Le, I64, n, cap, true, fine);
@@ -1880,12 +1963,13 @@ impl<'a> Plain<'a> {
     }
     pub fn append(&mut self, list: &Value, v: &Value, at: Span) -> Result<()> {
         let T::List(c) = list.t else { return Ok(()) };
-        self.merge(c, v.t, "an element", at)?;
+        let v = &self.settle(c, v, at)?;
         let n = self.length(list);
         let more = self.b.bin(Bin::Add, U64, n, Src::K(1));
         self.reserve(list, more)?;
         self.store_word(list.p[0], 1, more);
-        self.set_element(list, n, v, at)
+        self.place(list, c, n, v);
+        Ok(())
     }
     /// Put a value into a list or a set.
     pub fn add(&mut self, c: &Value, v: &Value, at: Span) -> Result<()> {
@@ -2145,8 +2229,7 @@ impl<'a> Plain<'a> {
     fn grow(&mut self, op: &str, old: &Value, v: &Value, at: Span) -> Result<bool> {
         match (op, old.t) {
             ("+", T::List(_)) => {
-                let list = self.list_of(v, at)?;
-                self.extend(old, &list, at)?;
+                self.extend(old, v, at)?;
             }
             ("|", T::Set(k)) if matches!(v.t, T::Set(_)) => {
                 let T::Set(k2) = v.t else { unreachable!() };
@@ -2158,11 +2241,9 @@ impl<'a> Plain<'a> {
         Ok(true)
     }
     pub fn extend(&mut self, list: &Value, more: &Value, at: Span) -> Result<()> {
-        let (T::List(a), T::List(b)) = (list.t, more.t) else {
-            return Ok(());
-        };
-        self.merge(a, self.of(b), "an element", at)?;
-        self.lib("_extend", &[list.clone(), more.clone()], at)?;
+        let T::List(c) = list.t else { return Ok(()) };
+        let more = self.supply(c, more, at)?;
+        self.lib("_extend", &[list.clone(), more], at)?;
         Ok(())
     }
 
@@ -2302,18 +2383,40 @@ impl<'a> Plain<'a> {
         let Ok(("slice", [c, from, to, step])) = target.call() else {
             return Ok(false);
         };
-        let Ok(("*", [list, count])) = value.call() else {
-            return Ok(false);
-        };
-        let Ok(("list", [x])) = list.call() else {
-            return Ok(false);
-        };
-        if step.is("_") || step.is("1") || matches!(x.call(), Ok(("*", [_]))) {
+        if step.is("_") || step.is("1") {
             return Ok(false);
         }
-        let x = self.expr(x)?;
-        let x = self.keep(&x);
-        let m = self.load_at(count)?;
+        let (x, m, count) = match value.call() {
+            Ok(("*", [list, count])) => {
+                let x = match list.call() {
+                    Ok(("list", [x])) if !matches!(x.call(), Ok(("*", [_]))) => {
+                        let x = self.expr(x)?;
+                        self.keep(&x)
+                    }
+                    Ok(("bytes", [text])) => match &text.form {
+                        Form::Text(s) if s.chars().count() == 1 => {
+                            Self::int(s.chars().next().map_or(0, |c| i64::from(u32::from(c))))
+                        }
+                        _ => return Ok(false),
+                    },
+                    _ => return Ok(false),
+                };
+                (x, self.load_at(count)?, count)
+            }
+            // So many zeros, unless it is a copy of other bytes.
+            Ok(("call", [f, count]))
+                if (f.is("bytes") || f.is("bytearray")) && self.callee(f.atom()?).is_none() =>
+            {
+                let m = self.load_at(count)?;
+                if !matches!(m.t, T::Int | T::Nat | T::Bool) {
+                    let v = self.view(&m, count.span)?;
+                    self.set_slice(c, from, to, Some(step), &v, target.span)?;
+                    return Ok(true);
+                }
+                (Self::int(0), m, count)
+            }
+            _ => return Ok(false),
+        };
         let m = self.as_int(&m, count.span)?.p[0];
         let m = self.b.bin(Bin::Max, I64, m, Src::K(0));
         let at = target.span;
@@ -2325,8 +2428,7 @@ impl<'a> Plain<'a> {
                 self.wrong(at, "a list", c.t)
             };
         };
-        self.merge(cell, x.t, "an element", at)?;
-        let x = self.coerce(&x, self.of(cell), at);
+        let x = self.settle(cell, &x, at)?;
         let len = self.length(&c);
         let [a, by, n] = self.steps(len, from, to, step)?;
         self.check(Bin::Eq, U64, n.p[0], m, "R_VALUE", at);
@@ -2350,10 +2452,7 @@ impl<'a> Plain<'a> {
                 self.wrong(at, "a list", c.t)
             };
         };
-        let v = self.list_of(v, at)?;
-        if let T::List(from) = v.t {
-            self.merge(cell, self.of(from), "an element", at)?;
-        }
+        let v = self.supply(cell, v, at)?;
         let len = self.length(&c);
         if let Some(step) = step.filter(|s| !s.is("_") && !s.is("1")) {
             let [a, by, n] = self.steps(len, from, to, step)?;
@@ -2378,7 +2477,9 @@ impl<'a> Plain<'a> {
             let want = self.annotation(t);
             same |= t.is("tuple") && matches!(v.t, T::Tuple(_) | T::Row(_));
             same |= match (want, v.t) {
-                (T::List(a), T::List(b)) => self.queue(a) == self.queue(b),
+                (T::List(a), T::List(b)) => {
+                    self.queue(a) == self.queue(b) && self.array(a) == self.array(b)
+                }
                 (a, b) => std::mem::discriminant(&a) == std::mem::discriminant(&b),
             };
             kinds |= self.mask(want);
@@ -2408,7 +2509,8 @@ impl<'a> Plain<'a> {
                     self.queues.insert(c);
                     T::List(c)
                 }
-                "list" | "List" | "bytearray" => T::List(self.cell_at(n, "")),
+                "list" | "List" => T::List(self.cell_at(n, "")),
+                "bytearray" => self.array_type(n, ""),
                 "set" | "Set" => T::Set(self.cell_at(n, "")),
                 "dict" | "Dict" | "defaultdict" | "Counter" => {
                     let kind = u8::from(s == "defaultdict") + 2 * u8::from(s == "Counter");
@@ -2455,7 +2557,7 @@ impl<'a> Plain<'a> {
                 };
                 for (c, n) in cells.into_iter().zip(items) {
                     let t = self.annotation(n);
-                    self.join(c, t);
+                    self.join_small(c, t);
                 }
                 t
             }
