@@ -225,7 +225,7 @@ pub(super) fn join(ops: &mut [Op], names: usize, local: impl Fn(Reg) -> usize) -
 }
 pub(super) fn displacement(add: &Op, access: &mut Op, single: impl Fn(Reg) -> bool) -> Option<i32> {
     let Op::Bin {
-        op: Bin::Add,
+        op: op @ (Bin::Add | Bin::Sub),
         ty: Ty::U(64) | Ty::I(64),
         d,
         a: Src::R(x),
@@ -240,7 +240,12 @@ pub(super) fn displacement(add: &Op, access: &mut Op, single: impl Fn(Reg) -> bo
     if *i != Src::R(d) || !single(d) {
         return None;
     }
-    let offset = i32::try_from(k.wrapping_mul(size(*ty)) as i64).ok()?;
+    let delta = if op == Bin::Add {
+        k
+    } else {
+        0u64.wrapping_sub(k)
+    };
+    let offset = i32::try_from(delta.wrapping_mul(size(*ty)) as i64).ok()?;
     *i = Src::R(x);
     Some(offset)
 }
@@ -363,6 +368,7 @@ impl Host {
             Host::Find8 => "host_find8",
             Host::Sum8 => "host_sum8",
             Host::Zero => "host_zero",
+            Host::Release => "host_release",
             Host::Copy => "host_copy",
             Host::Equal => "host_equal",
             Host::Less => "host_less",
@@ -1200,4 +1206,62 @@ pub(super) fn object<'a>(
         });
     }
     object
+}
+
+/// Collect the SIMD, sort and parallel kernels that the native generator selects.
+pub(crate) fn fast_paths(m: &Module) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut local = vec![u32::MAX; m.regs.len()];
+    let threaded = m
+        .funcs
+        .iter()
+        .flat_map(|f| &f.ops)
+        .any(|op| callback(op).is_some());
+    for f in &m.funcs {
+        let mut names = Vec::new();
+        for &r in &f.params {
+            local[r as usize] = names.len() as u32;
+            names.push(r);
+        }
+        let mut ops = f.ops.clone();
+        for op in &ops {
+            let mut add = |r: Reg| {
+                if local[r as usize] == u32::MAX {
+                    local[r as usize] = names.len() as u32;
+                    names.push(r);
+                }
+            };
+            reads(op, &mut add);
+            writes(op, &mut add);
+        }
+        vector::rewrite(
+            &mut ops,
+            names.len(),
+            |r| local[r as usize] as usize,
+            threaded,
+        );
+        for op in &ops {
+            if let Op::Host { h, .. } = *op
+                && matches!(
+                    h,
+                    Host::Vector(_)
+                        | Host::Count8
+                        | Host::Find8
+                        | Host::Sum8
+                        | Host::Sort(_)
+                        | Host::Parts(_)
+                )
+            {
+                let name = h.abi(false).0;
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+        for r in names {
+            local[r as usize] = u32::MAX;
+        }
+    }
+    found.sort_unstable();
+    found
 }

@@ -205,6 +205,12 @@ impl<'a> Machine<'a> {
     /// Call one function with values for its parameters. Functions clear
     /// their own buffers, so calls do not influence each other.
     pub fn call(&mut self, f: u32, args: &[u64], fuel: u64) -> (End, u64) {
+        // A preceding probe may have trapped before its objects were released.
+        // No handle can cross the boundary between two probes.
+        if self.m.heap_state != 0 {
+            let start = self.m.data.len() + 8;
+            self.memory.fixed[start..][..self.m.heap_state as usize].fill(0);
+        }
         // The count of active calls, if there is one, starts at zero.
         let args = args.iter().copied().chain([0]);
         for (p, v) in self.m.funcs[f as usize].params.iter().zip(args) {
@@ -498,7 +504,7 @@ impl<'a> Machine<'a> {
                 let bytes = self.memory.bytes(a[0], a[1] as usize);
                 r[0] = bytes.iter().map(|b| u64::from(*b)).sum();
             }
-            Host::Zero => {
+            Host::Zero | Host::Release => {
                 work = a[1] / 16;
                 self.memory.space(a[0], a[1] as usize).fill(0);
             }
@@ -769,4 +775,25 @@ fn registers(f: &Func) -> Vec<Reg> {
     all.sort_unstable();
     all.dedup();
     all
+}
+
+#[test]
+fn object_probes_start_empty_even_after_traps() {
+    use crate::program::{Goal, compile};
+    let nodes = crate::syntax::parse(
+        "(struct C (n u64))
+         (fn f ((n u64)) u64 (var c (shared (new C n))) (assert (!= n 0))
+           (set c (shared (unbox c))) (field c n))",
+    )
+    .unwrap();
+    let p = compile(&nodes, Goal::Probe, None, None).unwrap();
+    let m = p.module.unwrap().ok().unwrap();
+    assert_ne!(m.heap_state, 0);
+    let mut vm = Machine::new(&m, &[], &[], &Limits::default()).unwrap();
+    for _ in 0..10 {
+        vm.call(0, &[0], 1000);
+        assert_eq!(vm.results().unwrap_err(), "R_ASSERT");
+    }
+    vm.call(0, &[42], 1000);
+    assert_eq!(vm.results().unwrap(), [42]);
 }

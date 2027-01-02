@@ -1,6 +1,6 @@
 # Larp 0.5.0 measurements
 
-These are local results for 24 paired rounds in two runs of 12 on one Windows x64 machine. The baseline was extracted from the archived 0.4.0 CLI. Both versions ran identical programs on the same logical processor within each round, rotating through processors 0, 2, 4, 6, 8 and 10 and alternating order. A warmup pair precedes each case. Each program ran as a fresh process with redirected input and a captured output pipe. Every output was checked. Timings include process startup. See the [first run](windows-verify-0.5.json), [repeat](windows-repeat-0.5.json), [compiler profiles](windows-profiles-0.5.json) and [harness](release05.py).
+These are local results for 24 paired rounds in two runs of 12 on one Windows x64 machine. The baseline was extracted from the archived 0.4.0 CLI. Both versions ran identical programs on the same logical processor within each round, rotating through processors 0, 2, 4, 6, 8 and 10 and alternating order. A warmup pair precedes each case. Each program ran as a fresh process with redirected input and a captured output pipe. Every output was checked. Timings include process startup. See the [first run](windows-verify-0.5.json), [repeat](windows-repeat-0.5.json), [compiler profiles](windows-profiles-0.5.json) and [harness](https://github.com/menscho/larp/blob/83e63183f85c59440118d033c2d72bf782af8072/bench/release05.py).
 
 ## Observed medians
 
@@ -45,6 +45,8 @@ The digest index finished at 1,024 bytes. No object files or compiler work direc
 The compact compiler saves 119 KiB and used about 25% more cycles in this separate paired profile trial before the final branch-type fix. Both exceed the proposed 600 KiB goal. The direct hello program remains 1,536 bytes. The counter remains 3,584 bytes. Advanced desktop examples load additional OS services. Dashboard measured 9,216 bytes and Studio 11,776 bytes in speed mode. Opening hidden windows used roughly 10 to 12 MiB of working set. A 500 ms idle sample can miss timer activity entirely.
 
 ## Reproduction and verification
+
+These commands describe the 0.5 build. The comparison script is preserved in Git at `83e6318`. Use the original release compilers for a historical comparison.
 
 ```powershell
 cargo test --release --locked

@@ -1,7 +1,7 @@
 //! Check names, types, effects and limits of one function. `ir/build.rs`
 //! relies on every rule here and repeats none of them.
 use crate::ir;
-use crate::memory::HashMap;
+use crate::memory::{HashMap, HashSet};
 use crate::records::{Records, Shape};
 use crate::syntax::{Form, Node, Result, Span};
 use crate::types::*;
@@ -43,7 +43,7 @@ enum Local {
     Scalar(Ty, bool),
     Buf(Buffer),
     List(Origin, Ty),
-    Dict(Origin),
+    Dict(Origin, Option<Ty>),
 }
 
 enum Input {
@@ -61,6 +61,10 @@ pub struct Body {
     pub buffers: u64,
     /// Bytes for one activation if the function can call itself.
     pub activation: u64,
+    /// Upper bound for simultaneously held object blocks in one invocation.
+    pub heap: u64,
+    /// Direct local allocations that cannot escape, by position and type.
+    pub sites: Vec<(u32, Ty)>,
     /// The most bytes in each list, if it has a limit, and growing dicts.
     pub lists: Vec<Option<u64>>,
     pub tables: u64,
@@ -104,6 +108,7 @@ struct Check<'a> {
     loops: usize,
     input: Input,
     window: Option<ui::Window<'a>>,
+    reassigned: HashSet<Ty>,
     body: Body,
 }
 
@@ -115,10 +120,14 @@ pub fn check(
     instances: &Instances,
 ) -> Result<Body> {
     let f = &functions[index];
-    if f.native.is_some() {
+    if let Some(native) = &f.native {
         return Ok(Body {
             effects: f.allow.unwrap_or(0),
-            uses: SYSTEM,
+            uses: if f.module.is_some() && native.library == "linux" {
+                0
+            } else {
+                SYSTEM
+            },
             ..Body::default()
         });
     }
@@ -132,6 +141,7 @@ pub fn check(
         loops: 0,
         input: Input::Free,
         window: None,
+        reassigned: HashSet::default(),
         body: Body::default(),
     };
     for (i, p) in f.params.iter().enumerate() {
@@ -139,7 +149,8 @@ pub fn check(
         let local = match p.mode {
             Mode::Value => Local::Scalar(p.ty, false),
             Mode::List => Local::List(root, p.ty),
-            Mode::Dict => Local::Dict(root),
+            Mode::Dict => Local::Dict(root, None),
+            Mode::Map => Local::Dict(root, Some(p.ty)),
             mode => Local::Buf(Buffer {
                 root,
                 known: None,
@@ -152,12 +163,38 @@ pub fn check(
     let expected = if f.script { Ty::Unit } else { f.ret };
     let found = c.sequence(&f.body, Some(expected))?;
     found.expect(expected, f.body.last().unwrap().span)?;
+    // Handles cannot be stored inside another type. Only a return or a
+    // reassignment of the same handle type can keep a local alive.
+    c.body
+        .sites
+        .retain(|&(_, ty)| ty != f.ret && !c.reassigned.contains(&ty));
     Ok(c.body)
 }
 
 impl<'a> Check<'a> {
     fn lookup(&self, name: &str) -> Option<Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name)).copied()
+    }
+    fn handle(&self, n: &Node) -> Option<Ty> {
+        match self.lookup(n.atom().ok()?)? {
+            Local::Scalar(t, _) if t.object().is_some() => Some(t),
+            _ => None,
+        }
+    }
+    fn local_box(&self, n: &Node) -> Option<Ty> {
+        let t @ Ty::Box(_) = self.handle(n)? else {
+            return None;
+        };
+        let f = &self.functions[self.index];
+        (!f.params.iter().any(|p| n.is(p.name))).then_some(t)
+    }
+    fn hold(&mut self, ty: Ty) {
+        if ty.object().is_some() {
+            self.body.heap += self.records.block(ty);
+        }
+    }
+    fn allocated(&self, n: &Node) -> bool {
+        n.call().is_ok_and(|(op, _)| op == "shared" || self.own(op))
     }
     fn bind(&mut self, node: &'a Node<'a>, local: Local) -> Result<()> {
         let name = node.name()?;
@@ -192,7 +229,7 @@ impl<'a> Check<'a> {
     }
 
     // Only named storage can be borrowed. No operation can return an alias.
-    fn declaration(&mut self, node: &'a Node<'a>) -> Result<bool> {
+    fn declaration(&mut self, node: &'a Node<'a>, quiet: bool) -> Result<bool> {
         let (op, args) = match node.call() {
             Ok((op @ ("let" | "var" | "buf"), args)) => (op, args),
             Ok((op @ ("dict" | "list"), args)) if !self.own(op) => (op, args),
@@ -230,6 +267,26 @@ impl<'a> Check<'a> {
             }
             (_, [id, init]) => {
                 let ty = self.scalar(init, None)?;
+                // A nested block with a result can transfer its local to the caller.
+                if ty.object().is_some()
+                    && (quiet || self.scopes.len() == 1)
+                    && !id.is("_")
+                    && let Ok((head @ ("box" | "shared"), [_])) = init.call()
+                    && !self.own(head)
+                {
+                    self.body.sites.push((init.span.start, ty));
+                }
+                // Allocations and call results already have a block. An alias
+                // can keep an earlier iteration's object alive after a set.
+                if matches!(ty, Ty::Shared(_)) && !id.is("_") {
+                    let fixed = op == "let"
+                        && init.atom().is_ok_and(|name| {
+                            matches!(self.lookup(name), Some(Local::Scalar(_, false)))
+                        });
+                    if !fixed && !self.allocated(init) {
+                        self.hold(ty);
+                    }
+                }
                 self.bind(id, Local::Scalar(ty, op == "var"))?;
             }
             _ => return Err(node.span.err("E_ARITY", format!("use ({op} name value)"))),
@@ -241,8 +298,14 @@ impl<'a> Check<'a> {
         let mut last = Ty::Unit;
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
-            last = if self.declaration(n)? {
+            last = if self.declaration(n, expected == Some(Ty::Unit))? {
                 Ty::Unit
+            } else if end
+                && let Some(t) = self.local_box(n)
+                && self.scopes.last().unwrap().contains_key(n.atom()?)
+            {
+                // Transfer a box out of the scope that owns it.
+                t
             } else {
                 self.expr(n, if end { expected } else { statement(n) })?
             };
@@ -275,8 +338,14 @@ impl<'a> Check<'a> {
             return Ok(number(s, expected, span)?.0);
         }
         let text = match self.lookup(s) {
+            Some(Local::Scalar(Ty::Box(_), _)) => {
+                return Err(span.err(
+                    "E_ALIAS",
+                    "a box has one owner, borrow it in a call or use unbox to copy the value",
+                ));
+            }
             Some(Local::Scalar(ty, _)) => return Ok(ty),
-            Some(Local::Dict(_)) => "a dict cannot be copied or returned",
+            Some(Local::Dict(..)) => "a dict cannot be copied or returned",
             Some(_) => "buffer cannot be copied or returned",
             None => {
                 // Where an enum is expected, its variants need no more words.
@@ -327,21 +396,53 @@ impl<'a> Check<'a> {
                 | "key_remove" | "compress" | "decompress",
                 _,
             ) => return self.service(op, args, span),
+            ("box" | "shared", [x]) => {
+                let inner = self.scalar(x, None)?;
+                let ty = self.records.handle(op, inner, span)?;
+                self.hold(ty);
+                return Ok(ty);
+            }
+            ("unbox", [x]) => {
+                let ty = match self.handle(x) {
+                    Some(t) => t,
+                    None => self.scalar(x, None)?,
+                };
+                return ty.object().ok_or_else(|| {
+                    x.span
+                        .err("E_TYPE", "unbox requires a box or shared object")
+                });
+            }
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, span);
             }
             ("flush", []) => self.body.effects |= OUTPUT,
             (_, [place, x]) if op == "set" || update(op).is_some() => {
-                let ty = self.place(place)?;
+                let ty = self.place(place, x)?;
+                if matches!(ty, Ty::Shared(_)) {
+                    self.reassigned.insert(ty);
+                }
                 match update(op) {
                     Some(base) => self.combine(base, ty, place.span, x)?,
                     None => self.typed(x, ty)?,
                 };
             }
-            ("push" | "pop" | "clear" | "resize" | "append", _) => {
+            ("push" | "pop" | "clear" | "release" | "resize" | "append", _) => {
                 return self.resizing(op, args, span);
             }
-            ("slot" | "find", [d, key]) => return self.slot(d, key),
+            ("insert" | "lookup", [d, key, x]) => {
+                let (_, ty) = self.valued(d)?;
+                self.slot(d, key)?;
+                self.typed(x, ty)?;
+                if op == "lookup" {
+                    return Ok(ty);
+                }
+            }
+            ("slot" | "find", [d, key]) => {
+                if op == "slot" && self.valued(d).is_ok() {
+                    return Err(d.span.err("E_TYPE", "use insert for a dict with values"));
+                }
+                return self.slot(d, key);
+            }
             ("do", body) => {
                 self.scopes.push(HashMap::default());
                 let ty = self.sequence(body, expected)?;
@@ -516,7 +617,7 @@ impl<'a> Check<'a> {
             ("app" | "windows" | "window", _) => self.windows(op, args, span)?,
             (
                 "open_file" | "save_file" | "selection" | "refresh" | "sys_cpu" | "sys_ram"
-                | "start_job" | "show" | "show_hex" | "read_text" | "close",
+                | "start_job" | "enable" | "show" | "show_hex" | "read_text" | "close",
                 _,
             ) => return self.widget(op, args, span),
             (
@@ -572,7 +673,10 @@ impl<'a> Check<'a> {
                 if to == Ty::Unit {
                     return Err(x.span.err("E_TYPE", "cannot cast to void"));
                 }
-                if matches!(self.scalar(x, None)?, Ty::Named(_)) {
+                if matches!(
+                    self.scalar(x, None)?,
+                    Ty::Named(_) | Ty::Box(_) | Ty::Shared(_)
+                ) {
                     return Err(x.span.err("E_TYPE", "cannot cast a named value"));
                 }
                 return Ok(to);
@@ -591,10 +695,19 @@ impl<'a> Check<'a> {
     }
 
     /// The type of what an assignment changes.
-    fn place(&mut self, n: &'a Node<'a>) -> Result<Ty> {
+    fn place(&mut self, n: &'a Node<'a>, right: &Node) -> Result<Ty> {
         match n.call() {
             Ok(("field", [object, key])) => {
-                let of = self.place(object)?;
+                if let Some(t) = self.handle(object) {
+                    // A right operand may replace a shared variable.
+                    if matches!(t, Ty::Shared(_))
+                        && rebinds(std::slice::from_ref(right), object.atom()?)
+                    {
+                        self.hold(t);
+                    }
+                    return self.field(t.object().unwrap(), key);
+                }
+                let of = self.place(object, right)?;
                 self.field(of, key)
             }
             Ok(("get", [a, i])) => self.access(a, i, true),
@@ -605,6 +718,9 @@ impl<'a> Check<'a> {
             Err(_) => {
                 let name = n.name()?;
                 match self.lookup(name) {
+                    Some(Local::Scalar(Ty::Box(_), _)) => Err(n
+                        .span
+                        .err("E_MUT", "change the fields of a box, its owner is fixed")),
                     Some(Local::Scalar(ty, true)) => Ok(ty),
                     Some(_) => Err(n.span.err("E_MUT", format!("'{name}' is not a var"))),
                     None => Err(n.span.err("E_NAME", format!("unknown binding '{name}'"))),
@@ -661,7 +777,9 @@ impl<'a> Check<'a> {
         let f = &self.functions[j];
         let fits = match f.params.as_slice() {
             [part, rest @ .., at] => {
-                let read = |p: &Param| matches!(p.mode, Mode::Value | Mode::Read);
+                let read = |p: &Param| {
+                    p.ty.object().is_none() && matches!(p.mode, Mode::Value | Mode::Read)
+                };
                 part.mode == Mode::Write
                     && rest.iter().all(read)
                     && (at.ty, at.mode) == (U64, Mode::Value)
@@ -749,11 +867,35 @@ impl<'a> Check<'a> {
             }
             let ty = resolve(p.ty, &binds);
             let open = matches!(ty, Ty::Any(_));
+            if ty.object().is_some() {
+                if let Some(t) = self.handle(a) {
+                    t.expect(ty, a.span)?;
+                    let name = a.atom()?;
+                    if matches!(t, Ty::Box(_)) && args[..i].iter().any(|x| x.is(name)) {
+                        return Err(a
+                            .span
+                            .err("E_ALIAS", "a box can be borrowed only once per call"));
+                    }
+                    if matches!(t, Ty::Shared(_)) && rebinds(&args[i + 1..], name) {
+                        self.hold(t);
+                    }
+                } else {
+                    self.typed(a, ty)?;
+                    if matches!(ty, Ty::Shared(_)) && !self.allocated(a) {
+                        self.hold(ty);
+                    }
+                }
+                continue;
+            }
             let found = if p.mode == Mode::Value {
                 self.scalar(a, (!open).then_some(ty))?
             } else {
                 let (root, found) = match p.mode {
+                    Mode::Dict if self.valued(a).is_ok() => {
+                        return Err(a.span.err("E_TYPE", "expected a dict without values"));
+                    }
                     Mode::Dict => (self.table(a)?, ty),
+                    Mode::Map => self.valued(a)?,
                     Mode::List => self.listed(a)?,
                     _ => {
                         let b = self.buffer(a, p.mode == Mode::Write)?;
@@ -772,6 +914,12 @@ impl<'a> Check<'a> {
                 found
             };
             if let Ty::Any(c) = ty {
+                if found.object().is_some() {
+                    return Err(a.span.err(
+                        "E_TYPE",
+                        "declare an object parameter as (box S) or (shared S)",
+                    ));
+                }
                 let at = binds.partition_point(|b| b.0 < c);
                 binds.insert(at, (c, found));
             } else {
@@ -779,6 +927,7 @@ impl<'a> Check<'a> {
             }
         }
         let ret = resolve(f.ret, &binds);
+        self.hold(ret);
         let target = if binds.is_empty() {
             j
         } else {
@@ -834,7 +983,20 @@ impl<'a> Check<'a> {
         b: &'a Node<'a>,
         expected: Option<Ty>,
     ) -> Result<Ty> {
-        let ty = self.scalar(a, expected.filter(|_| !compares(op)))?;
+        let want = operand(
+            a,
+            b,
+            expected.filter(|_| !compares(op)),
+            |op| self.own(op),
+            |name| match self.lookup(name) {
+                Some(Local::Scalar(ty, _) | Local::List(_, ty) | Local::Dict(_, Some(ty))) => {
+                    Some(ty)
+                }
+                Some(Local::Buf(b)) => Some(b.ty),
+                _ => None,
+            },
+        );
+        let ty = self.scalar(a, want)?;
         self.combine(op, ty, a.span, b)
     }
 
@@ -842,6 +1004,9 @@ impl<'a> Check<'a> {
         self.typed(b, ty)?;
         let equality = matches!(op, "==" | "!=");
         match ty {
+            Ty::Box(_) | Ty::Shared(_) => {
+                return Err(left.err("E_TYPE", "use a field or unbox to read an object"));
+            }
             Ty::Named(_)
                 if !(equality && matches!(self.records.shape(ty), Some(Shape::Enum(_)))) =>
             {

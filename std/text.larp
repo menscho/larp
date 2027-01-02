@@ -1,0 +1,55 @@
+; Byte offsets into UTF-8. Case conversion and whitespace are ASCII.
+(fn starts_with ((s (ro u8)) (prefix (ro u8))) bool
+  (and (>= (len s) (len prefix)) (text_eq (slice s 0 (len prefix)) prefix)))
+
+(fn ends_with ((s (ro u8)) (suffix (ro u8))) bool
+  (and (>= (len s) (len suffix)) (text_eq (slice s (- (len s) (len suffix)) (len s)) suffix)))
+
+(fn text_find ((s (ro u8)) (part_ (ro u8))) u64
+  (if (== (len part_) 0) (return 0))
+  (var at 0)
+  (while (<= (len part_) (- (len s) at))
+    (+= at (find_eq (slice s at (len s)) (get part_ 0)))
+    (if (== at (len s)) (break))
+    (if (starts_with (slice s at (len s)) part_) (return at))
+    (+= at 1))
+  (len s))
+
+(fn contains ((s (ro u8)) (part_ (ro u8))) bool
+  (or (== (len part_) 0) (!= (text_find s part_) (len s))))
+
+(fn _space ((b u8)) bool (or (== b 32) (and (>= b 9) (<= b 13))))
+(fn trim ((s (ro u8)) (out (list u8))) void
+  (var start 0)
+  (var end (len s))
+  (while (and (< start end) (_space (get s start))) (+= start 1))
+  (while (and (> end start) (_space (get s (- end 1)))) (-= end 1))
+  (append out (slice s start end)))
+
+(fn lower ((s (ro u8)) (out (list u8))) void
+  (for b s (push out (if (and (>= b 'A') (<= b 'Z')) (+ b 32) b))))
+(fn upper ((s (ro u8)) (out (list u8))) void
+  (for b s (push out (if (and (>= b 'a') (<= b 'z')) (- b 32) b))))
+
+(fn replace_all ((s (ro u8)) (old (ro u8)) (new_ (ro u8)) (out (list u8))) void
+  (if (== (len old) 0) (do (append out s) (return)))
+  (var at 0)
+  (while (< at (len s))
+    (let end (+ at (text_find (slice s at (len s)) old)))
+    (append out (slice s at end))
+    (if (== end (len s)) (break))
+    (append out new_)
+    (set at (+ end (len old)))))
+
+(fn pad_left ((s (ro u8)) (width u64) (fill u8) (out (list u8))) void
+  (for _ (len s) width (push out fill))
+  (append out s))
+
+(fn hex_u64 ((v u64) (out (list u8))) void
+  (let digits "0123456789abcdef")
+  (var shift 60)
+  (while (and (> shift 0) (== (>> v shift) 0)) (-= shift 4))
+  (while true
+    (push out (get digits (& (>> v shift) 15)))
+    (if (== shift 0) (break))
+    (-= shift 4)))

@@ -158,7 +158,9 @@ class Generator:
         if r.random() < .4:
             return str(r.randrange(n))
         if r.random() < self.traps:
-            return self.expr("u64", 1, True)
+            # A bare out-of-range literal is rejected before the runtime check.
+            i = self.expr("u64", 1, True)
+            return f"(u64 {i})" if i[0].isdigit() else i
         return f"(% {self.expr('u64', 1, True)} {n})"
 
     def view(self, t, write=False):
@@ -173,16 +175,21 @@ class Generator:
             return f"(slice {name} {a} {z})", z - a
         return name, n
 
-    def piece(self):
+    def piece(self, binding=None):
         """A word or part of a text, often of another part."""
         r, b = self.r, self.view("u8")
         if r.random() < .2:
-            one, fixed = self.piece(), json.dumps(r.choice(TEXTS))
+            one, fixed = self.piece(binding), json.dumps(r.choice(TEXTS))
             pair = r.sample([one, fixed], 2)
             return r.choice([f"(if {self.expr('bool', 1, True)} {' '.join(pair)})",
                              f"(cond ({self.expr('bool', 1, True)} {pair[0]}) (else {pair[1]}))",
                              f"(match {self.expr('u64', 1, False)} ((1 2) {pair[0]}) (else {pair[1]}))"])
-        text = b[0] if b and r.random() < .6 else json.dumps(r.choice(["a b  c", " x\ty\n", "1,2,,3,", ",", "", "7 8", *TEXTS]))
+        if b and r.random() < .6:
+            text = b[0]
+            if binding:
+                self.roots[binding] = self.root(text)
+        else:
+            text = json.dumps(r.choice(["a b  c", " x\ty\n", "1,2,,3,", ",", "", "7 8", *TEXTS]))
         if r.random() < .2:
             text = f"(part {text} ' ' {r.randrange(3)})"
         i = self.expr("u64", 1, True) if r.random() < .2 else str(r.randrange(5))
@@ -453,7 +460,7 @@ class Generator:
             change = f"(+= {place} {self.expr(u, 1, True)})" if u in INTS else f"(set {place} {self.expr(u, 1, True)})"
             return f"(if (== (len {xs}) 0) (resize {xs} {size})) {change}"
         if pick < .65:
-            return f"(clear {xs})"
+            return f"({r.choice(['clear', 'release'])} {xs})"
         if pick < .75:
             return f"(resize {xs} {r.choice([0, 1, 5, 20, 100, self.expr('u8', 1, False).join(['(u64 ', ')'])])})"
         if pick < .85:
@@ -629,7 +636,8 @@ class Generator:
                     parts.append(self.expr(r.choice([*self.enums, self.type()]), 2, False))
             return f"({r.choice(['print', 'print', 'print', 'eprint'])} {' '.join(parts)})"
         if kind == "view" and r.random() < .3:
-            v, text = self.name("v"), self.piece()
+            v = self.name("v")
+            text = self.piece(v)
             self.bufs.append((v, "u8", 0, False))
             return f"(let {v} {text}) (print {v} (len {v}))"
         if kind == "view":
@@ -886,6 +894,27 @@ class Generator:
         self.loops -= 1
         return text
 
+    def objects(self):
+        r = self.r
+        t = r.choice(["i8", "u8", "i32", "u64"])
+        start, step, n = r.randrange(100), r.randrange(1, 80), r.randrange(2, 20)
+        change = r.choice(["(set obj alias)", "(set obj (shared (unbox one)))",
+                           "(set obj (if (== i 1) alias (make_obj i)))"])
+        return f"""(struct Obj (tag u8) (v {t}))
+(fn make_obj ((k u64)) (shared Obj) (shared (new Obj (u8 k) ({t} k))))
+(fn inc_obj ((v (shared Obj))) (shared Obj) (+= (field v v) {step}) v)
+(fn copy_obj ((v (box Obj))) (box Obj) (box (unbox v)))
+(var obj (make_obj {start}))
+(let alias obj)
+(for i 0 {n}
+  (let one (box (unbox obj)))
+  (let two (copy_obj one))
+  (+= (field two v) {step})
+  (let saved (inc_obj obj))
+  {change}
+  (print (field one v) " " (field two v) " " (field saved v) " " (field obj v)))
+(print (field alias v) " " (field obj tag))"""
+
     def program(self):
         r = self.r
         records = self.records()
@@ -895,6 +924,15 @@ class Generator:
             functions += [self.function() for _ in range(r.randrange(2))]
         parts = []
         self.scope, self.bufs, self.dicts, self.lists, self.cyclic = [], [], [], [], False
+        if r.random() < .15:
+            ty = r.choice(["i8", "i16", "i32", "i64", "f32", "f64"])
+            parts.append(f"(let val ({ty} -2)) (print (+ 1 val) (< 0 val) (* 3 ({ty} 4)))")
+        if r.random() < .15:
+            ty = r.choice(["i8", "i32", "u64", "f64"])
+            key = r.choice(['"k"', "99", "-6"])
+            limit = r.choice(["", " 1", " 2 7", " 2 16"])
+            parts.append(f"(dict index {ty}{limit}) (insert index {key} (lookup index {key} 3)) "
+                         f"(insert index {key} (+ (lookup index {key} 7) 1)) (print (lookup index {key} 5))")
         parts.append(self.block_open(r.randrange(3, 9)))
         while r.random() < .5:
             parts.append(self.stream())
@@ -903,6 +941,8 @@ class Generator:
         for f in functions:
             parts.insert(r.randrange(len(parts) + 1) if r.random() < .3 else 0, f)
         parts.insert(r.randrange(len(parts) + 1) if r.random() < .1 else 0, RESULTS)
+        if r.random() < .2:
+            parts.insert(0, self.objects())
         return f"{records}\n" * bool(records) + "\n".join(parts)
 
     def args(self):

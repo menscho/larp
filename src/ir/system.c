@@ -29,6 +29,9 @@ void sys_dpi(void) { SetProcessDpiAwarenessContext((void *)(intptr_t)-4); }
 void *sys_window(const uint16_t *layout) { return l_open(layout); }
 void sys_limit(void *h, int id) { SendDlgItemMessageW(h,id,L_LIMITTEXT,1024,0); }
 void sys_visible(void *h) { ShowWindow(h,1); }
+OS void *__stdcall GetDlgItem(void *, int);
+OS int __stdcall EnableWindow(void *, int);
+void sys_enable(void *h, int id, int enabled) { EnableWindow(GetDlgItem(h,id),enabled); }
 uint64_t sys_next(void *h) { return l_next_event(h); }
 void sys_destroy(void *h) { DestroyWindow(h); }
 void sys_close(void *h) { l_notify(h,0); }

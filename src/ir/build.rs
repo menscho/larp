@@ -1,6 +1,8 @@
 //! Translate checked source into the register form. What a target does not
 //! have returns Unsupported and never a guess.
 use super::*;
+mod objects;
+pub use objects::Heap;
 mod parallel;
 pub mod system;
 mod ui;
@@ -71,6 +73,7 @@ enum Local {
     List(List),
     /// The address of a dict, and whether it can be one that grows.
     Dict(Src, bool),
+    Map(Src, Src, Ty),
 }
 
 /// Elements that never move, and the address of their number and its limit.
@@ -101,6 +104,7 @@ enum Item {
 struct Loop {
     stop: u32,
     next: u32,
+    held: usize,
 }
 
 /// The items of a loop header, opened by `source`.
@@ -138,6 +142,9 @@ pub struct Builder<'a> {
     ops: Vec<Op>,
     labels: Vec<u32>,
     scopes: Vec<HashMap<&'a str, Local>>,
+    heap: Heap,
+    sizes: Vec<u64>,
+    held: Vec<(Ty, Src)>,
     loops: Vec<Loop>,
     active: u32,
     peak: u32,
@@ -174,7 +181,7 @@ pub fn build<'a>(
     functions: &'a [Function<'a>],
     (symbols, picks): (&'a HashMap<&'a str, usize>, &'a Picks),
     records: &'a Records,
-    live: &[bool],
+    (live, heap): (&[bool], Heap),
     level: impl Fn(usize) -> (usize, u32),
     roots: &[usize],
     goal: Goal,
@@ -197,6 +204,9 @@ pub fn build<'a>(
         ops: Vec::new(),
         labels: Vec::new(),
         scopes: Vec::new(),
+        heap,
+        sizes: Vec::new(),
+        held: Vec::new(),
         loops: Vec::new(),
         active: 0,
         peak: 0,
@@ -205,6 +215,9 @@ pub fn build<'a>(
         once: false,
         index: 0,
     };
+    if b.heap.bytes != 0 {
+        b.area(b.heap.bytes, 1, 0)?;
+    }
     for (i, live) in live.iter().enumerate() {
         let declared = functions[i].native.is_some();
         if *live && declared {
@@ -487,7 +500,9 @@ impl<'a> Builder<'a> {
         let Ok(name) = id.name() else {
             return self.no("name", id);
         };
-        self.scopes.last_mut().unwrap().insert(name, local);
+        if name != "_" {
+            self.scopes.last_mut().unwrap().insert(name, local);
+        }
         Ok(())
     }
 
@@ -556,6 +571,7 @@ impl<'a> Builder<'a> {
             let local = match p.mode {
                 Mode::Value => Local::Val(self.value(ty, &parts), false),
                 Mode::Dict => Local::Dict(base, true),
+                Mode::Map => Local::Map(base, parts[1], ty),
                 Mode::List => Local::List(List {
                     ty,
                     base,
@@ -643,6 +659,7 @@ impl<'a> Builder<'a> {
         self.m.traps.push("unsupported@0".into());
         self.labels.clear();
         self.scopes.clear();
+        self.held.clear();
         self.loops.clear();
         self.ops.clear();
         let trap = self.m.traps.len() as u32 - 1;
@@ -772,6 +789,10 @@ impl<'a> Builder<'a> {
         }
         if !self.m.areas.is_empty() {
             self.m.storage = 8;
+            if !self.sizes.is_empty() {
+                self.m.heap_state = 8 * (1 + self.sizes.len() as u32);
+                self.m.storage += self.m.heap_state;
+            }
         }
         let mut base = Vec::new();
         for n in &self.pools {
@@ -805,6 +826,7 @@ impl<'a> Builder<'a> {
     // Statements.
     fn sequence(&mut self, nodes: &'a [Node<'a>], want: Option<Ty>) -> R<Val> {
         self.scopes.push(HashMap::default());
+        let held = self.held.len();
         let saved = self.active;
         // Only a second buffer can use what the first one leaves.
         let fixed = |n: &Node| matches!(n.call(), Ok(("buf", _) | ("dict", [_, _, ..])));
@@ -813,8 +835,14 @@ impl<'a> Builder<'a> {
             .filter(|i| nodes[i + 1..].iter().any(fixed))
             .map(|i| Lifetimes::new(nodes, i));
         let mut last = Val::unit();
+        let mut moved = None;
         for (i, n) in nodes.iter().enumerate() {
             let end = i + 1 == nodes.len();
+            if end && let Some((v, slot)) = self.transfer(n, held) {
+                last = v;
+                moved = Some(slot);
+                break;
+            }
             last = match n.call() {
                 Ok((
                     "let",
@@ -835,13 +863,27 @@ impl<'a> Builder<'a> {
                     self.bind(id, Local::Buf(v))?;
                     Val::unit()
                 }
+                Ok(("let", [id, init])) if let Some((ty, base, false)) = self.handle(init) => {
+                    // This alias cannot outlive or replace its owner.
+                    self.bind(id, Local::Val(Val::new(ty, base), false))?;
+                    Val::unit()
+                }
                 Ok((op @ ("let" | "var"), [id, init])) => {
                     let v = self.expr(init, None)?;
+                    let fixed = v.ty.object().is_some()
+                        && self.heap.sites.contains_key(&(self.index, init.span.start));
                     let v = if op == "var" || v.live {
                         self.copy(&v)
                     } else {
                         v
                     };
+                    if v.ty.object().is_some() && !fixed {
+                        if id.is("_") {
+                            self.release(v.ty, v.one);
+                        } else {
+                            self.held.push((v.ty, v.one));
+                        }
+                    }
                     self.bind(id, Local::Val(v, op == "var"))?;
                     Val::unit()
                 }
@@ -878,26 +920,43 @@ impl<'a> Builder<'a> {
                     self.bind(id, Local::List(List { ty, base, head }))?;
                     Val::unit()
                 }
-                Ok(("dict", [id])) if !self.user("dict") => {
-                    let d = self.grown(&TABLE, n)?;
-                    self.host(Host::Table, &[d], []);
-                    self.bind(id, Local::Dict(d, true))?;
-                    Val::unit()
-                }
-                Ok(("dict", [id, keys, rest @ ..])) if !self.user("dict") => {
-                    let keys = self.constant(keys);
-                    let bytes = match rest {
-                        [] => keys.map(|n| 16 * n),
-                        [n, ..] => self.constant(n),
+                Ok(("dict", [id, args @ ..])) if !self.user("dict") => {
+                    let (value, sizes) = dict_args(args);
+                    let Ok(ty) = value.map(|t| self.records.stored(t)).transpose() else {
+                        return self.no("dict type", n);
                     };
-                    let (Some(keys), Some(bytes)) = (keys, bytes) else {
-                        return self.no("dict", n);
+                    let size = ty.map_or(0, |t| self.records.layout(t).1);
+                    let local = if let [count, rest @ ..] = sizes {
+                        let Some(keys) = self.constant(count) else {
+                            return self.no("dict", n);
+                        };
+                        let bytes = rest
+                            .first()
+                            .and_then(|b| self.constant(b))
+                            .unwrap_or(16 * keys);
+                        let (words, mask) = dict(keys, bytes);
+                        let d = self.planned(plan.as_mut(), 8 * words + keys * size, false, id)?;
+                        self.host(
+                            Host::Dict,
+                            &[d, Src::K(keys), Src::K(bytes), Src::K(mask)],
+                            [],
+                        );
+                        if let Some(t) = ty {
+                            let values = self.bin(Bin::Add, U64, d, Src::K(8 * words));
+                            Local::Map(d, values, t)
+                        } else {
+                            Local::Dict(d, false)
+                        }
+                    } else {
+                        let d = self.grown(&TABLE, n)?;
+                        self.host(Host::Table, &[d], []);
+                        if let Some(t) = ty {
+                            Local::Map(d, self.grown(&[KEYS * size], n)?, t)
+                        } else {
+                            Local::Dict(d, true)
+                        }
                     };
-                    let (words, mask) = dict(keys, bytes);
-                    let d = self.planned(plan.as_mut(), 8 * words, false, id)?;
-                    let sizes = [d, Src::K(keys), Src::K(bytes), Src::K(mask)];
-                    self.host(Host::Dict, &sizes, []);
-                    self.bind(id, Local::Dict(d, false))?;
+                    self.bind(id, local)?;
                     Val::unit()
                 }
                 _ => self.expr(n, if end { want } else { statement(n) })?,
@@ -909,6 +968,7 @@ impl<'a> Builder<'a> {
         if last.live {
             last = self.copy(&last);
         }
+        self.close_scope(held, moved);
         self.active = saved;
         self.scopes.pop();
         Ok(last)
@@ -991,9 +1051,11 @@ impl<'a> Builder<'a> {
             let to = [self.reg(U64), self.reg(U64)];
             let end = self.label();
             self.scopes.push(HashMap::default());
+            let held = self.held.len();
             let ty = self.choose(n, to, end)?;
             self.scopes.pop();
             self.mark(end);
+            self.close_scope(held, None);
             return Ok(View {
                 ty,
                 base: Src::R(to[0]),
@@ -1018,6 +1080,9 @@ impl<'a> Builder<'a> {
                 };
                 let v = self.expr(init, None)?;
                 let v = self.copy(&v);
+                if v.ty.object().is_some() {
+                    self.held.push((v.ty, v.one));
+                }
                 self.bind(id, Local::Val(v, false))?;
                 return self.choose(x, to, end);
             }
@@ -1071,7 +1136,14 @@ impl<'a> Builder<'a> {
                 self.store(U64, l.head, Src::K(0), last);
                 return Ok(self.take(l.ty, l.base, last));
             }
-            ("clear", []) => self.store(U64, l.head, Src::K(0), Src::K(0)),
+            ("clear" | "release", []) => {
+                if op == "release" {
+                    let len = self.load(U64, l.head, Src::K(0));
+                    let bytes = self.element(l.ty, Src::K(0), len);
+                    self.host(Host::Release, &[l.base, bytes], []);
+                }
+                self.store(U64, l.head, Src::K(0), Src::K(0));
+            }
             ("resize", [count]) => {
                 let count = self.word(count)?;
                 let most = self.load(U64, l.head, Src::K(1));
@@ -1158,6 +1230,7 @@ impl<'a> Builder<'a> {
     fn as_dict(&self, n: &Node) -> Option<(Src, bool)> {
         match self.lookup(n.atom().ok()?)? {
             Local::Dict(d, any) => Some((*d, *any)),
+            Local::Map(d, ..) => Some((*d, true)),
             _ => None,
         }
     }
@@ -1167,7 +1240,14 @@ impl<'a> Builder<'a> {
     /// A key is a view of bytes, or an integer as eight bytes.
     fn slot(&mut self, d: &'a Node<'a>, key: &'a Node<'a>, add: bool) -> R<Val> {
         let (d, any) = self.dict(d)?;
-        let key = if self.is_view(key) {
+        let key = self.dict_key(key)?;
+        let args = [d, key.base, key.len, Src::K(add.into())];
+        let h = if any { Host::SlotAny } else { Host::Slot };
+        let [at] = self.host(h, &args, [U64]);
+        Ok(Val::new(U64, at))
+    }
+    fn dict_key(&mut self, key: &'a Node<'a>) -> R<View> {
+        Ok(if self.is_view(key) {
             self.buffer(key)?
         } else {
             let v = self.expr(key, None)?.one;
@@ -1178,11 +1258,14 @@ impl<'a> Builder<'a> {
                 base,
                 len: Src::K(8),
             }
-        };
-        let args = [d, key.base, key.len, Src::K(add.into())];
-        let h = if any { Host::SlotAny } else { Host::Slot };
-        let [at] = self.host(h, &args, [U64]);
-        Ok(Val::new(U64, at))
+        })
+    }
+
+    fn valued(&self, d: &Node) -> R<(Src, Src, Ty)> {
+        match d.atom().ok().and_then(|name| self.lookup(name)) {
+            Some(Local::Map(base, values, ty)) => Ok((*base, *values, *ty)),
+            _ => self.no("dict with values", d),
+        }
     }
 
     // Expressions.
@@ -1214,7 +1297,7 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             Ok((op, [a, b])) if Bin::parse(op).is_some_and(Bin::compares) => {
-                let x = self.expr(a, None)?;
+                let x = self.left(a, b, None)?;
                 let x = self.pin(x, std::slice::from_ref(b));
                 let y = self.typed(b, x.ty)?;
                 let ty = if matches!(x.ty, Ty::Named(_)) {
@@ -1246,7 +1329,10 @@ impl<'a> Builder<'a> {
             return match self.lookup(s) {
                 Some(Local::Val(v, mutable)) => {
                     let mut v = v.clone();
-                    v.live = *mutable;
+                    v.live = *mutable && !matches!(v.ty, Ty::Box(_));
+                    if matches!(v.ty, Ty::Shared(_)) {
+                        self.retain(v.one);
+                    }
                     Ok(v)
                 }
                 _ => match want.and_then(|t| Some((t, self.records.tag(t, s)?))) {
@@ -1346,7 +1432,7 @@ impl<'a> Builder<'a> {
             }
             (_, [a, b, rest @ ..]) if checked(op).is_some() => {
                 let base = checked(op).and_then(Bin::parse).unwrap();
-                let mut v = self.expr(a, want)?;
+                let mut v = self.left(a, b, want)?;
                 for x in std::iter::once(b).chain(rest) {
                     v = self.exact(base, v, x)?;
                 }
@@ -1355,7 +1441,12 @@ impl<'a> Builder<'a> {
             ("cond", clauses) => return self.cond(clauses, want, n),
             ("return", args) => {
                 let f = &self.functions[self.index];
+                let mut moved = None;
                 let v = match args {
+                    [x] if let Some((v, slot)) = self.transfer(x, 0) => {
+                        moved = Some(slot);
+                        self.returned(&v)
+                    }
                     [x] => {
                         let v = self.typed(x, f.ret)?;
                         self.returned(&v)
@@ -1363,6 +1454,7 @@ impl<'a> Builder<'a> {
                     _ if f.script => vec![Src::K(0)],
                     _ => Vec::new(),
                 };
+                self.cleanup(0, moved);
                 self.ops.push(Op::Ret { v: v.into() });
             }
             ("exit", [x]) => {
@@ -1404,6 +1496,7 @@ impl<'a> Builder<'a> {
                 if (op == "set" || update(op).is_some())
                     && matches!(place.call(), Ok(("field", [_, _]))) =>
             {
+                let held = self.held.len();
                 let (ty, to) = self.place(place, std::slice::from_ref(x))?;
                 let v = match update(op).and_then(Bin::parse) {
                     Some(op) => {
@@ -1423,9 +1516,34 @@ impl<'a> Builder<'a> {
                     Place::Regs(r) => self.assign(&r, &v),
                     Place::Memory(base, at) => self.keep(base, at, &v),
                 }
+                self.close_scope(held, None);
             }
-            ("push" | "pop" | "clear" | "resize" | "append", [_, ..]) => {
+            ("push" | "pop" | "clear" | "release" | "resize" | "append", [_, ..]) => {
                 return self.resizing(op, args, n);
+            }
+            ("insert", [d, key, x]) => {
+                let (base, values, ty) = self.valued(d)?;
+                let k = self.dict_key(key)?;
+                let v = self.typed(x, ty)?;
+                let [i] = self.host(Host::SlotAny, &[base, k.base, k.len, Src::K(1)], [U64]);
+                self.guard(Bin::Ne, U64, i, Src::K(u64::MAX), "R_DICT", n.span.start);
+                self.give(ty, values, i, &v);
+            }
+            ("lookup", [d, key, otherwise]) => {
+                let (base, values, ty) = self.valued(d)?;
+                let i = self.slot(d, key, false)?.one;
+                let len = self.load(U64, base, Src::K(0));
+                let (missing, end) = (self.label(), self.label());
+                let regs = self.fresh(ty);
+                self.branch(Bin::Eq, U64, i, len, true, missing);
+                let v = self.take(ty, values, i);
+                self.assign(&regs, &v);
+                self.jump(end);
+                self.mark(missing);
+                let v = self.typed(otherwise, ty)?;
+                self.assign(&regs, &v);
+                self.mark(end);
+                return Ok(self.value(ty, &regs.into_iter().map(Src::R).collect::<Vec<_>>()));
             }
             ("slot" | "find", [d, key]) if !self.user(op) => {
                 let v = self.slot(d, key, op == "slot")?;
@@ -1445,6 +1563,9 @@ impl<'a> Builder<'a> {
                     Some(op) => self.binary(op, id, x, Some(v.ty))?,
                     None => self.typed(x, v.ty)?,
                 };
+                if matches!(v.ty, Ty::Shared(_)) {
+                    self.release(v.ty, v.one);
+                }
                 let regs: Vec<_> = v
                     .parts()
                     .map(|s| if let Src::R(r) = s { r } else { unreachable!() })
@@ -1453,7 +1574,11 @@ impl<'a> Builder<'a> {
             }
             ("while", [cond, body @ ..]) => {
                 let (next, stop) = (self.label(), self.label());
-                self.loops.push(Loop { stop, next });
+                self.loops.push(Loop {
+                    stop,
+                    next,
+                    held: self.held.len(),
+                });
                 // Repeat a short test at the end of the body. Copying a long
                 // one could double the code at every level of nesting.
                 let mut left = 24;
@@ -1496,6 +1621,7 @@ impl<'a> Builder<'a> {
                     return self.no(op, n);
                 };
                 let to = if op == "break" { l.stop } else { l.next };
+                self.cleanup(l.held, None);
                 self.jump(to);
             }
             ("assert", [x]) => {
@@ -1678,6 +1804,14 @@ impl<'a> Builder<'a> {
                 let good = self.bin(Bin::Ne, U64, n, Src::K(u64::MAX));
                 return Ok(Val::new(Ty::Bool, good));
             }
+            ("box" | "shared", [x]) => return self.allocate(op, x, n.span),
+            ("unbox", [x]) => {
+                let held = self.held.len();
+                let (ty, base) = self.borrow(x, &[], None)?;
+                let v = self.fetch(ty.object().unwrap(), base, ty.header());
+                self.close_scope(held, None);
+                return Ok(v);
+            }
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, n);
             }
@@ -1708,8 +1842,24 @@ impl<'a> Builder<'a> {
         Val::new(to, one)
     }
 
+    fn left(&mut self, a: &'a Node<'a>, b: &'a Node<'a>, want: Option<Ty>) -> R<Val> {
+        let want = operand(
+            a,
+            b,
+            want,
+            |op| self.user(op),
+            |name| match self.lookup(name) {
+                Some(Local::Val(v, _)) => Some(v.ty),
+                Some(Local::Buf(b)) => Some(b.ty),
+                Some(Local::Map(_, _, ty)) => Some(*ty),
+                Some(Local::List(l)) => Some(l.ty),
+                _ => None,
+            },
+        );
+        self.expr(a, want)
+    }
     fn binary(&mut self, op: Bin, a: &'a Node<'a>, b: &'a Node<'a>, want: Option<Ty>) -> R<Val> {
-        let x = self.expr(a, if op.compares() { None } else { want })?;
+        let x = self.left(a, b, if op.compares() { None } else { want })?;
         self.combine(op, x, b)
     }
     fn combine(&mut self, op: Bin, x: Val, b: &'a Node<'a>) -> R<Val> {
@@ -1908,7 +2058,8 @@ impl<'a> Builder<'a> {
         // Two declarations can give one function different types.
         let all = &mut self.m.natives;
         let same = |n: &super::Native| {
-            (&n.symbol, n.floats, n.float) == (&new.symbol, new.floats, new.float)
+            n.at.is_none() == new.at.is_none()
+                && (&n.symbol, n.floats, n.float) == (&new.symbol, new.floats, new.float)
         };
         let k = all.iter().position(same).unwrap_or(all.len());
         if k == all.len() {
@@ -1985,12 +2136,19 @@ impl<'a> Builder<'a> {
         let params = &self.functions[j].params;
         for (i, (p, a)) in params.iter().zip(args).enumerate() {
             match p.mode {
+                Mode::Value if p.ty.object().is_some() => {
+                    out.push(self.borrow(a, &args[i + 1..], Some(p.ty))?.1);
+                }
                 Mode::Value => {
                     let v = self.typed(a, p.ty)?;
                     let v = self.pin(v, &args[i + 1..]);
                     out.extend(v.parts());
                 }
                 Mode::Dict => out.push(self.dict(a)?.0),
+                Mode::Map => {
+                    let (base, values, _) = self.valued(a)?;
+                    out.extend([base, values]);
+                }
                 Mode::List => {
                     let l = self.list(a)?;
                     out.extend([l.base, l.head]);
@@ -2008,6 +2166,7 @@ impl<'a> Builder<'a> {
         if f.native.is_some() {
             return self.native(j, args);
         }
+        let held = self.held.len();
         let mut out = self.given(j, args)?;
         self.signature(j);
         let group = self.groups[j];
@@ -2024,6 +2183,7 @@ impl<'a> Builder<'a> {
             args: out.into(),
             d: d.clone().into(),
         });
+        self.close_scope(held, None);
         let parts: Vec<_> = d.into_iter().map(Src::R).collect();
         Ok(self.value(f.ret, &parts))
     }
@@ -2181,6 +2341,7 @@ impl<'a> Builder<'a> {
         self.loops.push(Loop {
             stop: e.stop,
             next: e.next,
+            held: self.held.len(),
         });
         body(self)?;
         self.loops.pop();
@@ -2416,6 +2577,7 @@ impl<'a> Builder<'a> {
         self.loops.push(Loop {
             stop: done,
             next: step,
+            held: self.held.len(),
         });
         self.when(less, true, right)?;
         self.loops.pop();
@@ -2553,6 +2715,10 @@ impl<'a> Builder<'a> {
     }
     /// What an assignment to an element or a field changes.
     fn place(&mut self, n: &'a Node<'a>, later: &[Node]) -> R<(Ty, Place)> {
+        if self.handle(n).is_some() {
+            let (ty, base) = self.borrow(n, later, None)?;
+            return Ok((ty.object().unwrap(), Place::Memory(base, ty.header())));
+        }
         match n.call() {
             Ok(("field", [object, key])) => {
                 let (of, inner) = self.place(object, later)?;
@@ -2628,7 +2794,7 @@ impl<'a> Builder<'a> {
                 Ok(self.value(t.unwrap(), &parts))
             }
             ("field", [object, key]) => {
-                if let Ok(("get", [_, _])) = object.call() {
+                if matches!(object.call(), Ok(("get", [_, _]))) || self.handle(object).is_some() {
                     // Read one field, not the whole element.
                     let (ty, Place::Memory(base, at)) = self.place(n, &[])? else {
                         unreachable!()
@@ -2636,6 +2802,12 @@ impl<'a> Builder<'a> {
                     return Ok(self.fetch(ty, base, at));
                 }
                 let v = self.expr(object, None)?;
+                if let Some(inner) = v.ty.object() {
+                    let (ty, _, at) = self.field(inner, key)?;
+                    let out = self.fetch(ty, v.one, v.ty.header() + at);
+                    self.release(v.ty, v.one);
+                    return Ok(out);
+                }
                 let (ty, i, _) = self.field(v.ty, key)?;
                 let parts: Vec<_> = v.parts().skip(i).take(self.types(ty).len()).collect();
                 let mut out = self.value(ty, &parts);

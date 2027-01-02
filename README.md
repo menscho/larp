@@ -10,11 +10,18 @@ Larp is a small, experimental native language for agents that write programs, ch
 (for i 0 (len d) (print (key d i) " " (get n i)))
 ```
 
-This counts every word on standard input. The compiler reports the memory of a program before it runs, and the most it can grow to. There is no heap, garbage collector or undefined behavior. A failed check stops the program with a code and a source position.
+This counts every word on standard input. The compiler reports the memory of a program before it runs, and the most it can grow to. Individual [heap objects](examples/objects.larp) use unique or shared ownership with automatic cleanup. A failed check stops the program with a code and a source position.
 
 ## Try it
 
-The workspace contains a built `larp.exe` for Windows x64.
+The Windows x64 release archive includes `larp.exe`. From a fresh Git checkout, install Rust, the MSVC build tools and the Windows SDK, then build the compiler in PowerShell.
+
+```powershell
+cargo build --release --locked --jobs 4
+Copy-Item target/release/larp.exe larp.exe
+```
+
+From the project root, try the following commands.
 
 ```powershell
 "b a b c a b" | .\larp.exe run examples/words.larp
@@ -41,6 +48,8 @@ The compiler is one file and needs no other tool, neither a C compiler nor a lin
 2. Keep one `larp serve` process. `open` takes the program, `apply` changes functions, runs the program and compares results in one request. See [the protocol](docs/guide.md#editing-with-an-agent).
 3. Build the final program with `larp build`.
 
+For small edits, [replace a unique substring and check multiple examples](docs/guide.md#change-text-and-check-examples-in-one-request). An example failure keeps the last working revision. The [release goals](docs/QUALITY.md) describe how to evaluate the agent workflow, performance and compatibility.
+
 ```json
 {"id":2,"op":"apply","base":"1c4889a22e490e83","edits":[{"put":"(fn scale ((x u64)) u64 (* x 4))"}],"run":{"stdin":""},"diff":true}
 ```
@@ -49,7 +58,7 @@ The evaluator runs programs with limits on steps, output and storage, and only i
 
 ## Measurements
 
-Measured on one Windows computer against Rust 1.101, Zig 0.17.1 and Blood 0.0.28. Lower is better, except for accepted stages.
+These historical **0.6** measurements used the Clang backend. See the [current native comparison](bench/CURRENT.md) for the built-in generator and the new local model benchmark checks. The release ran on one Windows computer against Rust 1.101, Zig 0.17.1 and Blood 0.0.28. Lower is better, except for accepted stages.
 
 | Task | Measure | Larp | Rust | Zig | Blood |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -84,6 +93,7 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 | [bignum](examples/bignum.larp) | Exact numbers of any size |
 | [index](examples/index.larp) | The words of a text with their lines |
 | [report](examples/report.larp) | Quoted CSV fields, groups and a sort by a condition |
+| [csv](examples/csv.larp) | Parse and rewrite CSV records including quoted newlines |
 | [stats](examples/stats.larp) | Mean and deviation of decimal numbers with checked parsing |
 | [dashboard](examples/dashboard.larp) | Timed CPU and RAM readings with native meters |
 | [studio](examples/studio.larp) | Native views, vector drawing and background computation |
@@ -117,7 +127,7 @@ The [report](bench/RELEASE06.md) has the method, all results, the missed goals a
 ## Limits
 
 - Larp is experimental. Version 0.6 changes some results of 0.5, see the [changes](CHANGELOG.md).
-- There are no closures, no generic types and no packages. Memory of a list returns to the system only when the program ends.
+- Functions can be generic. There are no closures or generic structs. [Single-file packages](docs/guide.md#locked-single-file-libraries) use a separate lockfile tool. `(release xs)` clears a list and can return pages on Windows and Linux x64. Its addresses stay reserved.
 - A dict cannot shrink and has no secret hash seed.
 - Native targets are Windows x64, Linux x64 and ARM64, and macOS x64 and ARM64. WASI programs share up to 4 GiB of linear memory for static data, buffers and recursive calls.
 - Encryption uses Windows CNG. Larp's bindings have had no independent security review.
@@ -132,9 +142,9 @@ Rebuild and check everything with Rust, the MSVC build tools, the Windows SDK an
 ```powershell
 .\tools\build.ps1 -Test
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --release --all-targets --locked -- -D warnings
 python tools/host.py --check
-python tools/fuzz.py --backend eval fast --count 20000
+python tools/fuzz.py --backend eval fast --count 20000 --seed (Get-Random) --jobs 4
 python tools/test_edits.py
 python tools/test_diff.py
 python tools/test_direct.py
@@ -147,8 +157,8 @@ python tools/test_targets.py
 python tools/agent.py
 ```
 
-`tools/fuzz.py` compares random programs with [an independent model](tools/reference.py) of the language. `python tools/host.py` compiles the C sources of the runtime into the objects that the compiler links. That and the comparison with Clang in `bench/codegen.py` are the only steps that need [Zig](https://ziglang.org/download/) 0.16. `python tools/test_aes.py` needs the Python `cryptography` package, `tools/test_targets.py` uses WSL and Node. `tools/build.ps1 -Small` also makes a smaller and slower compiler.
+`tools/fuzz.py` compares random programs with [an independent model](tools/reference.py) of the language. `python tools/host.py` compiles the C sources of the runtime into the objects that the compiler links. Rebuilding or checking those files and running the Clang comparison in `bench/codegen.py` require [Zig](https://ziglang.org/download/) 0.16. `python tools/test_aes.py` needs the Python `cryptography` package, `tools/test_targets.py` uses WSL and Node. `tools/build.ps1 -Small` also makes a smaller and slower compiler.
 
-The [VS Code extension](editors/vscode) has highlighting, the language icon and snippets. Install `out/larp-language.vsix` with “Extensions → Install from VSIX”. Repackage it from `editors/vscode` with `npx --yes @vscode/vsce@3 package --no-dependencies --skip-license --allow-missing-repository --out ../../out/larp-language.vsix`. Then run `python tools/package.py` and `python tools/test_package.py` for the release archives.
+The [VS Code extension](editors/vscode) has highlighting, snippets, diagnostics, completion, hover and local definitions. See [editor setup](docs/guide.md#editor-support). Install `out/larp-language.vsix` with “Extensions → Install from VSIX”. Repackage it from `editors/vscode` with `npx --yes @vscode/vsce@3 package --no-dependencies --skip-license --allow-missing-repository --out ../../out/larp-language.vsix`. Then run `python tools/package.py` and `python tools/test_package.py` for the release archives.
 
 The [transparent mark](assets/larp.png) was made with an image generator using [this prompt](assets/prompt.txt). [tools/icon.ps1](tools/icon.ps1) packages the [Windows icon](assets/larp.ico) and editor PNG.

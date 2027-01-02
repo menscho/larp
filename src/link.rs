@@ -236,6 +236,7 @@ fn library(name: &str) -> Option<&str> {
         | "FindClose"
         | "GetCommandLineW"
         | "VirtualAlloc"
+        | "VirtualFree"
         | "VirtualQuery"
         | "AddVectoredExceptionHandler" => "KERNEL32.dll",
         "CreateCompressor" | "CreateDecompressor" | "Compress" | "Decompress"
@@ -264,6 +265,7 @@ fn library(name: &str) -> Option<&str> {
         | "FillRect"
         | "GetClassNameW"
         | "GetClientRect"
+        | "EnableWindow"
         | "GetDlgItem"
         | "GetDlgItemTextW"
         | "GetMessageW"

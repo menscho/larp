@@ -120,7 +120,7 @@ impl<'a> Check<'a> {
         self.scopes.push(HashMap::default());
         match (op, args) {
             ("do", [keep, _]) => {
-                self.declaration(keep)?;
+                self.declaration(keep, false)?;
             }
             ("if", [test, ..]) => {
                 self.typed(test, Ty::Bool)?;
@@ -184,8 +184,17 @@ impl<'a> Check<'a> {
 
     pub(super) fn as_dict(&self, n: &Node) -> Option<Origin> {
         match self.lookup(n.atom().ok()?)? {
-            Local::Dict(root) => Some(root),
+            Local::Dict(root, _) => Some(root),
             _ => None,
+        }
+    }
+    pub(super) fn valued(&self, n: &Node) -> Result<(Origin, Ty)> {
+        match self.lookup(n.name()?) {
+            Some(Local::Dict(root, Some(ty))) => Ok((root, ty)),
+            _ => Err(n.span.err(
+                "E_TYPE",
+                "expected a dict with values, use (dict NAME TYPE)",
+            )),
         }
     }
     pub(super) fn table(&self, n: &Node) -> Result<Origin> {
@@ -194,10 +203,13 @@ impl<'a> Check<'a> {
     }
 
     pub(super) fn dict(&mut self, args: &'a [Node<'a>], span: Span) -> Result<()> {
-        let (id, sizes) = match args {
-            [id, sizes @ ..] if sizes.len() <= 2 => (id, sizes),
-            _ => return Err(span.err("E_ARITY", "use (dict name [keys [bytes]])")),
-        };
+        let usage = || span.err("E_ARITY", "use (dict name [type] [keys [bytes]])");
+        let (id, args) = args.split_first().ok_or_else(usage)?;
+        let (value, sizes) = dict_args(args);
+        if sizes.len() > 2 {
+            return Err(usage());
+        }
+        let ty = value.map(|t| self.records.stored(t)).transpose()?;
         let size = |n: &Node| {
             let v = n.atom().ok().and_then(int_literal);
             let v = v.filter(|v| (1..=0x7fff_ffff).contains(v));
@@ -205,14 +217,23 @@ impl<'a> Check<'a> {
             v.map(|v| v as u64)
                 .ok_or_else(|| n.span.err("E_LENGTH", text))
         };
+        let root = Origin::Site(id.span.start);
         if let [count, rest @ ..] = sizes {
             let keys = size(count)?;
             let bytes = rest.first().map_or(Ok(16 * keys), size)?;
-            self.reserve(U64, ir::dict(keys, bytes).0, count.span)?;
+            let values = ty.map_or(0, |t| self.records.layout(t).1 * keys);
+            self.reserve(Ty::U(8), 8 * ir::dict(keys, bytes).0 + values, count.span)?;
         } else {
             self.body.tables += 1;
+            if let Some(t) = ty {
+                let bytes = ir::KEYS * self.records.layout(t).1;
+                if bytes > ir::LARGEST {
+                    return Err(span.err("E_LENGTH", "dict value is too large"));
+                }
+                self.body.lists.push(Some(bytes));
+            }
         }
-        self.bind(id, Local::Dict(Origin::Site(id.span.start)))
+        self.bind(id, Local::Dict(root, ty))
     }
     /// Find a key, or add it. A full dict traps at the whole form.
     pub(super) fn slot(&mut self, d: &'a Node<'a>, key: &'a Node<'a>) -> Result<Ty> {
@@ -273,6 +294,7 @@ impl<'a> Check<'a> {
                 "resize" => "(resize list length)",
                 "append" => "(append list item...)",
                 "pop" => "(pop list)",
+                "release" => "(release list)",
                 _ => "(clear list)",
             };
             span.err("E_ARITY", format!("use {usage}"))
@@ -287,7 +309,7 @@ impl<'a> Check<'a> {
                 return Ok(U64);
             }
             ("pop", []) => return Ok(ty),
-            ("clear", []) => {}
+            ("clear" | "release", []) => {}
             ("resize", [n]) => {
                 self.typed(n, U64)?;
             }
@@ -391,8 +413,11 @@ impl<'a> Check<'a> {
                 Ok(ty)
             }
             ("field", [object, key]) => {
-                let of = self.scalar(object, None)?;
-                self.field(of, key)
+                let of = match self.handle(object) {
+                    Some(t) => t,
+                    None => self.scalar(object, None)?,
+                };
+                self.field(of.object().unwrap_or(of), key)
             }
             ("variant", [name, key]) => {
                 let (ty, Shape::Enum(tags)) = named(name)? else {

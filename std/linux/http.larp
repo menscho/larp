@@ -1,0 +1,15 @@
+(import "std/net")
+(extern "linux" net
+  (_http_time "host_linux" ((nr i64) (id i64) (t (rw i64)) (zero i64)) i64))
+
+(fn _http_clock () u64
+  (buf t i64 2)
+  (let _ (_http_time 228 1 t 0))
+  (+ (* (u64 (get t 0)) 1000) (/ (u64 (get t 1)) 1000000)))
+
+(fn _http_poll ((web (rw Http)) (ms i32)) i64
+  (list all NetPoll 32767)
+  (for x web (push all (new NetPoll (field x _socket) 256 0)))
+  (let n (net_wait all (u32 ms)))
+  (for i 0 (len web) (put web i _ready (get all i ready)))
+  n)

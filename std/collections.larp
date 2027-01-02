@@ -1,0 +1,34 @@
+(fn swap_at ((xs (rw T)) (i u64) (j u64)) void
+  (let x (get xs i))
+  (put xs i (get xs j))
+  (put xs j x))
+
+(fn reverse ((xs (rw T))) void
+  (for i 0 (/ (len xs) 2) (swap_at xs i (- (len xs) 1 i))))
+
+(fn fill_all ((xs (rw T)) (v T)) void
+  (for i 0 (len xs) (put xs i v)))
+
+(fn first_or ((xs (ro T)) (fallback T)) T
+  (if (== (len xs) 0) fallback (get xs 0)))
+
+(fn last_or ((xs (ro T)) (fallback T)) T
+  (if (== (len xs) 0) fallback (get xs (- (len xs) 1))))
+
+(fn pop_or ((xs (list T)) (fallback T)) T
+  (if (== (len xs) 0) fallback (pop xs)))
+
+(fn swap_remove ((xs (list T)) (i u64)) T
+  (let v (get xs i))
+  (let last (pop xs))
+  (if (< i (len xs)) (put xs i last))
+  v)
+
+; Push to back. Each item crosses to the front list at most once.
+(fn queue_front ((front (ro T)) (back (ro T)) (fallback T)) T
+  (if (== (len front) 0) (first_or back fallback) (get front (- (len front) 1))))
+
+(fn dequeue_or ((front (list T)) (back (list T)) (fallback T)) T
+  (if (== (len front) 0)
+    (while (> (len back) 0) (push front (pop back))))
+  (pop_or front fallback))

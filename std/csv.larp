@@ -1,0 +1,58 @@
+; Field offsets refer to decoded bytes in text. Next row starts at the result.
+(struct CsvField (start u64) (end u64))
+(result CsvRow u64)
+
+(fn _csv_error ((at u64) (text (list u8)) (fields (list CsvField))) CsvRow
+  (clear text)
+  (clear fields)
+  (err CsvRow at))
+
+(fn csv_read ((src (ro u8)) (at u64) (text (list u8)) (fields (list CsvField))) CsvRow
+  (clear text)
+  (clear fields)
+  (let n (len src))
+  (if (> at n) (return (err CsvRow at)))
+  (if (== at n) (return (ok CsvRow n)))
+  (var i at)
+  (while true
+    (let start (len text))
+    (if (and (< i n) (== (get src i) '"'))
+      (do
+        (+= i 1)
+        (while true
+          (let j (+ i (find_eq (slice src i n) '"')))
+          (if (== j n) (return (_csv_error n text fields)))
+          (append text (slice src i j))
+          (set i (+ j 1))
+          (if (or (== i n) (!= (get src i) '"')) (break))
+          (push text '"')
+          (+= i 1)))
+      (do
+        (let from i)
+        (while (< i n)
+          (let c (get src i))
+          (if (or (== c ',') (== c 10) (== c 13) (== c '"')) (break))
+          (+= i 1))
+        (append text (slice src from i))))
+    (push fields (new CsvField start (len text)))
+    (if (== i n) (break))
+    (let sep (get src i))
+    (+= i 1)
+    (if (== sep 10) (break))
+    (if (and (== sep 13) (< i n) (== (get src i) 10))
+      (do (+= i 1) (break)))
+    (if (!= sep ',') (return (_csv_error (- i 1) text fields))))
+  (ok CsvRow i))
+
+; Quoting empty fields distinguishes one empty cell from an empty file.
+(fn csv_write_field ((src (ro u8)) (out (list u8))) void
+  (var quote (== (len src) 0))
+  (for c src
+    (if (or (== c ',') (== c '"') (== c 10) (== c 13))
+      (do (set quote true) (break))))
+  (if (not quote) (do (append out src) (return)))
+  (push out '"')
+  (for c src
+    (if (== c '"') (push out c))
+    (push out c))
+  (push out '"'))

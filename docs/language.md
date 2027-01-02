@@ -33,7 +33,7 @@ Functions can call themselves and each other. Every activation has its own varia
 
 At most 100,000 calls of one group of mutually recursive functions can be active at a time. The next call traps with `R_STACK` at its position. The compiler sizes the stack for this depth, so a deep recursion never crashes. Buffers of a recursive function may take 64 MiB per activation. Native executables reserve addresses for all levels and the system supplies memory for those that the program touches. `growing_bytes` in the report is the most this can become. `storage_bytes` does not contain it, `--max-storage` counts both. If the system has no memory left, the program traps with `R_MEMORY`. Recursive programs run in the evaluator and with the fast backend.
 
-One uppercase letter that is no declared type stands for any type in a signature.
+One uppercase letter that is no declared type stands for a scalar or named value type in a signature.
 
 ```larp
 (fn most ((a T) (b T)) T (if (> a b) a b))
@@ -98,7 +98,7 @@ Buffer sums take a name or slice. Unsigned elements and Boolean true counts prod
 
 ## Numbers
 
-The integer types are `u8`, `u16`, `u32`, `u64` and their signed `i` counterparts. The float types are `f32` and `f64`. Literals default to `u64` for nonnegative integers, `i64` for negative integers, and `f64` for decimals with a point or exponent. Hexadecimal integers use `0x` and have no sign. `'a'` is the ASCII code of a character, a `u8` by default. An expected numeric type can determine a literal's type, for example in a function argument or assignment. A binary operation checks its right operand against its left operand. Use `(i32 x)` or another type name for an explicit conversion.
+The integer types are `u8`, `u16`, `u32`, `u64` and their signed `i` counterparts. The float types are `f32` and `f64`. Literals default to `u64` for nonnegative integers, `i64` for negative integers, and `f64` for decimals with a point or exponent. Hexadecimal integers use `0x` and have no sign. `'a'` is the ASCII code of a character, a `u8` by default. An expected numeric type can determine a literal's type, for example in a function argument or assignment. A binary operation checks its right operand against its left operand. If there is no expected numeric type, a literal on the left can take its type from a named scalar, numeric cast, element read from a named buffer or list, or typed dictionary lookup on the right. This preserves operand order. Out-of-range literals are errors. Use `(i32 x)` or another type name for an explicit conversion.
 
 | Operands | Forms |
 | --- | --- |
@@ -147,7 +147,7 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
   (and (== (get bytes 1) 1) (== (get bytes 3) 0)))
 ```
 
-`(buf name T count)` declares a zero-initialized, fixed-size array of scalars or named values. Its count must be a positive integer literal. The single-threaded backend reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer packs eight elements per byte, rounding up separately for each declaration. Lengths and indices still count elements. A Boolean slice may start on any bit. There is no implicit clone, allocation on a user heap, or hidden reference count.
+`(buf name T count)` declares a zero-initialized, fixed-size array of scalars or named values. Its count must be a positive integer literal. The compiler reserves space for each live buffer. Repeated entries zero the contents again. A Boolean buffer uses one byte per element. Lengths and indices count elements.
 
 `(len b)` yields a `u64` length. `(get b i)` reads a scalar. `(put b i x)` writes one, after checking the index and then evaluating `x`. `(+= (get b i) x)` and the other updates change an element in place. They evaluate `b` and `i` once, check the index, read the old value and then evaluate `x`. The index is `u64` and must be less than the length. A slice `(slice b start end)` borrows the half-open range satisfying `0 <= start <= end <= len`. Checks known to fail for literal indices on fixed buffers are diagnosed during checking. Other accesses are guarded at runtime. Zero-length slices are valid.
 
@@ -166,6 +166,20 @@ A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutati
 
 This program passes `--max-storage 1024`. The same program fails `--max-bytes 1024` because the declarations total 2048 bytes.
 
+## Typed dictionaries
+
+```larp
+(dict counts u64)
+(for w (words) (insert counts w (+ (lookup counts w 0) 1)))
+(for i 0 (len counts)
+  (let w (key counts i))
+  (print w " " (lookup counts w 0)))
+```
+
+A declaration `(dict d T)` creates a growing table with values of a stored type T, including records. A function takes it as `(d (dict T))`. The key rules and insertion order are the same as for a growing dict. `(insert d k v)` evaluates the key view or integer and the value before adding or replacing the entry. A view is read at insertion time. `(lookup d k fallback)` evaluates the fallback only for missing keys and does not add them. Use `len`, `find` and `key` as usual. A typed table rejects `slot`, which would add a key without a value. The reported growth budget includes space for up to 2^26 values.
+
+For a fixed table use `(dict scores i64 100 2000)`. It stores up to 100 keys using up to 2000 key bytes, plus 100 values. Omitting the last number reserves 16 key bytes per key. A fixed table counts against the buffer budget and can be local to a recursive function. Inserting a new key beyond either limit traps with `R_DICT`. Replacing a value still works at capacity.
+
 ## Growing memory
 
 ```larp
@@ -178,7 +192,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 (print out)
 ```
 
-`(list name T)` declares an empty list. Its elements never move, because the program reserves the addresses at the start and the system supplies memory for the parts in use. There is no heap, no garbage collector and nothing to free. Memory that a list has used stays with it until the program ends.
+`(list name T)` declares an empty list. Its elements never move, because the program reserves the addresses at the start and the system supplies memory for the parts in use. The address range stays reserved. `(clear xs)` drops the length and keeps the bytes. `(release xs)` zeroes the current elements and drops the length. Existing slices still refer to the same addresses and see the zeros. Previously removed elements beyond the current length are unaffected. Windows x64 decommits whole pages and Linux x64 requests that the kernel discard them. Other targets and the evaluator zero the bytes. Release does not lower the declared storage budget.
 
 | Form | Meaning |
 | --- | --- |
@@ -187,6 +201,7 @@ This program passes `--max-storage 1024`. The same program fails `--max-bytes 10
 | `(append xs item...)` | Add all items, after evaluating them. A `u8` list takes everything that `print` takes, without a line feed. Other lists take buffers and views of their type |
 | `(resize xs n)` | Set the length. New elements are zero |
 | `(clear xs)` | Set the length to zero |
+| `(release xs)` | Zero the current elements, discard whole pages where supported and set the length to zero |
 
 Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
 
@@ -212,7 +227,33 @@ Recursion, lists and dicts without a size work on all console targets. Native pr
     (return)))
 ```
 
-`growing_bytes` in the report is the most that lists, growing dicts and recursive calls can add to `storage_bytes`. `--max-storage` counts both. `--max-bytes` counts it too. Programs with these features run in the evaluator and with the fast backend.
+`growing_bytes` in the report is the most that lists, growing dicts, heap objects and recursive calls can add to `storage_bytes`. `--max-storage` counts both. `--max-bytes` counts it too. Programs with these features run in the evaluator and with the fast backend.
+
+## Individual heap objects
+
+`(new S ...)` constructs a struct value. Assigning that value copies it. Wrap a struct value in `box` or `shared` to allocate a single mutable object. Both support ordinary field reads and updates, including nested fields. A `let` fixes the binding and still allows field updates.
+
+```larp
+(struct Counter (value u64))
+(fn make ((n u64)) (shared Counter) (shared (new Counter n)))
+(fn inc ((p (shared Counter))) void (+= (field p value) 1))
+(let a (make 41))
+(let b a)
+(let c (box (unbox a)))
+(inc b)
+(print (field a value) " " (field b value) " " (field c value))
+```
+
+This prints `42 42 41`. `(unbox a)` copies the current struct value from either kind of object and leaves the object alive.
+
+- A `(shared S)` binding can be copied, returned or reassigned with `set` on a `var`. Each copy refers to the same object. Replacing a binding leaves other copies intact. The last owner releases the block. The compiler skips reference counting for short borrows and aliases of fixed bindings.
+- A `(box S)` has one owner. Pass its name to a function to borrow it for the call, at most once in that call. The callee can change fields. It cannot keep or return a borrowed box. Return a fresh box, use a local box as the final value of its declaring block, or use `(return name)` to transfer a local box to the caller. A box binding cannot be reassigned or copied.
+- Arguments and updates evaluate left to right. An update selects the object and reads the old field before running its right operand. If that operand replaces a shared variable, the write still goes to the original object. Field reads produce values. There are no persistent borrows of fields.
+- Object handles are local bindings, explicitly typed parameters and function results. They cannot be stored inside structs, results, lists, buffers or dictionaries, converted to integers, passed to external functions or sent to a parallel worker. These restrictions prevent reference cycles and cross-thread ownership.
+
+Blocks are reused by size on normal scope exit, return, break and continue. For locals that cannot escape a nonrecursive function, the compiler can assign a fixed offset in the heap arena and skip allocation and release inside a loop. Reassigning a `(shared Counter)` still allows a local `(box Counter)` to use a fixed offset.
+
+A box uses the struct size rounded up to eight bytes. A shared object adds one eight-byte reference count. The compiler includes a conservative bound for live blocks and temporaries in `growing_bytes`, `--max-bytes` and `--max-storage`. Recursive functions count each possible activation. The arena grows on demand. Its address takes eight bytes of `storage_bytes`. Dynamic allocation also needs an eight-byte cursor and one eight-byte free list head per block size.
 
 ## Keys
 
@@ -373,13 +414,63 @@ A `window` runs one Windows dialog until closed. The compiler generates a static
 A window needs a literal title and one or more controls. Each control takes a unique local identifier and a literal caption. `label` displays text, `input` is a single-line text edit, `output` is a selectable read-only field and `button` triggers a handler. Put one to four controls in a `row` to split the width evenly. Other controls occupy their own row. The fixed layout supports at most 64 controls and 65,534 bytes of template data. Choose a number of rows and caption lengths that fit the target display.
 
 - Each button needs one `(on button actions...)` handler. An optional `(on start actions...)` runs when the window opens. `start` is reserved as a control name. Handlers return void. They can mutate surrounding variables. A local buffer starts zeroed on every event. `(close)` requests closure after the current action. Escape and the title-bar close button also close the window.
+- `(enable id bool)` enables or disables a control in an event handler. Disabled controls ignore user input. See [counter](../examples/counter.larp).
 - `(show id value)` accepts a text literal, integer or Boolean. `(show_hex id bytes)` displays up to 128 bytes. Both target a label, output or button. `(read_text input dst)` writes UTF-8 to a writable byte buffer without a terminator, and returns the byte count as `u64`. Use `(slice dst 0 n)`. Empty input yields zero. Insufficient capacity traps with `R_BOUNDS`.
 - Text literals for controls are limited to 1,024 UTF-16 code units, with no NUL or leading U+FFFF. Input is limited to 1,024 UTF-16 units. A 3,072-byte buffer accommodates any valid text of that size. The [fingerprint example](../examples/fingerprint.larp) handles Unicode. The edit control retains its own copy.
 - The [event loop](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage) blocks when idle and uses [dialog keyboard navigation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-isdialogmessagew). All actions run on the same thread. Long computations can block input. A basic window runs alone. Use the 0.5 windows group for multiple simultaneous dialogs. `break` and `continue` cannot target loops outside the handler. GUI failures trap with `R_UI`. A GUI-only process can lack a standard error handle.
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, they work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. The JSON, text and collection modules and UTC date functions are portable. Linux x64 also supports `std/file`, the clock and sleep functions of `std/time`, TCP in `std/net` and the server in `std/http`. Local time zone conversion, the HTTP client, `std/sql` and `std/process` require Windows x64.
+
+### CSV
+
+`(import "std/csv")` provides a portable byte-oriented reader and writer. See [the complete example](../examples/csv.larp).
+
+```larp
+(import "std/csv")
+(list text u8)
+(list fields CsvField)
+(let row (csv_read "one,\"two,three\"" 0 text fields))
+(if (is_ok row)
+  (print (slice text (get fields 1 start) (get fields 1 end))))
+```
+
+`(csv_read src at text fields)` reads one row beginning at byte `at` in a read-only byte view. It replaces the output lists with decoded bytes and half-open byte ranges in those bytes. The result `CsvRow` holds the next offset on success. At the end of the input it returns the same offset and zero fields. On malformed input or an offset past the end, both lists are empty and the error is the offending offset. An unclosed quote points at the end of the input.
+
+The separator is a comma. LF and CRLF end records outside quotes. The final newline is optional. A blank line contains one empty field. Quoted fields allow commas, CR and LF and encode a literal quote with two quotes. Spaces are data. A bare CR outside quotes, a quote inside an unquoted field or extra bytes after the closing quote fail the row.
+
+`(csv_write_field src out)` appends one field to a byte list. It quotes empty fields and fields containing a comma, CR, LF or quote. Supply separators and record endings separately. The functions do no character conversion. List growth is subject to the normal list limits.
+
+### Text and collections
+
+~~~larp
+(import "std/text")
+(import "std/collections")
+(list out u8)
+(trim "  abc  " out)
+(append out " ")
+(hex_u64 255 out)
+(print out)
+(reverse out)
+(print out)
+~~~
+
+The text helpers operate on byte views. starts_with, ends_with and contains return bool. text_find gives the first byte offset or the input length when absent. An empty needle matches at zero. trim, lower, upper, replace_all, pad_left and hex_u64 append to a separate u8 list. Trimming and case changes are ASCII only. Empty search text in replace_all copies the source unchanged. pad_left measures width in bytes.
+
+Generic swap_at, reverse and fill_all mutate a writable view. first_or and last_or read a view, pop_or removes the last element of a list, and each takes an eagerly evaluated fallback. swap_remove replaces the indexed item with the last one and returns the removed item. Invalid indices trap. Run larp doc with a function name for its arguments.
+
+Use two distinct lists of the same element type for a FIFO queue. Push onto the back list. When the front list is empty, the next dequeue moves the back list into it in reverse order. Each item moves at most once, so insertion and removal take constant amortized time. For bounded lists give the front at least as much capacity as the back. Both operations below evaluate the default even when the queue has items.
+
+~~~larp
+(import "std/collections")
+(list front i64)(list back i64)
+(push back 10)(push back 20)
+(print (queue_front front back -1))
+(print (dequeue_or front back -1))
+(push back 30)
+(print (dequeue_or front back -1))
+~~~
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
@@ -427,9 +518,11 @@ All but `time_text` and `time_read` have the effect `time`.
 | `(file_rename from to)` | Rename a file and replace an existing one in one step |
 | `(dir_read_all path xs)` | Append the names in a folder to a `u8` list, one per line, those of folders with a `/` at the end |
 
-Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
+Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8. Linux x64 accepts up to 4095 bytes excluding the terminator. Windows paths have at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
 
 ### Connections
+
+On Linux x64 use a numeric IPv4 address or `::1`. Connect also accepts `localhost` for `127.0.0.1`, and an empty listen address binds all IPv4 interfaces. The DNS example below requires Windows.
 
 ```larp
 (import "std/net")

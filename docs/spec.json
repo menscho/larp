@@ -8,7 +8,7 @@
   "program": [
     "(fn NAME ((PARAM TYPE) ...) RESULT [(! EFFECT ...)] BODY...)",
     "(test NAME BODY...)",
-    "Optional trailing void statements for an implicit main"
+    "Optional top-level statements in source order for an implicit main"
   ],
   "entry": "Write statements and definitions at the top level, in any order, or define (fn main () i32 ...). Implicit main returns 0.",
   "types": {
@@ -25,8 +25,8 @@
       "f32",
       "f64"
     ],
-    "result": "scalar, named value or void",
-    "parameter": "scalar, named value, (ro ELEMENT), (rw ELEMENT), (list ELEMENT) or dict. ELEMENT is a scalar or named value. One uppercase letter that is no declared type, such as T, stands for any type. Each call decides it from its arguments, bare numbers last.",
+    "result": "scalar, named value, (box STRUCT), (shared STRUCT) or void",
+    "parameter": "scalar, named value, (box STRUCT), (shared STRUCT), (ro ELEMENT), (rw ELEMENT), (list ELEMENT), dict or (dict ELEMENT). ELEMENT is a scalar or named value. One uppercase letter that is no declared type, such as T, stands for an element type. Each call decides it from its arguments, bare numbers last.",
     "named": [
       "struct",
       "enum",
@@ -38,7 +38,7 @@
       "true",
       "false"
     ],
-    "numeric": "Decimal integer, 0x hex integer without a sign, or decimal float. Literals adopt expected numeric type and round once. Default u64 for positive, i64 for negative integer, f64 for decimal float. Binary RHS follows LHS. No implicit promotion of bindings.",
+    "numeric": "Decimal integer, 0x hex integer without a sign, or decimal float. Literals adopt expected numeric type and round once. Default u64 for positive, i64 for negative integer, f64 for decimal float. Binary RHS follows LHS. Without an expected type a leading literal can follow a name, cast, get or lookup on the right. No implicit promotion of bindings.",
     "text": "JSON string accepted by print, hash data, u8 view operands and UI text. Hashes use the exact UTF-8 bytes without a terminator.",
     "char": "'a' ' ' '\\n' '\\r' '\\t' '\\0' '\\\\' '\\'' '\\\"' are ASCII codes. Default u8, or the expected integer type."
   },
@@ -60,6 +60,10 @@
     "native": "functions declared with extern"
   },
   "modules": {
+    "std/csv": [
+      "(csv_read SRC AT TEXT FIELDS) -> CsvRow. Decode one record at byte AT into lists of u8 and CsvField(start,end). ok holds the next offset, err the invalid byte. Both lists are cleared at EOF or on error.",
+      "(csv_write_field SRC OUT) -> void. Append one encoded field to a u8 list without a delimiter."
+    ],
     "std/time": [
       "(time_ms) -> i64, milliseconds since 1970 in UTC",
       "(time_ns) -> i64, nanoseconds of a clock that never goes back, for differences",
@@ -108,14 +112,19 @@
       "(sql_is_open DB) -> bool",
       "(sql_run DB SQL) -> bool, statements without values and rows",
       "(sql_query DB SQL) -> SqlQuery, one statement",
-      "(sql_put_i64 QUERY U64_FROM_1 I64) -> bool, also sql_put_f64, sql_put_text, sql_put_blob for the ? of the statement",
+      "(sql_put_i64 QUERY U64_FROM_1 I64) -> bool, bind an integer to a ? parameter",
+      "(sql_put_f64 QUERY U64_FROM_1 F64) -> bool, bind a floating point number",
+      "(sql_put_text QUERY U64_FROM_1 TEXT) -> bool, bind UTF-8 text",
+      "(sql_put_blob QUERY U64_FROM_1 BYTES) -> bool, bind raw bytes",
       "(sql_next QUERY) -> i64, 1 for the next row, 0 at the end, -1 on failure",
-      "(sql_get_i64 QUERY U64_FROM_0) -> i64, also sql_get_f64",
+      "(sql_get_i64 QUERY U64_FROM_0) -> i64",
+      "(sql_get_f64 QUERY U64_FROM_0) -> f64",
       "(sql_get_text QUERY U64_FROM_0 U8_LIST) -> void, appends a text or blob",
       "(sql_null QUERY U64_FROM_0) -> bool",
       "(sql_again QUERY) -> bool, same values until replaced",
       "(sql_end QUERY) -> bool",
-      "(sql_changes DB) -> i64, rows changed last. (sql_last_row DB) -> i64",
+      "(sql_changes DB) -> i64, rows changed last",
+      "(sql_last_row DB) -> i64, last inserted row ID",
       "(sql_error DB U8_LIST) -> void, appends the last message",
       "(sql_close DB) -> bool, ends its queries"
     ],
@@ -124,9 +133,37 @@
       "(json_find TEXT NODES OBJECT NAME) -> u64 node of the value, (len NODES) if missing",
       "(json_item NODES ARRAY K) -> u64 node, (len NODES) if missing",
       "(json_count NODES NODE) -> u64 values in an object or array",
-      "(json_i64 TEXT NODES NODE) -> JsonI64, (json_f64 ...) -> JsonF64, results for is_ok and unwrap",
+      "(json_i64 TEXT NODES NODE) -> JsonI64, a result for is_ok and unwrap",
+      "(json_f64 TEXT NODES NODE) -> JsonF64, a result for is_ok and unwrap",
       "(json_text TEXT NODES NODE U8_LIST) -> bool, appends the decoded text",
       "(json_append U8_LIST TEXT) -> void, appends a text in quotes"
+    ],
+    "std/text": [
+      "(starts_with TEXT PREFIX) -> bool",
+      "(ends_with TEXT SUFFIX) -> bool",
+      "(text_find TEXT PART) -> u64 first byte index or length if absent",
+      "(contains TEXT PART) -> bool",
+      "(trim TEXT OUT) append without ASCII whitespace around it",
+      "(lower TEXT OUT) append with ASCII letters in lower case",
+      "(upper TEXT OUT) append with ASCII letters in upper case",
+      "(replace_all TEXT OLD NEW OUT) append non-overlapping replacements, empty OLD leaves TEXT unchanged",
+      "(pad_left TEXT WIDTH BYTE OUT) append with leading fill bytes to at least WIDTH bytes",
+      "(hex_u64 VALUE OUT) append lowercase hexadecimal without leading zeros"
+    ],
+    "std/collections": [
+      "(swap_at XS I J) exchange two elements",
+      "(reverse XS) reverse a writable view",
+      "(fill_all XS VALUE) fill a writable view",
+      "(first_or XS DEFAULT) -> first element or DEFAULT",
+      "(last_or XS DEFAULT) -> last element or DEFAULT",
+      "(pop_or LIST DEFAULT) -> last element removed or DEFAULT",
+      "(swap_remove LIST INDEX) -> removed value, replace it with the last one",
+      "(queue_front FRONT BACK DEFAULT) -> oldest item or DEFAULT, without removal",
+      "(dequeue_or FRONT BACK DEFAULT) -> remove oldest item or return DEFAULT. Enqueue with (push BACK VALUE)"
+    ],
+    "std/process": [
+      "(env_get NAME U8_LIST) -> bool, appends the UTF-8 environment variable value",
+      "(process_run CMD U8_LIST) -> i64 exit code or -1. Appends stdout and stderr to the list"
     ]
   },
   "forms": {
@@ -152,11 +189,14 @@
     "exit": "(exit I32) -> end the program with this status after flushing output. Effect out.",
     "assert": "(assert BOOL) -> void, trap on false",
     "buf": "(buf NAME ELEMENT POSITIVE_INT_LITERAL) -> void, zeroed, fixed length",
-    "dict": "(dict NAME [KEYS [KEY_BYTES]]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Without sizes it grows. Keep values in buffers or lists indexed by slot. Pass it to a parameter of type dict.",
+    "dict": "(dict NAME [T] [KEYS [KEY_BYTES]]) -> void. Empty table of at most KEYS distinct keys with KEY_BYTES in total, positive integer literals, default 16 bytes per key. Without sizes it grows. With T, stores a value of type T per key. Parameter type is dict without values or (dict T) with values.",
     "push": "(push LIST ELEMENT) -> u64 position of the new last element, can be ignored. R_LIST at the limit.",
     "pop": "(pop LIST) -> the removed last element, can be ignored. R_BOUNDS if empty.",
     "append": "(append LIST ITEM...) -> void. A u8 list takes the items of print as text, other lists take buffers and views of their type. Push single elements. R_LIST at the limit.",
     "resize": "(resize LIST U64_LENGTH) -> void. New elements are zero. R_LIST at the limit.",
+    "insert": "(insert DICT KEY VALUE) -> void, add or replace a typed value",
+    "lookup": "(lookup DICT KEY DEFAULT) -> value, only evaluates DEFAULT for an absent key",
+    "release": "(release LIST) -> void, zero current elements and clear length. Native x64 Windows and Linux can discard whole pages.",
     "clear": "(clear LIST) -> void, length zero",
     "slot": "(slot DICT KEY) -> u64 position of the key, added at the end if missing. KEY is a u8 view, text or an integer, which counts as its 64-bit value in 8 bytes. R_DICT when full.",
     "find": "(find DICT KEY) -> u64 position, or (len DICT) if missing",
@@ -191,6 +231,7 @@
     "window": "(window TITLE CONTROL... HANDLER...) -> void. One active native window. Effect ui.",
     "on": "(on BUTTON_ID_OR_start BODY...) in window. One synchronous void handler per button. Optional start handler.",
     "show": "(show ID TEXT_OR_INTEGER_OR_BOOL) -> void. In a handler update label, button or output.",
+    "enable": "(enable ID BOOL) -> void. Enable or disable a control in a window handler.",
     "show_hex": "(show_hex ID U8_BUFFER) -> void. Up to 128 bytes, lowercase hex.",
     "read_text": "(read_text INPUT_ID WRITABLE_U8_BUFFER) -> u64. UTF-8 bytes written, no terminator. Trap on insufficient room.",
     "close": "(close) -> void. Request close after the current action.",
@@ -201,7 +242,10 @@
     "extern": "(extern \"LIBRARY.dll\" (NAME [\"SYMBOL\"] ((PARAM TYPE) ...) RESULT) ...) declares functions of a Windows library. TYPE is a scalar, (ro T), (rw T), (text u8) or (text u16) for a text ending with a zero, or (len PARAM), which the call leaves out. null is no buffer. RESULT is a scalar or void, void ignores it. Effect native. A wrong declaration breaks memory safety.",
     "struct": "(struct NAME (FIELD TYPE) ...) declares 1 to 64 fields. TYPE is a scalar or an earlier named type. A value holds at most 1024 scalars.",
     "new": "(new NAME VALUE ...) constructs a struct in field order.",
-    "field": "(field STRUCT FIELD) reads a field by name.",
+    "box": "(box STRUCT_VALUE) allocates an individual object with one owner. Borrow in a call or return a local owner. No copies or rebinding.",
+    "shared": "(shared STRUCT_VALUE) allocates a reference-counted object. Copying its handle shares mutations. Use handles only in local bindings, explicit parameters and results. Blocks are automatically reused and count toward growing_bytes.",
+    "unbox": "(unbox OBJECT) copies the struct value from a box or shared object.",
+    "field": "(field STRUCT_OR_OBJECT FIELD) reads a field by name. Object fields are writable even through let and parameter bindings.",
     "enum": "(enum NAME TAG ...) declares 1 to 64 variants.",
     "variant": "(variant NAME TAG) constructs a typed enum. Compare using == and !=. Where NAME is expected, TAG alone is enough.",
     "result": "(result NAME TYPE) declares a success value or u64 error code.",
@@ -339,7 +383,7 @@
   },
   "arithmetic": "Integer + - * neg wrap, +! -! *! trap on overflow, signed >> is arithmetic. Integer division truncates toward zero. Zero divisor, signed MIN / -1 or MIN % -1 and out-of-range shift counts trap. min and max ignore a NaN operand and order -0 below +0.",
   "streams": "Use in for, sum and count. Hashing also accepts chunks. Capacity is a positive literal in bytes. Body cannot read stdin or call input functions. Leaving early discards buffered input. continue skips the current item. A line or word view ends with its iteration.",
-  "memory": "Lists and sizeless dicts reserve addresses and commit pages on demand, elements never move and nothing is freed. Buffer budgets exclude stack, OS objects, code and padding. Reuse disjoint typed spans, including holes. Immutable string literals are read-only u8 views. --max-storage also caps optional stdout buffering.",
+  "memory": "Lists and sizeless dicts reserve addresses and commit pages on demand, elements never move. release zeroes active list elements and may discard pages, keeping addresses reserved. Buffer budgets exclude stack, OS objects, code and padding. Reuse disjoint typed spans, including holes. Immutable string literals are read-only u8 views. --max-storage also caps optional stdout buffering.",
   "limits": {
     "file_bytes": 4194304,
     "nodes": 250000,
@@ -354,8 +398,8 @@
     "list_bytes_recursive": 33554432
   },
   "report": {
-    "storage_bytes": "Static buffer payload after reusing disjoint lifetimes. Limit with --max-storage N.",
-    "growing_bytes": "Most memory that lists, growing dicts and recursive calls can add to storage_bytes. Committed only when touched. --max-storage and --max-bytes count it.",
+    "storage_bytes": "Static buffer payload after reuse, plus the arena address and any object allocator state. Limit with --max-storage N.",
+    "growing_bytes": "Most memory that lists, growing dicts, heap objects and recursive calls can add to storage_bytes. Committed only when touched. --max-storage and --max-bytes count it.",
     "buffer_bytes": "Reachable declared bytes including stream scratch. Limit with --max-bytes N.",
     "up_to_date": "Build only. True when the output file already had the right bytes.",
     "uses_ui": "Reported when using UI or CNG. True for a reachable window.",
@@ -375,6 +419,7 @@
     "larp doc [NAME]",
     "larp spec",
     "larp serve",
+    "larp fix FILE [--write] [--all] [--json]",
     "larp compact FILE",
     "larp optimize FILE [--json]",
     "larp gentests FILE [--json]",
@@ -397,15 +442,16 @@
       "optimize",
       "gentests"
     ],
-    "open": "{op, source, [max_bytes], [max_storage], [reply], [run]} -> rev. One document. Limits stay until changed.",
-    "apply": "{op, base, edits, [reply], [run], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME}, where extern and import go by the text behind them, or {script: \"statements\"}. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request is safe.",
+    "open": "{op, source, [max_bytes], [max_storage], [reply], [run or cases]} -> rev. One document. Limits stay until changed.",
+    "apply": "{op, base, edits, [reply], [run or cases], [diff]} -> rev and changed names. edits are {put: \"definitions\"}, {drop: NAME}, where extern and import go by the text behind them, or {script: \"statements\"}. Alternatively use up to 64 {replace:[OLD,NEW]} edits. Each OLD must be nonempty and match exactly once in the original text. Matches cannot overlap. All or nothing. A stale base gives E_STALE with the current rev. Repeating the last request with its base is safe.",
+    "cases": "On run, open or apply use cases instead of run. Supply 1..64 objects with required stdout and optional stdin, args, encoding, stderr (default empty), exit (default 0), fuel and max_output. Compare exact bytes and unsigned exit codes in fresh evaluator states. At most 10000000000 steps total. Returns {passed:N} under result for run or result.cases for edits. First mismatch gives E_CASE and prevents a commit.",
     "run": "{op, source, run:{stdin, args, tests, fuel, max_output, encoding}} or run inside open and apply. Evaluates in, out and args programs without a build. status is exited, declined with the operation, native with the library function in call, fuel, output or storage.",
     "diff": "diff:true samples up to 512 inputs for each changed pure function with scalar parameters. same:N agreed on N inputs, which is no proof. Otherwise args is a small input with the old and new result. Callers are listed only if their results changed.",
     "reply": "brief (default for apply) or full",
     "patch": "{op, source} replaces one fn.",
     "errors": "ok:false with diagnostics. The document keeps its last valid state. Unknown fields fail with E_REQUEST."
   },
-  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that the checker accepted. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_LIST list at its limit, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds. E_LIBRARY for a library or function that this system lacks.",
+  "diagnostic": "diagnostics lists up to 10 errors, at most one per function. start and end are zero-based UTF-8 byte offsets, end exclusive. line and byte column are one-based. file names an imported file. Optional usage shows the expected form, similar a likely name, and fix a repair {start,end,replacement} that reduced the error count. When fix.requires_review is true, verify the value range before applying the conversion. Runtime traps print CODE@BYTE to stderr and exit 101, write errors exit 102. R_DECIMAL malformed stream number, R_BOUNDS index or empty scratch, R_DICT full dict, R_STACK recursion too deep, R_LIST list at its limit, R_MEMORY system out of memory, R_CRYPTO, R_UI, R_OUTPUT for the stdout limit. E_TIMEOUT for supervised runs. E_UI for invalid window definitions. E_PLATFORM for unsupported builds. E_LIBRARY for a library or function that this system lacks.",
   "example": "(fn sq ((x u64)) u64 (!) (* x x)) (test sq12 (== (sq 12) 144)) (print (sq 12))",
   "windows": {
     "platform": "Windows 10+ for CNG, Windows 10 version 1703+ for UI.",
@@ -419,7 +465,7 @@
     "limits": "Up to 64 controls, 4 per row. Text literals up to 1024 UTF-16 units, no NUL or leading U+FFFF. Single-line input up to 1024 UTF-16 units. Reserve 3072 bytes for any valid input. IDs are local to a window. start is reserved.",
     "display": "Windows visual styles are on. Programs using UI without stdin or stdout use the GUI subsystem.",
     "aes": "u8 buffers or slices. Key is 32 bytes. Packet is exactly plaintext length plus 28. Optional authenticated data is external. Key and writable destination must each have separate storage.",
-    "optional": "file, directory, networking, credential, XPRESS, SQLite, worker and desktop operations require Windows. Imports, nominal values, UTF-8 and JSON also work with portable targets.",
+    "optional": "Linux x64 also provides std/file, clocks, TCP using numeric IPv4 or ::1, and HTTP servers. HTTPS clients, system DNS, credentials, XPRESS, SQLite, process control, concurrent workers and desktop operations require Windows. Text, collections and JSON are portable.",
     "data": "DATA and PATH are byte views or text. DEST is a distinct writable u8 view. For counted fallible operations UINT64_MAX means error, ignore all output bytes."
   },
   "backends": "run and build generate x64 code in the compiler without other tools. --backend fast always generates it, auto may store the output of a short program without input, direct requires that. --native uses all instructions of this CPU."

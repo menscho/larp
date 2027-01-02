@@ -67,6 +67,447 @@ fn rejects(src: &str, code: &str) {
 }
 
 #[test]
+fn shared_objects_alias_and_plain_values_copy() {
+    prints(
+        r#"(struct Counter (value u64))
+        (fn add ((c (shared Counter)) (n u64)) void (+= (field c value) n))
+        (fn keep ((c (shared Counter))) (shared Counter) c)
+        (let a (shared (new Counter 41)))
+        (let b a)
+        (let old (unbox a))
+        (add b 1)
+        (print (field a value) " " (field b value) " " (field old value))
+        (let c (keep (shared (new Counter 7))))
+        (add c 2)
+        (print (field c value))"#,
+        "",
+        "42 42 41\n9\n",
+    );
+}
+
+#[test]
+fn boxes_transfer_ownership_and_borrow_without_copying() {
+    prints(
+        r#"(struct Pos (x i8) (y f64))
+        (struct Item (tag u8) (pos Pos))
+        (fn make ((early bool)) (box Item)
+          (var p (box (new Item 3 (new Pos -2 1.5))))
+          (if early (return p))
+          (+= (field (field p pos) x) 1)
+          p)
+        (fn move_y ((p (box Item))) void (+= (field (field p pos) y) 2.0))
+        (let a (make false))
+        (let b (make true))
+        (move_y a)
+        (print (field (field a pos) x) " " (field (field b pos) x))
+        (print (field (field (unbox a) pos) y) " " (field (field b pos) y))
+        (print (field (make true) tag))"#,
+        "",
+        "-1 -2\n3.5 1.5\n3\n",
+    );
+}
+
+#[test]
+fn shared_objects_survive_rebinding_and_control_flow() {
+    prints(
+        r#"(struct C (n u64))
+        (fn choose ((n u64) (v (shared C))) (shared C)
+          (let temp (shared (new C n)))
+          (if (== n 0) (return v))
+          (cond ((== n 1) temp) (else (choose (- n 1) temp))))
+        (fn read_first ((x (shared C)) (y (shared C))) u64 (field x n))
+        (var a (shared (new C 6)))
+        (print (read_first a (do (set a (shared (new C 8))) (shared (new C 9)))))
+        (let old a)
+        (+= (field a n) (do (set a (choose 3 a)) 4))
+        (set a a)
+        (print (field old n) " " (field a n))
+        (set a (if true (do (let t (shared (new C 42))) t) old))
+        (print (field a n) " " (field (choose 0 a) n))"#,
+        "",
+        "6\n12 1\n42 42\n",
+    );
+}
+
+#[test]
+fn object_borrows_preserve_the_selected_value() {
+    prints(
+        r#"(struct C (n u64))
+        (fn first ((x (shared C)) (y u64)) u64 (+ (field x n) y))
+        (fn read_old ((stop bool)) u64
+          (var p (shared (new C 41)))
+          (let x (first (if stop (return 7) p) (do (set p (shared (new C 8))) 1)))
+          (+ x (field p n)))
+        (fn early () u64 (first (return 11) 0))
+        (fn discard ((_ (box C))) u64
+          (let _ (box (new C 99)))
+          (field _ n))
+        (print (read_old false) " " (read_old true) " " (early) " " (discard (box (new C 3))))"#,
+        "",
+        "50 7 11 3\n",
+    );
+}
+
+#[test]
+fn object_returns_transfer_one_owner() {
+    prints(
+        r#"(struct C (n u64))
+        (fn make ((n u64)) (shared C)
+          (let a (shared (new C n)))
+          (let b (do a))
+          (if (== (% n 2) 0) (return b))
+          a)
+        (var sum_n 0)
+        (for i 0 1000
+          (let c (make i))
+          (let d (make 1))
+          (+= sum_n (+ (field c n) (field d n))))
+        (print sum_n)"#,
+        "",
+        "500500\n",
+    );
+}
+
+#[test]
+fn object_budget_counts_blocks_once_and_includes_allocator_storage() {
+    let src = br#"(struct P (n u8))
+        (fn inc ((p (shared P))) void (+= (field p n) 1))
+        (let a (shared (new P 0)))
+        (let alias a)
+        (let b (box (unbox a)))
+        (inc alias)
+        (set (field b n) (field a n))"#;
+    let check = |src: &[u8], option, limit| {
+        let out = larp(&["check", "-", "--json", option, limit], src);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = check(src, "--max-bytes", "24");
+    assert_eq!(report["growing_bytes"], 24, "{report}");
+    // Both sites have a fixed offset. Only the arena address needs storage.
+    assert_eq!(report["storage_bytes"], 8);
+    assert_eq!(check(src, "--max-storage", "32")["ok"], true);
+    for (flag, n, code) in [
+        ("--max-bytes", "23", "E_BUDGET"),
+        ("--max-storage", "31", "E_STORAGE"),
+    ] {
+        assert_eq!(check(src, flag, n)["diagnostics"][0]["code"], code);
+    }
+
+    // A replacement may need both objects, plus a cursor and a free list.
+    let dynamic = b"(struct P (n u8))(var a (shared (new P 0)))(set a (shared (new P 1)))";
+    let report = check(dynamic, "--max-storage", "56");
+    assert_eq!(report["growing_bytes"], 32, "{report}");
+    assert_eq!(report["storage_bytes"], 24);
+    assert_eq!(
+        check(dynamic, "--max-storage", "55")["diagnostics"][0]["code"],
+        "E_STORAGE"
+    );
+}
+
+#[test]
+fn object_replacement_only_needs_a_free_list_for_its_own_type() {
+    let src = "(struct P (n u64))
+        (struct Pair (a u64) (b u64))
+        (fn step ((p (shared P))) u64
+          (let before (box (unbox p)))
+          (+ 1 (field before n)))
+        (var p (shared (new P 0)))
+        (for i 0 100
+          (let pair (shared (new Pair (step p) i)))
+          (set p (shared (new P (field pair a)))))
+        (print (field p n))";
+    let out = larp(
+        &["check", "-", "--json", "--max-storage", "88"],
+        src.as_bytes(),
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["growing_bytes"], 64, "{report}");
+    assert_eq!(report["storage_bytes"], 24);
+    prints(src, "", "100\n");
+}
+
+#[test]
+fn object_sites_follow_cached_functions_after_an_edit() {
+    let src = "(struct P (n u64))(fn a () u64 1)(fn b () void
+               (let p (shared (new P 42)))(print (field p n)))(b)";
+    let r = serve(&[
+        json!({"op":"open","source":src,"reply":"brief"}),
+        json!({"op":"apply","edits":[{"put":"(fn a () u64 12345)"}],"reply":"full"}),
+        json!({"op":"apply","edits":[{"put":"(fn a () u64 12)"}],"cases":[{"stdout":"42\n"}]}),
+    ]);
+    assert_eq!(r[1]["result"]["reused_functions"], 2, "{r:?}");
+    assert_eq!(r[1]["result"]["storage_bytes"], 8, "{r:?}");
+    assert_eq!(r[2]["result"]["cases"]["passed"], 1, "{r:?}");
+}
+
+#[test]
+fn objects_reuse_blocks_on_every_scope_exit() {
+    prints(
+        r#"(struct Tiny (v u8))
+        (fn read_it ((x (shared Tiny)) (n u64)) u64 (+ (u64 (field x v)) n))
+        (fn step ((n u64)) u64
+          (let x (box (new Tiny 4)))
+          (if (== n 0) (return (u64 (field x v))))
+          (read_it (shared (unbox x)) (do (if (== n 1) (return 5)) n)))
+        (var total 0)
+        (for i 0 2000
+          (let d (shared (new Tiny (u8 i))))
+          (let _ (box (unbox d)))
+          (for j 0 3
+            (let x (shared (unbox d)))
+            (if (== j 0) (continue))
+            (if (== j 2) (break))
+            (+= total (step (% i 2)))))
+        (print total)"#,
+        "",
+        "9000\n",
+    );
+}
+
+#[test]
+fn object_aliases_keep_output_and_trap_position() {
+    let src = r#"(struct C (n u8))
+        (let p (shared (new C 255)))
+        (let q p)
+        (print (field p n))
+        (set (field q n) (+! (field q n) 1))"#;
+    let o = Program::new(src).all(b"", &[]);
+    let at = src.rfind('1').unwrap();
+    assert_eq!(o.status.code(), Some(101));
+    assert_eq!(o.stdout, b"255\n");
+    assert_eq!(o.stderr, format!("R_OVERFLOW@{at}\n").as_bytes());
+}
+
+#[test]
+fn object_aliases_outlive_the_iteration_that_allocated_them() {
+    prints(
+        r#"(struct C (v u64))
+        (var a (shared (new C 0)))
+        (var b a)
+        (for i 1 101
+          (let next (shared (new C i)))
+          (if (== (% i 2) 0) (do (set a next) (continue)))
+          (set b next))
+        (print (field a v) " " (field b v))
+        (let _ (box (unbox b)))"#,
+        "",
+        "100 99\n",
+    );
+}
+
+#[test]
+fn object_ownership_and_type_errors() {
+    for (body, code) in [
+        ("(let a (box 3))", "E_TYPE"),
+        ("(let a (shared true))", "E_TYPE"),
+        ("(let a (box (new C 1)))(let b a)", "E_ALIAS"),
+        ("(var a (box (new C 1)))(set a (box (new C 2)))", "E_MUT"),
+        ("(fn f ((x T)) T x)(let a (f (shared (new C 1))))", "E_TYPE"),
+        (
+            "(fn f ((x (box C))) void (assert true))(f (shared (new C 1)))",
+            "E_TYPE",
+        ),
+        ("(fn bad ((a (box C))) (box C) a)", "E_ALIAS"),
+        (
+            "(fn f ((a (box C)) (b (box C))) void (assert true))(let a (box (new C 1)))(f a a)",
+            "E_ALIAS",
+        ),
+        ("(let a (shared (new C 1)))(print (u64 a))", "E_TYPE"),
+        ("(let a (shared (new C 1)))(print a)", "E_TYPE"),
+        ("(let a (shared (new C 1)))(let b (+ a a))", "E_TYPE"),
+        ("(let a (new C 1))(set (field a v) 2)", "E_MUT"),
+        (
+            "(fn f ((b (rw u8)) (a (shared C)) (i u64)) void (set (field a v) 0))(buf b u8 5)(parallel 2 f b (shared (new C 0)))",
+            "E_TYPE",
+        ),
+    ] {
+        rejects(&format!("(struct C (v u64)){body}"), code);
+    }
+}
+
+#[test]
+fn text_and_collection_helpers() {
+    prints(
+        r#"(import "std/text")(import "std/collections")
+        (list out u8)(trim " \tHello \r\n" out)(lower " WoRLD" out)(upper "!" out)
+        (replace_all "xxxyxx" "xx" "a" out)(replace_all "b" "" "oops" out)
+        (pad_left "9" 3 '0' out)(hex_u64 255 out)(hex_u64 0 out)(print out)
+        (print (contains "" "") (ends_with "hello" "lo") (text_find "aab" "ab") (text_find "a" "aa"))
+        (struct P (x i32))(list xs P)(push xs (new P 2))(push xs (new P 5))
+        (reverse xs)(print (field (swap_remove xs 0) x) (field (last_or xs (new P 0)) x))
+        (fill_all xs (new P 8))(print (field (pop_or xs (new P 0)) x) (field (first_or xs (new P 1)) x))"#,
+        "",
+        "Hello world!axyab009ff0\ntruetrue11\n52\n81\n",
+    );
+}
+
+#[test]
+fn generic_queue_keeps_fifo_order_across_transfers() {
+    prints(
+        r#"(import "std/collections")
+        (struct P (x i32))(list front P)(list back P)(let empty (new P -1))
+        (print (field (dequeue_or front back empty) x))
+        (push back (new P 1))(push back (new P 2))
+        (print (field (queue_front front back empty) x) (len front) (len back))
+        (print (field (dequeue_or front back empty) x))
+        (push back (new P 3))
+        (print (field (queue_front front back empty) x))
+        (for i 0 3 (print (field (dequeue_or front back empty) x)))
+        (list a i64 1)(list b i64 1)(push b 42)(print (dequeue_or a b -1))"#,
+        "",
+        "-1\n102\n1\n2\n2\n3\n-1\n42\n",
+    );
+    rejects(
+        r#"(import "std/collections")(list a i64)(print (dequeue_or a a -1))"#,
+        "E_ALIAS",
+    );
+}
+
+#[test]
+fn typed_tables_and_lazy_defaults() {
+    prints(
+        r#"(dict d i64)
+        (fn add ((d (dict i64)) (k (ro u8))) void (insert d k (+ (lookup d k 0) 1)))
+        (add d "a")(add d "a")(insert d 123 -4)
+        (assert (== (+ 1 (lookup d "a" 0)) 3))
+        (print (lookup d "a" (/ 1 0)) " " (lookup d 123 0) " " (lookup d "no" -2) " " (len d))
+        (print (key d 0) (find d 123))
+        (struct P (x i32) (y u8))(dict points P)
+        (insert points 1 (new P -3 4))
+        (print (field (lookup points 1 (new P 0 0)) x))"#,
+        "",
+        "2 -4 -2 2\na1\n-3\n",
+    );
+    prints(
+        r#"(fn fetch ((t (dict T)) (fallback T)) T (lookup t "b" fallback))
+        (dict d i64)(list k u8)(append k "a")
+        (insert d k (do (put k 0 'b') (insert d "a" 19) -2))
+        (print (fetch d 0) " " (lookup d "a" 0) " " (key d 0) (key d 1))"#,
+        "",
+        "-2 19 ab\n",
+    );
+    rejects("(dict d i32)(insert d 1 true)", "E_TYPE");
+    rejects("(dict d u8)(slot d 0)", "E_TYPE");
+    rejects(
+        "(fn f ((d dict)) void (slot d 1))(dict d u8)(f d)",
+        "E_TYPE",
+    );
+}
+
+#[test]
+fn typed_tables_with_limits() {
+    prints(
+        r#"(struct Pair (a i64) (b u8))
+        (fn add ((d (dict Pair)) (s (ro u8)) (v i64)) void
+          (insert d s (new Pair (+ v (field (lookup d s (new Pair 0 0)) a)) 5)))
+        (dict d Pair 2 3)(add d "a" -4)(add d "bc" 9)(add d "a" 3)
+        (let k (key d 1))(buf after u8 256)(put after 0 1)
+        (print (field (lookup d "a" (new Pair 0 0)) a) " " (len d) " " k (get after 0))
+        (fn rec ((n u64)) u64 (dict t u64 1)(insert t 1 n)
+          (+ (if (== n 0) 0 (rec (- n 1))) (lookup t 1 0)))
+        (print (rec 10))"#,
+        "",
+        "-1 2 bc1\n55\n",
+    );
+    traps(r#"(dict d u8 1)(insert d 1 2)(insert d 2 3)"#, "", "R_DICT");
+    traps(r#"(dict d i32 2 1)(insert d "xy" 3)"#, "", "R_DICT");
+    rejects("(dict d i32 0)", "E_LENGTH");
+    rejects("(dict d i64 2000000000)", "E_LENGTH");
+    let src = b"(dict d i64 2 3)(insert d \"x\" 1)";
+    let o = larp(&["check", "-", "--json"], src);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["buffer_bytes"], 80, "{v}");
+    assert_eq!(v["storage_bytes"], 80, "{v}");
+    assert!(
+        !larp(&["check", "-", "--max-storage", "79"], src)
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn release_list_preserves_views_and_neighbors() {
+    prints(
+        "(list a u8)(list b u8)(push b 7)(resize a 10003)(map x a 3)
+        (let v (slice a 0 (len a)))(release a)(print (sum v) (len a) (get b 0))
+        (push a 9)(print (get v 0))(release a)(release a)",
+        "",
+        "007\n9\n",
+    );
+    rejects("(buf a u8 5)(release a)", "E_BUFFER");
+}
+
+#[test]
+fn enable_takes_a_control_and_a_bool() {
+    rejects("(enable b true)", "E_UI");
+    rejects(
+        r#"(window "T" (button b "B") (on b (enable b 1)))"#,
+        "E_TYPE",
+    );
+    rejects(
+        r#"(window "T" (button b "B") (on b (enable missing true)))"#,
+        "E_UI",
+    );
+    let o = larp(&["check", "-"], include_bytes!("../examples/counter.larp"));
+    assert!(o.status.success(), "{o:?}");
+}
+
+#[test]
+fn literal_on_either_side() {
+    prints(
+        "(var x -2)(print (+ 1 x))(print (- 1 x))(if (< 0 x) (print 7))(print (+! 3 x))(print (* 2 (f32 1.25)))",
+        "",
+        "-1\n3\n1\n2.5\n",
+    );
+    prints(
+        "(fn lookup ((x i8) (y i8) (z i8)) u64 1)(let x (i8 3))(print (+ 200 (lookup x 2 3)))",
+        "",
+        "201\n",
+    );
+    rejects("(let x (i8 3))(print (+ 128 x))", "E_NUMBER");
+    traps("(let x (i8 127))(print (+! 1 x))", "", "R_OVERFLOW");
+    for src in [
+        "(fn f ((x i64)) u64 x)",
+        "(fn f ((x u64)) u8 x)",
+        "(fn f ((x f64)) i64 x)",
+    ] {
+        let o = larp(&["check", "-", "--json"], src.as_bytes());
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let d = &v["diagnostics"][0];
+        assert_eq!(d["code"], "E_TYPE");
+        assert!(
+            d["fix"].is_null() && d["message"].as_str().unwrap().contains("range"),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn module_docs_by_function() {
+    for name in [
+        "http_fetch",
+        "json_parse",
+        "time_ms",
+        "sql_get_f64",
+        "json_f64",
+        "+!",
+        "==",
+        "sqrt",
+    ] {
+        let o = larp(&["doc", name], b"");
+        assert!(o.status.success(), "{o:?}");
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(
+            v["usage"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("({name}")),
+            "{v}"
+        );
+    }
+}
+
+#[test]
 fn extern_checks_calls_and_declarations() {
     let decl = r#"(extern "a.dll" (move_bytes ((to (rw u8)) (from (ro u8)) (n i32)) void))
                   (buf b u8 8)"#;
@@ -912,6 +1353,14 @@ fn every_body_reports_its_own_error() {
     assert_eq!(d[2]["usage"], "(b (count_all u64)) -> u64");
 }
 
+fn clock_import() -> (&'static str, &'static str) {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ("linux", "host_linux")
+    } else {
+        ("kernel32.dll", "GetSystemTimePreciseAsFileTime")
+    }
+}
+
 #[test]
 fn standard_import_from_stdin_and_serve() {
     let src = r#"(import "std/time") (print (time_ms))"#;
@@ -924,17 +1373,15 @@ fn standard_import_from_stdin_and_serve() {
         json!({"op":"run","source":src,"run":{}}),
         json!({"op":"check","source":"(print (time_ms))"}),
     ]);
+    let (library, symbol) = clock_import();
     for v in [&report, &r[0]["result"]] {
         assert_eq!(v["functions"][0]["effects"], json!(["out", "time"]), "{v}");
-        assert_eq!(
-            v["libraries"],
-            json!({"kernel32.dll":["GetSystemTimePreciseAsFileTime"]})
-        );
+        assert_eq!(v["libraries"], json!({(library):[symbol]}));
     }
     let d = &r[1]["diagnostics"][0];
     assert_eq!(d["code"], "E_DUP");
     assert_eq!(d["start"], dup.find("time_ms").unwrap());
-    assert_eq!(r[2]["result"]["call"], "GetSystemTimePreciseAsFileTime");
+    assert_eq!(r[2]["result"]["call"], symbol);
     let d = &r[3]["diagnostics"][0];
     assert_eq!(d["code"], "E_FN");
     assert!(
@@ -1052,11 +1499,8 @@ fn standard_import_from_a_local_module() {
     .unwrap();
     let out = larp(&["check", file.to_str().unwrap(), "--json"], b"");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        v["libraries"],
-        json!({"kernel32.dll":["GetSystemTimePreciseAsFileTime"]}),
-        "{v}"
-    );
+    let (library, symbol) = clock_import();
+    assert_eq!(v["libraries"], json!({(library):[symbol]}), "{v}");
 }
 
 #[test]
@@ -1127,6 +1571,265 @@ fn serve(requests: &[Value]) -> Vec<Value> {
 }
 
 const PAIR: &str = "(fn scale ((x u64)) u64 (* x 3))\r\n; größer\r\n(fn total ((a u64) (b u64)) u64 (+ (scale a) (scale b)))\r\n(print (total 1 2))";
+
+#[test]
+fn csv_offsets_and_errors_are_local_to_each_record() {
+    let src = r#"(import "std/csv")
+(list text u8)(list fields CsvField)
+(let s "one,\"two,\nthree\",\"q\"\"r\",\r\nbad,\"open")
+(let r (csv_read s 0 text fields))
+(print (len fields) " " (get fields 2 start) " " (get fields 2 end))
+(print text)
+(let next (csv_read s (unwrap r) text fields))
+(print (== (error next) (len s)) " " (len fields) " " (len text))
+(print (unwrap (csv_read s (len s) text fields)) " " (len fields))
+(print (error (csv_read s 1000 text fields)))"#;
+    let n = "one,\"two,\nthree\",\"q\"\"r\",\r\nbad,\"open".len();
+    prints(
+        src,
+        "",
+        &format!("4 13 16\nonetwo,\nthreeq\"r\ntrue 0 0\n{n} 0\n1000\n"),
+    );
+}
+
+#[test]
+fn csv_quotes_empty_and_multiline_fields_and_rejects_bad_rows() {
+    let program = Program::new(include_str!("../examples/csv.larp"));
+    for (input, want) in [
+        ("", ""),
+        ("\n,\n", "\"\"\n\"\",\"\"\n"),
+        (
+            "a,\"b,c\",d,\r\n\"x\"\"x\",\"λ\r\nb\",3",
+            "a,\"b,c\",d,\"\"\n\"x\"\"x\",\"λ\r\nb\",3\n",
+        ),
+        ("\"a\",b,\"\"\n", "a,b,\"\"\n"),
+    ] {
+        let out = program.all(input.as_bytes(), &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, want.as_bytes());
+    }
+    for (input, at) in [
+        ("a\"b", 1),
+        ("\"x\"y", 3),
+        ("a\rb", 1),
+        ("\"x", 2),
+        ("a,\"\"\"", 5),
+    ] {
+        let out = program.all(format!("ok\n{input}").as_bytes(), &[]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+        assert_eq!(
+            out.stderr,
+            format!("invalid CSV at byte {}\n", at + 3).as_bytes()
+        );
+    }
+}
+
+#[test]
+fn automatic_imports_follow_the_byte_order_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.larp");
+    std::fs::write(dir.path().join("lib.larp"), "(fn f () u64 1)\n").unwrap();
+    for prefix in ["", "(import \"lib.larp\")\r\n"] {
+        let body = format!("{prefix}(print (time_ms))\r\n");
+        std::fs::write(&path, format!("\u{feff}{body}")).unwrap();
+        let out = larp(&["fix", path.to_str().unwrap(), "--write", "--json"], b"");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{r}");
+        assert_eq!(r["fixes"][0]["start"], 3);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("\u{feff}(import \"std/time\")\r\n{body}")
+        );
+    }
+}
+
+#[test]
+fn fixes_map_back_to_the_entry_file_and_never_rewrite_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.larp");
+    let lib = dir.path().join("lib.larp");
+    let source = "\u{feff}; λ\r\n(import \"lib.larp\")\r\n(println (twice 21))\r\n";
+    let good = "(fn twice ((x u64)) u64 (* 2 x))";
+    std::fs::write(&lib, good).unwrap();
+    std::fs::write(&entry, source).unwrap();
+    let fix = || larp(&["fix", entry.to_str().unwrap(), "--write", "--json"], b"");
+    let out = fix();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{r}");
+    assert_eq!(r["fixes"][0]["start"], source.find("println").unwrap());
+    let expected = source.replace("println", "print");
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(&lib).unwrap(), good);
+    let broken = "(fn twice ((x u64)) u64 (println x) (* 2 x))";
+    std::fs::write(&lib, broken).unwrap();
+    let out = fix();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success(), "{r}");
+    assert!(
+        r["diagnostics"][0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("lib.larp")
+    );
+    assert_eq!(r["fixes"], json!([]));
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(&lib).unwrap(), broken);
+}
+
+#[test]
+fn rejected_runs_leave_the_document_and_limits_intact() {
+    let r = serve(&[
+        json!({"op":"open","source":PAIR,"max_bytes":1}),
+        json!({"op":"open","source":"(fn g () u64 0)","run":{}}),
+        json!({"op":"get"}),
+        json!({"op":"apply","edits":[{"script":""}],"max_bytes":100,"run":{}}),
+        json!({"op":"get"}),
+        json!({"op":"apply","edits":[{"script":"(buf b u8 5)(print (len b))"}]}),
+        json!({"op":"run"}),
+    ]);
+    for i in [1, 3] {
+        assert_eq!(r[i]["diagnostics"][0]["code"], "E_MAIN", "{r:?}");
+        assert_eq!(r[i + 1]["result"]["rev"], r[0]["result"]["rev"]);
+        assert_eq!(r[i + 1]["result"]["source"], PAIR);
+    }
+    assert_eq!(r[5]["diagnostics"][0]["code"], "E_BUDGET");
+    assert_eq!(r[6]["result"]["stdout"], "9\n");
+}
+
+#[test]
+fn replacements_are_simultaneous_and_guarded_by_examples() {
+    let open = json!({"op":"open","source":PAIR,"reply":"brief"});
+    let rev = serve(std::slice::from_ref(&open))[0]["result"]["rev"].clone();
+    let edits = json!([{"replace":["(* x 3)","(* x 4)"]},{"replace":["größer","kleiner"]}]);
+    let good =
+        json!({"op":"apply","base":rev,"edits":edits,"diff":true,"cases":[{"stdout":"12\n"}]});
+    let r = serve(&[
+        open,
+        json!({"op":"apply","base":rev,"edits":edits,"cases":[{"stdout":"12\n"},{"stdout":"13\n"}]}),
+        json!({"op":"get"}),
+        good.clone(),
+        good,
+        json!({"op":"get"}),
+        json!({"op":"apply","base":rev,"edits":edits}),
+        json!({"op":"apply","edits":[{"replace":["x 4","x 5"]},{"replace":["x 5","x 6"]}]}),
+        json!({"op":"apply","edits":[{"replace":["x 4","x 5"]},{"replace":["(* x 4)","1"]}]}),
+        json!({"op":"apply","edits":[{"replace":["scale","f"]}]}),
+        json!({"op":"apply","edits":[{"replace":["","x"]}]}),
+        json!({"op":"apply","edits":[{"replace":["x 4","x 5"]},{"drop":"total"}]}),
+        json!({"op":"get"}),
+        json!({"op":"open","source":"(print \"aaa\")"}),
+        json!({"op":"apply","edits":[{"replace":["aa","a"]}]}),
+    ]);
+    assert_eq!(r[1]["diagnostics"][0]["code"], "E_CASE");
+    assert!(
+        r[1]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("case 2: stdout byte 1")
+    );
+    assert_eq!(r[2]["result"]["source"], PAIR);
+    assert_eq!(r[3]["result"]["cases"]["passed"], 1, "{r:?}");
+    assert!(r[3]["result"]["diff"]["scale"]["differ"].as_u64().unwrap() > 0);
+    assert_eq!(r[3], r[4]);
+    assert_eq!(
+        r[5]["result"]["source"],
+        PAIR.replace("größer", "kleiner").replace("x 3", "x 4")
+    );
+    assert_eq!(r[6]["diagnostics"][0]["code"], "E_STALE");
+    for i in [7, 8, 9, 10, 11, 14] {
+        assert_eq!(r[i]["diagnostics"][0]["code"], "E_REQUEST", "{}", r[i]);
+    }
+    assert_eq!(r[5], r[12]);
+}
+
+#[test]
+fn cases_check_raw_bytes_exit_and_stderr_in_fresh_states() {
+    let r = serve(&[
+        json!({"op":"open","source":"(var n 0)(for v (ints) (+= n v))(print n)",
+            "cases":[{"stdin":"2 8","stdout":"10\n"},{"stdout":"0\n"}]}),
+        json!({"op":"open","source":"(print 1)","cases":[{"stdout":"1"}]}),
+        json!({"op":"run","cases":[{"stdin":"1","stdout":"1\n"}]}),
+        json!({"op":"run","source":"(eprint (arg 0))(exit 7)","cases":[{"args":["ok"],"stdout":"","stderr":"ok\n","exit":7}]}),
+        json!({"op":"run","source":"(eprint 0)","cases":[{"stdout":""}]}),
+        json!({"op":"run","source":"(for c (chunks) (write c))","cases":[{"encoding":"latin-1","stdin":"ÿ\0","stdout":"ÿ\0"}]}),
+        json!({"op":"run","source":"(while true (do))","cases":[{"stdout":"","fuel":10}]}),
+        json!({"op":"run","cases":[]}),
+        json!({"op":"run","cases":[{"stdout":"","max_ouput":3}]}),
+        json!({"op":"run","cases":[{"stdout":"0\n"}],"run":{}}),
+        json!({"op":"run","cases":[{"exit":0}]}),
+        json!({"op":"run","cases":vec![json!({"stdout":"0\n"});65]}),
+        json!({"op":"run","cases":[{"stdout":"0\n","max_output":1}]}),
+    ]);
+    assert_eq!(r[0]["result"]["cases"]["passed"], 2, "{r:?}");
+    for i in [2, 3, 5] {
+        assert_eq!(r[i]["result"]["passed"], 1, "{}", r[i]);
+    }
+    for i in [1, 4, 6, 12] {
+        assert_eq!(r[i]["diagnostics"][0]["code"], "E_CASE", "{}", r[i]);
+    }
+    for row in &r[7..=11] {
+        assert_eq!(row["diagnostics"][0]["code"], "E_REQUEST", "{row}");
+    }
+}
+
+#[test]
+fn brief_checks_enforce_recursive_storage_rules() {
+    let bad = "(fn f ((n u64)) u64 (dict d) (if (== n 0) 0 (f (- n 1))))(print (f 1))";
+    let r = serve(&[
+        json!({"op":"open","source":"(print 1)","reply":"brief"}),
+        json!({"op":"validate","source":bad}),
+        json!({"op":"open","source":bad,"reply":"brief"}),
+        json!({"op":"apply","edits":[{"script":bad}]}),
+        json!({"op":"check","source":bad}),
+        json!({"op":"get"}),
+    ]);
+    for row in &r[1..=4] {
+        assert_eq!(row["diagnostics"][0]["code"], "E_LENGTH", "{row}");
+    }
+    assert_eq!(r[5]["result"]["rev"], r[0]["result"]["rev"]);
+}
+
+#[test]
+fn apply_reuses_only_an_unchanged_function_context() {
+    let src = "(fn a () u64 1)(fn b () u64 (a))(fn c () u64 3)(print (+ (b)(c)))";
+    let r = serve(&[
+        json!({"op":"open","source":src,"reply":"brief"}),
+        json!({"op":"apply","edits":[{"replace":["64 1","64 123"]}],"reply":"full"}),
+        json!({"op":"apply","edits":[{"put":"(fn a () u64 6)"}],"cases":[{"stdout":"9\n"}]}),
+        json!({"op":"apply","edits":[{"replace":["64 6","64 7"]}],"cases":[{"stdout":"9\n"}]}),
+        json!({"op":"apply","edits":[{"put":"(fn a () u64 8)"}],"reply":"full"}),
+        json!({"op":"apply","edits":[{"replace":["64 8","8 8"]}]}),
+        json!({"op":"apply","edits":[{"replace":["64 8","64 9)(fn newfn () u64 missing"]}]}),
+        json!({"op":"apply","edits":[{"replace":["64 8","64 9"]},{"replace":["64 3","64 missing"]}]}),
+        json!({"op":"run"}),
+    ]);
+    for i in [1, 4] {
+        assert_eq!(r[i]["result"]["reused_functions"], 2, "{r:?}");
+        assert_eq!(r[i]["result"]["checked_functions"], 2);
+    }
+    assert_eq!(r[2]["result"]["cases"]["passed"], 1);
+    for (i, code) in [(3, "E_CASE"), (5, "E_TYPE"), (6, "E_NAME"), (7, "E_NAME")] {
+        assert_eq!(r[i]["diagnostics"][0]["code"], code, "{r:?}");
+    }
+    assert_eq!(r[8]["result"]["stdout"], "11\n");
+}
+
+#[test]
+fn brief_edits_after_a_full_report_keep_effect_and_memory_deltas() {
+    let r = serve(&[
+        json!({"op":"open","source":"(buf xs u8 5)(print (len xs))"}),
+        json!({"op":"apply","edits":[],"reply":"full"}),
+        json!({"op":"apply","edits":[],"cases":[{"stdout":"5\n"}]}),
+        json!({"op":"apply","edits":[{"replace":["u8 5","u8 6"]}],"cases":[{"stdout":"6\n"}]}),
+        json!({"op":"apply","edits":[],"max_storage":1,"cases":[{"stdout":"6\n"}]}),
+    ]);
+    assert_eq!(r[2]["result"]["cases"]["passed"], 1);
+    assert!(r[2]["result"].get("effects").is_none());
+    assert!(r[2]["result"].get("buffer_bytes").is_none());
+    assert_eq!(r[3]["result"]["buffer_bytes"], 6);
+    assert_eq!(r[4]["diagnostics"][0]["code"], "E_STORAGE");
+}
 
 #[test]
 fn several_edits_apply_together_or_not_at_all() {

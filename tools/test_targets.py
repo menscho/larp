@@ -12,6 +12,7 @@ import tempfile
 
 import reference
 import targets
+from fuzz import Generator
 
 ROOT = Path(__file__).resolve().parents[1]
 LARP = ROOT / ("larp.exe" if os.name == "nt" else "target/release/larp")
@@ -40,6 +41,10 @@ def build(tmp, target, name):
 
 
 def portable(tmp):
+    for target, run in RUN.items():
+        exe = build(tmp, target, "csv")
+        assert run(exe, b'"a\nb",c,\r\n"q""r"', []) == (0, b'"a\nb",c,""\n"q""r"\n', b""), target
+        assert run(exe, b'good\n"open', []) == (2, b"good\n", b"invalid CSV at byte 10\n"), target
     library = (ROOT / "examples/library.larp").read_text(encoding="utf-8")
     for name in EXAMPLES:
         src = (ROOT / f"examples/{name}.larp").read_text(encoding="utf-8")
@@ -98,15 +103,59 @@ def growth(tmp):
     expected = reference.run(source)
     assert expected == (0, b"cc\n", b"")
     compare(tmp, source, expected)
+    source = """(fn add ((d (dict i64)) (i u64)) void (insert d i (+ 1 (lookup d i -3))))
+(dict fixed i64 2 16)(dict growing i64)
+(for i 0 2000 (add fixed (% i 2)) (add growing i))
+(list a u8)(resize a 10001)(map x a 7)(let v (slice a 0 (len a)))
+(pop a)(release a)
+(print (sum v) " " (lookup fixed 1 0) " " (lookup growing 999 0) " " (len growing))
+(insert fixed 2 0)"""
+    expected = reference.run(source)
+    assert expected == (101, b"7 997 -2 2000\n", f"R_DICT@{source.rindex('(insert fixed')}\n".encode()), expected
+    compare(tmp, source, expected)
     print("growth", *RUN)
 
 
-def compare(tmp, source, expected):
+def generated_accesses(tmp):
+    # A match arm takes a part of a list. Copying that view back would alias it.
+    source = Generator(154270679).program()
+    compare(tmp, source, reference.run(source))
+    index = Generator(40, traps=1).index(1)
+    source = f'(buf a u8 1)(print "before")(print (get a {index}))'
+    expected = reference.run(source)
+    assert expected == (101, b"before\n", f"R_BOUNDS@{source.index(index)}\n".encode())
+    compare(tmp, source, expected)
+    print("generated accesses", *RUN)
+
+
+def reverse_bytes(tmp):
+    source = """(buf out u8 256)
+(for line (lines 256)
+  (let n (len line))
+  (for i 0 n (put out i (get line (- (- n 1) i))))
+  (print (slice out 0 n)))"""
+    lines = [bytes(32 + i % 95 for i in range(n)) for n in (0, 1, 15, 16, 17, 31, 32, 33, 255, 256)]
+    data = b"\n".join(lines)
+    expected = reference.run(source, data)
+    assert expected == (0, b"".join(line[::-1] + b"\n" for line in lines), b"")
+    compare(tmp, source, expected, data)
+    short = source.replace("out u8 256", "out u8 255")
+    trap = reference.run(short, data)
+    kept = b"".join(line[::-1] + b"\n" for line in lines[:-1])
+    assert trap == (101, kept, f"R_BOUNDS@{short.index('i (get')}\n".encode()), trap
+    compare(tmp, short, trap, data)
+    overlap = """(buf a u8 33)(for i 0 33 (put a i (u8 i)))
+(for i 0 33 (put a i (get a (- 32 i))))(write a)"""
+    compare(tmp, overlap, reference.run(overlap))
+    print("reverse bytes", *RUN)
+
+
+def compare(tmp, source, expected, stdin=b""):
     for target, run in RUN.items():
         dest = tmp / f"{target}-growth"
         sp.check_output([LARP, "build", "-", "-o", dest, "--fresh", "--backend", "fast",
                          "--target", target], input=source.encode(), timeout=20)
-        result = run(dest, b"", [])
+        result = run(dest, stdin, [])
         assert result == expected, (target, source, result, expected)
 
 
@@ -133,6 +182,8 @@ def random_growth(tmp):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
         growth(Path(folder))
+        generated_accesses(Path(folder))
+        reverse_bytes(Path(folder))
         random_growth(Path(folder))
         if os.name != "nt":
             raise SystemExit(0)

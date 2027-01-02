@@ -9,6 +9,8 @@ pub enum Ty {
     Bool,
     Unit,
     Named(u16),
+    Box(u16),
+    Shared(u16),
     /// The letter for a type in the signature of a generic function.
     Any(u8),
 }
@@ -69,6 +71,19 @@ impl Ty {
     pub fn numeric(self) -> bool {
         self.integer() || self.float()
     }
+    pub fn object(self) -> Option<Ty> {
+        match self {
+            Self::Box(k) | Self::Shared(k) => Some(Self::Named(k)),
+            _ => None,
+        }
+    }
+    pub fn header(self) -> u64 {
+        if matches!(self, Self::Shared(_)) {
+            8
+        } else {
+            0
+        }
+    }
 
     pub fn expect(self, expected: Self, span: Span) -> Result<()> {
         if self != expected {
@@ -87,6 +102,8 @@ impl std::fmt::Display for Ty {
             Self::Bool => out.write_str("bool"),
             Self::Unit => out.write_str("void"),
             Self::Named(k) => write!(out, "type#{k}"),
+            Self::Box(k) => write!(out, "(box type#{k})"),
+            Self::Shared(k) => write!(out, "(shared type#{k})"),
             Self::Any(c) => write!(out, "{}", *c as char),
         }
     }
@@ -99,6 +116,7 @@ pub enum Mode {
     Write,
     List,
     Dict,
+    Map,
 }
 
 pub struct Param<'a> {
@@ -233,6 +251,9 @@ pub const CORE: &[&str] = &[
 
 /// Further built-in names. A function of the program with that name wins.
 pub const SOFT: &[&str] = &[
+    "box",
+    "shared",
+    "unbox",
     "flush",
     "neg",
     "bitnot",
@@ -407,11 +428,14 @@ impl<'a> Function<'a> {
                 Form::List(v) => match v.as_ref() {
                     [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
                     [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),
+                    [m, ty] if m.is("dict") => (stored(ty)?, Mode::Map),
                     [m, ty] if m.is("list") => (stored(ty)?, Mode::List),
+                    [m, _] if m.is("box") || m.is("shared") => (types.signature(t)?, Mode::Value),
                     _ => {
-                        return Err(t
-                            .span
-                            .err("E_PARAM", "expected (ro T), (rw T), (list T) or dict"));
+                        return Err(t.span.err(
+                            "E_PARAM",
+                            "expected (ro T), (rw T), (list T), dict, (dict T), (box S) or (shared S)",
+                        ));
                     }
                 },
                 _ if t.is("dict") => (Ty::U(8), Mode::Dict),
@@ -425,7 +449,7 @@ impl<'a> Function<'a> {
             };
             params.push(Param { name: a, ty, mode });
         }
-        let ret = letter(output).map_or_else(|| types.at(output), Ok)?;
+        let ret = letter(output).map_or_else(|| types.signature(output), Ok)?;
         if matches!(ret, Ty::Any(_)) && params.iter().all(|p| p.ty != ret) {
             let text = format!("a parameter must use {ret} too, or the type is unknown");
             return Err(output.span.err("E_TYPE", text));
@@ -558,6 +582,35 @@ pub fn is_literal(s: &str) -> bool {
     matches!(s.as_bytes()[0], b'0'..=b'9' | b'-' | b'\'')
 }
 
+/// A type before the optional sizes gives each key a value.
+pub fn dict_args<'a>(args: &'a [Node<'a>]) -> (Option<&'a Node<'a>>, &'a [Node<'a>]) {
+    match args {
+        [t, rest @ ..] if t.atom().is_ok_and(|s| !is_literal(s)) => (Some(t), rest),
+        _ => (None, args),
+    }
+}
+
+/// A leading literal can take its type from a name or explicit cast on the right.
+/// Looking at syntax avoids reordering evaluation or checking an effect twice.
+pub fn operand(
+    a: &Node,
+    b: &Node,
+    want: Option<Ty>,
+    own: impl FnOnce(&str) -> bool,
+    local: impl FnOnce(&str) -> Option<Ty>,
+) -> Option<Ty> {
+    if want.is_some_and(Ty::numeric) || !a.atom().is_ok_and(is_literal) {
+        return want;
+    }
+    let ty = match b.call() {
+        Ok(("lookup", [id, _, _])) if !own("lookup") => id.atom().ok().and_then(local),
+        Ok(("get", [id, _])) => id.atom().ok().and_then(local),
+        Ok((cast, [_])) => Ty::parse(cast),
+        _ => b.atom().ok().and_then(local),
+    };
+    ty.filter(|t| t.numeric()).or(want)
+}
+
 /// Type and round a numeric literal once. Floats are returned as bits.
 pub fn number(raw: &str, expected: Option<Ty>, span: Span) -> Result<(Ty, u64)> {
     let bad = || {
@@ -610,6 +663,16 @@ pub fn statement(n: &Node) -> Option<Ty> {
     n.call()
         .is_ok_and(|(op, _)| heads.contains(&op))
         .then_some(Ty::Unit)
+}
+
+/// Only a direct assignment can replace a shared binding. Calls borrow it.
+pub fn rebinds(nodes: &[Node], name: &str) -> bool {
+    nodes.iter().any(|n| match &n.form {
+        Form::List(v) => {
+            matches!(v.as_ref(), [op, id, _] if op.is("set") && id.is(name)) || rebinds(v, name)
+        }
+        _ => false,
+    })
 }
 
 /// Whether control never comes back from a form. `own` tells which names are

@@ -26,6 +26,7 @@ def win(name, result, *args):
 callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 enum = win("EnumWindows", w.BOOL, callback, w.LPARAM)
 owner = win("GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+enabled = win("IsWindowEnabled", w.BOOL, w.HWND)
 item = win("GetDlgItem", w.HWND, w.HWND, c.c_int)
 send = win("SendMessageTimeoutW", w.LPARAM, w.HWND, w.UINT, w.WPARAM,
            w.LPARAM, w.UINT, w.UINT, c.POINTER(c.c_size_t))
@@ -105,6 +106,10 @@ def exercise(path, name):
                 wait(lambda: get(101) == str(i))
             click(103)
             wait(lambda: get(101) == "0")
+            assert not enabled(item(h, 103))
+            click(102)
+            wait(lambda: get(101) == "1")
+            assert enabled(item(h, 103))
         else:
             for data in ["abc", "", "Larp \u03bb \U0001f34a", "\u4e00"*1024]:
                 assert message(item(h, 101), 12, 0, c.create_unicode_buffer(data))  # WM_SETTEXT

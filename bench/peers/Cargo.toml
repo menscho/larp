@@ -69,3 +69,7 @@ path = "words.rs"
 [[bin]]
 name = "words_fast"
 path = "words_fast.rs"
+
+[[bin]]
+name = "ledger"
+path = "ledger.rs"

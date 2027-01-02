@@ -22,6 +22,10 @@ pub const TARGETS: [&str; 5] = [
     "wasm32-wasi",
 ];
 
+pub fn linux_x64(target: &str) -> bool {
+    linux(target) && !arm(target)
+}
+
 fn linux(target: &str) -> bool {
     matches!(target, "linux-x64" | "linux-arm64")
         || (target == "host"
@@ -63,6 +67,12 @@ fn module(p: &Program, opt: &Options) -> Result<Module> {
     if !windows {
         // Without threads the program runs the parts of a parallel call.
         for op in m.funcs.iter_mut().flat_map(|f| &mut f.ops) {
+            if let Op::Host { h, .. } = op
+                && *h == Host::Release
+                && (!linux(&opt.target) || arm(&opt.target))
+            {
+                *h = Host::Zero;
+            }
             if let Op::Host {
                 h: Host::Parts(_),
                 d,

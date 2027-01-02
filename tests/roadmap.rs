@@ -322,3 +322,40 @@ fn skipped_arms_still_set_the_result_width() {
         (print (/ (if false 1.0 1) 2))";
     run(source, b"-1\n0\n-1\n0.5\n");
 }
+
+#[test]
+fn fix_applies_verified_edits_and_respects_review_flag() {
+    let alias = invoke(&["fix", "-", "--json"], "(println 42)");
+    assert!(alias.status.success());
+    let data: Value = serde_json::from_slice(&alias.stdout).unwrap();
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["source"], "(print 42)");
+    assert_eq!(data["fixes"].as_array().unwrap().len(), 1);
+
+    let import = invoke(&["fix", "-", "--json"], "(print (time_ms))");
+    assert!(import.status.success());
+    let data: Value = serde_json::from_slice(&import.stdout).unwrap();
+    assert_eq!(data["ok"], true);
+    assert!(
+        data["source"]
+            .as_str()
+            .unwrap()
+            .starts_with("(import \"std/time\")\n")
+    );
+
+    let conv = "(let x (u64 5)) (print (+ (i64 1) x))";
+    let blocked = invoke(&["fix", "-", "--json"], conv);
+    assert_eq!(blocked.status.code(), Some(1));
+    let data: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["fixes"].as_array().unwrap().len(), 0);
+
+    let forced = invoke(&["fix", "-", "--all", "--json"], conv);
+    assert!(forced.status.success());
+    let data: Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(data["ok"], true);
+    assert_eq!(
+        data["source"],
+        "(let x (u64 5)) (print (+ (i64 1) (i64 x)))"
+    );
+}

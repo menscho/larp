@@ -121,15 +121,60 @@ fn fold(op: &mut Op) -> bool {
             (Add | Sub | Or | Xor | Shl | Shr, _, K(0)) | (Mul | Div, _, K(1)) => (d, a),
             (Add | Or | Xor, K(0), _) | (Mul, K(1), _) => (d, b),
             (And | Mul, _, K(0)) | (And | Mul, K(0), _) => (d, K(0)),
+            (Rem, _, K(1)) => (d, K(0)),
+            (Min, _, K(0)) | (Min, K(0), _) if matches!(ty, Ty::U(_)) => (d, K(0)),
+            (Max, _, K(0)) if matches!(ty, Ty::U(_)) => (d, a),
+            (Max, K(0), _) if matches!(ty, Ty::U(_)) => (d, b),
             (And | Or | Min | Max, _, _) if a == b => (d, a),
             (Sub | Xor | Ne | Lt | Gt, _, _) if a == b => (d, K(0)),
             (Eq | Le | Ge, _, _) if a == b => (d, K(1)),
             _ => return true,
         },
+        Op::Bin {
+            op: Div,
+            ty: ty @ (Ty::F(32) | Ty::F(64)),
+            d,
+            a,
+            b: K(kb),
+        } => {
+            if let Some(recip) = pow2_recip(ty, kb) {
+                *op = Op::Bin {
+                    op: Mul,
+                    ty,
+                    d,
+                    a,
+                    b: K(recip),
+                };
+            }
+            return true;
+        }
         _ => return true,
     };
     *op = Op::Set { d, s };
     s != R(d)
+}
+
+// For IEEE-754 binary floats, dividing by a normal power of 2 whose reciprocal
+// is also a normal float is bit-for-bit identical to multiplying by 2^-e.
+fn pow2_recip(ty: Ty, bits: u64) -> Option<u64> {
+    let (frac, exp_bits, bias) = if ty == Ty::F(64) {
+        (52u32, 11u32, 1023i32)
+    } else {
+        (23u32, 8u32, 127i32)
+    };
+    let mask = (1u64 << frac) - 1;
+    let exp_mask = (1u64 << exp_bits) - 1;
+    if bits & mask != 0 {
+        return None;
+    }
+    let exp = ((bits >> frac) & exp_mask) as i32;
+    let max_exp = exp_mask as i32 - 1;
+    let recip_exp = 2 * bias - exp;
+    if exp < 1 || exp > max_exp || recip_exp < 1 || recip_exp > max_exp {
+        return None;
+    }
+    let sign = bits & (1u64 << (frac + exp_bits));
+    Some(sign | ((recip_exp as u64) << frac))
 }
 
 pub(super) fn compact(ops: &mut Vec<Op>, keep: &[bool]) {
@@ -234,6 +279,33 @@ fn params(m: &mut Module, uses: &[usize]) {
 mod tests {
     use super::*;
     #[test]
+    fn unsigned_extrema_and_unit_remainder() {
+        for (op, k, expected) in [
+            (Bin::Min, 0, K(0)),
+            (Bin::Max, 0, R(1)),
+            (Bin::Rem, 1, K(0)),
+        ] {
+            let mut ins = Op::Bin {
+                op,
+                ty: U64,
+                d: 0,
+                a: R(1),
+                b: K(k),
+            };
+            fold(&mut ins);
+            assert!(matches!(ins,Op::Set{s,..} if s == expected));
+        }
+        let mut signed = Op::Bin {
+            op: Bin::Max,
+            ty: I64,
+            d: 0,
+            a: R(1),
+            b: K(0),
+        };
+        fold(&mut signed);
+        assert!(matches!(signed, Op::Bin { .. }));
+    }
+    #[test]
     fn overwritten_copy_and_constant_trap() {
         let mut m = Module {
             regs: vec![U64; 3],
@@ -286,5 +358,36 @@ mod tests {
             ]
         ));
         assert_eq!(m.funcs[0].params, [0]);
+    }
+
+    #[test]
+    fn fold_float_div_by_pow2() {
+        assert_eq!(
+            pow2_recip(Ty::F(64), 64.0f64.to_bits()),
+            Some(0.015625f64.to_bits())
+        );
+        assert_eq!(
+            pow2_recip(Ty::F(32), (-8.0f32).to_bits() as u64),
+            Some((-0.125f32).to_bits() as u64)
+        );
+        assert_eq!(pow2_recip(Ty::F(64), 3.0f64.to_bits()), None);
+        assert_eq!(pow2_recip(Ty::F(64), 0.0f64.to_bits()), None);
+        assert_eq!(pow2_recip(Ty::F(64), f64::INFINITY.to_bits()), None);
+        let mut op = Op::Bin {
+            op: Bin::Div,
+            ty: Ty::F(64),
+            d: 1,
+            a: R(0),
+            b: K(64.0f64.to_bits()),
+        };
+        assert!(fold(&mut op));
+        assert!(matches!(
+            op,
+            Op::Bin {
+                op: Bin::Mul,
+                b: K(k),
+                ..
+            } if k == 0.015625f64.to_bits()
+        ));
     }
 }

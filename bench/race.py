@@ -45,7 +45,8 @@ SOURCES = {"steps": "bench/steps.larp", "lines": "examples/lines.larp",
            "sum_fast": "examples/add.larp", "lines_fast": "bench/lines_fast.larp",
            "steps_batch": "bench/steps_fast.larp", "sieve_words": "bench/sieve_fast.larp",
            "sum_simd": "examples/add.larp", "sort": "bench/sort.larp",
-           "words": "bench/words.larp", "words_fast": "bench/words.larp"}
+           "words": "bench/words.larp", "words_fast": "bench/words.larp",
+           "ledger": "bench/held/ledger.larp"}
 
 
 def blood_env():
@@ -165,6 +166,17 @@ def inputs(name, f):
         return (sum(vals) * 128 + 19) % 2**64
     if name == "sort":
         return 414145520239819391
+    if name == "ledger":
+        rng = random.Random(6811)
+        balances = collections.Counter()
+        for _ in range(1000000):
+            key = f"merchant{rng.randrange(8192):04}"
+            cents = rng.randint(-50000, 100000)
+            f.write(f"{key} {cents}\n".encode())
+            balances[key] += cents
+        # Counter retains the first merchant seen in a tie.
+        winner, amount = balances.most_common(1)[0]
+        return f"{winner} {amount}"
     if name == "words":
         rng = random.Random(7)
         vocabulary = set()
@@ -184,6 +196,13 @@ def inputs(name, f):
 
 def check_streams(langs, names):
     rng = random.Random(80)
+    if "ledger" in names:
+        for data, want in [(b"b 25\na 12\nb -13\n", b"b 12\n"),
+                           (b"x -9\ny -8", b"y -8\n"), (b"a 1\na 9\nb 7\n", b"a 10\n")]:
+            for lang in filter(lambda lang: available(lang, "ledger"), langs):
+                out = sp.check_output([exe("ledger", lang)], input=data, timeout=10)
+                if out != want:
+                    raise RuntimeError(f"mismatch for ledger {lang}, expected {want!r}, got {out!r}")
     for name in sorted(set(names).intersection({"sum", "lines", "lines_fast", "sum_fast", "sum_simd"})):
         sizes = (0, 1, 31, 32, 63, 64, 65, 8191, 8192, 8193, 65535, 65536, 65537, 196789)
         if name == "lines_fast":

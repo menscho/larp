@@ -27,6 +27,7 @@ services! {
     Window => "sys_window",
     Limit => "sys_limit",
     Visible => "sys_visible",
+    Enable => "sys_enable",
     Next => "sys_next",
     Destroy => "sys_destroy",
     Close => "sys_close",

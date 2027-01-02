@@ -70,6 +70,23 @@ fn files_and_directories() {
 }
 
 #[test]
+fn the_process_module() {
+    run(
+        r#"(import "std/process")
+        (list out u8)
+        (assert (env_get "PATH" out))
+        (assert (> (len out) 0))
+        (assert (not (env_get "LARP_MISSING_ENV_VAR_98765" out)))
+        (assert (== (process_run "" out) -1))
+        (assert (== (process_run "a\u0000b" out) -1))
+        (clear out)
+        (let code (process_run "cmd.exe /c echo ok-proc&exit /b 7" out))
+        (print code " " out)"#,
+        b"7 ok-proc\r\n\n",
+    );
+}
+
+#[test]
 fn the_file_module() {
     run(
         r#"(import "std/file")

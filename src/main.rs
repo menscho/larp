@@ -43,6 +43,7 @@ const HELP: &str = concat!(
   larp spec                             machine-readable language contract
   larp serve                            JSON Lines checks on stdin and stdout
   larp check FILE [--json]              validate types, effects and buffers
+  larp fix FILE [--write] [--all] [--json]  apply verified compiler fixes
   larp compact FILE                     print canonical compact source
   larp build FILE [-o EXE] [--json]     build a native executable
   larp run FILE [-- ARG...]             run at once with inherited stdio and status
@@ -73,6 +74,8 @@ struct Options {
     storage: Option<u64>,
     native: bool,
     fresh: bool,
+    write: bool,
+    all_fixes: bool,
     target: String,
     backend: String,
     /// Arguments for the program after `--`.
@@ -108,6 +111,8 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             "--json" => opt.json = true,
             "--native" => opt.native = true,
             "--fresh" => opt.fresh = true,
+            "--write" => opt.write = true,
+            "--all" => opt.all_fixes = true,
             "--target" => {
                 opt.target = it
                     .next()
@@ -164,6 +169,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             | "spec"
             | "serve"
             | "check"
+            | "fix"
             | "build"
             | "run"
             | "eval"
@@ -310,6 +316,113 @@ fn compare(opt: &Options, new: &[syntax::Node]) -> Result<i32> {
     Ok(changed.into())
 }
 
+/// Apply verified compiler fixes iteratively until the file checks cleanly.
+fn auto_fix(opt: &Options, initial: &str) -> Result<i32> {
+    let mut text = initial.to_owned();
+    let mut applied = Vec::new();
+    for _ in 0..16 {
+        let mut expanded = text.clone();
+        let mut sources = None;
+        let res = modules::expand(&opt.file, &mut expanded).and_then(|map| {
+            sources = map;
+            let nodes = syntax::parse(&expanded)?;
+            program::compile_inner(
+                &nodes,
+                program::Goal::Check,
+                opt.budget,
+                opt.storage,
+                None,
+                driver::linux_x64(&opt.target),
+            )
+        });
+        match res {
+            Ok(_) => {
+                if opt.write && opt.file != "-" && !applied.is_empty() {
+                    let path = Path::new(&opt.file);
+                    let dir = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    temp::Temp::file(dir, text.as_bytes())
+                        .and_then(|t| t.persist(path))
+                        .map_err(driver::io_error)?;
+                }
+                if opt.json {
+                    report(
+                        opt,
+                        json!({"ok":true,"file":opt.file,"fixes":applied,"source":text}),
+                        "",
+                    );
+                } else if opt.write && opt.file != "-" {
+                    let s = if applied.len() == 1 { "" } else { "s" };
+                    println!("fixed {} ({} edit{s})", opt.file, applied.len());
+                } else {
+                    print!("{text}");
+                }
+                return Ok(0);
+            }
+            Err(e) => {
+                if e.place.is_some() {
+                    return Err(e);
+                }
+                let mut found = diagnose::all(&e, &expanded);
+                if let Some(sources) = sources {
+                    for d in &mut found {
+                        sources.locate(d);
+                    }
+                }
+                let Some((diag, fix)) = found.iter().find_map(|d| {
+                    if d.get("file").is_some() {
+                        return None;
+                    }
+                    let f = d.get("fix")?.as_object()?;
+                    let review = f
+                        .get("requires_review")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (!review || opt.all_fixes).then_some((d, f))
+                }) else {
+                    if opt.json {
+                        println!(
+                            "{}",
+                            json!({"ok":false,"file":opt.file,"fixes":applied,
+                            "diagnostics":found,"source":text,"version":env!("CARGO_PKG_VERSION")})
+                        );
+                        return Ok(1);
+                    }
+                    show_errors(&found, &opt.file);
+                    return Ok(1);
+                };
+                let (Some(start), Some(end), Some(rep)) = (
+                    fix.get("start").and_then(Value::as_u64),
+                    fix.get("end").and_then(Value::as_u64),
+                    fix.get("replacement").and_then(Value::as_str),
+                ) else {
+                    return Err(e);
+                };
+                let (start, end) = (start as usize, end as usize);
+                if start > end
+                    || end > text.len()
+                    || !text.is_char_boundary(start)
+                    || !text.is_char_boundary(end)
+                {
+                    return Err(e);
+                }
+                let before = text[start..end].to_owned();
+                text.replace_range(start..end, rep);
+                applied.push(json!({
+                    "code": diag["code"].as_str().unwrap_or_default(),
+                    "start": start,
+                    "end": end,
+                    "before": before,
+                    "replacement": rep,
+                }));
+            }
+        }
+    }
+    Err(failure("E_FIX", "reached fix limit without converging"))
+}
+
 /// Run the program in this process, which then ends with its status. Returns
 /// only if that is not possible.
 #[cfg(larp_jit)]
@@ -399,6 +512,9 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         }
         _ => {}
     }
+    if opt.cmd == "fix" {
+        return auto_fix(opt, src);
+    }
     let nodes = syntax::parse(src)?;
     if opt.cmd == "diff" {
         return compare(opt, &nodes);
@@ -410,7 +526,14 @@ fn execute(opt: &Options, src: &str) -> Result<i32> {
         "eval" => program::Goal::Run(false),
         _ => program::Goal::Build,
     };
-    let p = program::compile(&nodes, goal, opt.budget, opt.storage)?;
+    let p = program::compile_inner(
+        &nodes,
+        goal,
+        opt.budget,
+        opt.storage,
+        None,
+        driver::linux_x64(&opt.target),
+    )?;
     if opt.cmd == "compact" {
         println!("{}", syntax::compact(&nodes));
         return Ok(0);
@@ -600,7 +723,9 @@ pub fn run() -> i32 {
         file.clone_from(&opt.file);
         if !file.is_empty() && opt.cmd != "doc" {
             src = read_source(&file)?;
-            sources = modules::expand(&file, &mut src)?;
+            if opt.cmd != "fix" {
+                sources = modules::expand(&file, &mut src)?;
+            }
         }
         execute(&opt, &src)
     });
@@ -624,29 +749,33 @@ pub fn run() -> i32 {
                     json!({"ok":false,"file":file,"diagnostics":found,"version":env!("CARGO_PKG_VERSION")})
                 );
             } else {
-                for d in &found {
-                    let text = |key: &str| d[key].as_str().unwrap_or_default();
-                    eprintln!(
-                        "{}:{}:{}  {}  {}",
-                        if d["file"].is_null() {
-                            &file
-                        } else {
-                            text("file")
-                        },
-                        d["line"],
-                        d["column"],
-                        text("code"),
-                        text("message")
-                    );
-                    if !d["usage"].is_null() {
-                        eprintln!("  usage  {}", text("usage"));
-                    }
-                    if !d["similar"].is_null() {
-                        eprintln!("  did you mean '{}'?", text("similar"));
-                    }
-                }
+                show_errors(&found, &file);
             }
             if e.code == "E_CLI" { 2 } else { 1 }
+        }
+    }
+}
+
+fn show_errors(found: &[Value], file: &str) {
+    for d in found {
+        let text = |key: &str| d[key].as_str().unwrap_or_default();
+        eprintln!(
+            "{}:{}:{}  {}  {}",
+            if d["file"].is_null() {
+                file
+            } else {
+                text("file")
+            },
+            d["line"],
+            d["column"],
+            text("code"),
+            text("message")
+        );
+        if !d["usage"].is_null() {
+            eprintln!("  usage  {}", text("usage"));
+        }
+        if !d["similar"].is_null() {
+            eprintln!("  did you mean '{}'?", text("similar"));
         }
     }
 }

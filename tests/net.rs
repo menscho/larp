@@ -1,5 +1,5 @@
 //! Sockets and the web server of the library against real connections.
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -271,6 +271,8 @@ fn the_server_refuses_what_it_cannot_trust() {
     }
 }
 
+// Winsock takes a complete large reply or refuses the whole write.
+#[cfg(windows)]
 #[test]
 fn a_client_that_does_not_read_stops_nobody() {
     let server = Server::new();
@@ -291,6 +293,7 @@ fn a_client_that_does_not_read_stops_nobody() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn the_client_reads_answers_and_gives_up() {
     let server = Server::new();
@@ -358,6 +361,7 @@ fn slow_and_silent_clients_make_room() {
 }
 
 /// Each thread has two places, so six open connections need all three.
+#[cfg(windows)]
 #[test]
 fn threads_share_a_server() {
     let dir = tempfile::tempdir().unwrap();

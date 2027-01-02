@@ -57,13 +57,17 @@ def compile_host(source, *flags):
     sdk = ["-fgnuc-version=4.2.1", "-internal-isystem", str(lib.parent / "libc/include/any-windows-any")]
     arm = "-DL_ARM" in flags
     arch = "aarch64" if arm else "x86_64"
+    fast = source == SOURCE and not arm and "-DL_MAC_X64" not in flags
+    # MSVC COFF gives vector constants separate sections. Otherwise any
+    # one vector loop pulls in the whole runtime's constant pool.
+    abi = "msvc" if fast else "gnu"
     done = subprocess.run(
-        [zig, "clang", "-cc1", "-triple", arch + "-unknown-windows-gnu", "-emit-obj",
+        [zig, "clang", "-cc1", "-triple", f"{arch}-unknown-windows-{abi}", "-emit-obj",
          "-mrelocation-model", "pic", "-pic-level", "2", "-mframe-pointer=none",
          "-ffp-contract=off", "-std=c11", "-fms-extensions", "-ffreestanding", "-DNDEBUG",
          "-nostdsysteminc", "-internal-isystem", str(lib), "-target-cpu", "generic" if arm else "x86-64",
          "-tune-cpu", "generic",
-         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if source == SOURCE and not arm and "-DL_MAC_X64" not in flags else ["-Oz"]),
+         *(["-O2", "-vectorize-loops", "-vectorize-slp"] if fast else ["-Oz"]),
          "-ffunction-sections", "-fdata-sections", "-main-file-name", source.name,
          *(["-fno-unroll-loops"] if source == SOURCE else []),
          *(sdk if source.name == "windows.c" else []), *flags, "-x", "c", source.name, "-o", "-"],
@@ -116,6 +120,10 @@ def test_host():
         ("""(for l (lines 128)
               (for i 0 9 (print (word l i) "/" (part l ',' i))))""",
          b"".join(b" " * i + b"ab,,c  d\te\r  ,xx,,\n" for i in range(34))),
+        ("""(for l (lines 32)
+              (for i 0 19 (print (word l i) "/" (part l ',' i) "/" (part l 0 i))))""",
+         b"".join((b"\t,a,,b c\x00,x\r,\t  y,z"[k:] + b"x"*18)[:n] + b"\n"
+                  for n in range(7, 19) for k in range(18))),
         ("""(for b (chunks)
               (for i 0 256
                 (let k (u8 i))
@@ -163,6 +171,34 @@ def test_host():
               (let s (slice c i (- n i)))
               (print (find_eq s 10) (sum s) (count_eq s 97) (utf8_valid s)))""",
          b"a"*96 + b"\n" + b"a"*33 + b"\xf0\x9f\x90\x88" + b"x"*64 + b"\xff"),
+        ("""(fn digit ((x u8)) u8 (if (< x 10) (+ x '0') (+ x 87)))
+            (buf src u8 256) (buf dst u8 512)
+            (for n (chunks 256)
+              (for i 0 (len n)
+                (let b (get n i))
+                (put dst (* i 2) (digit (>> b 4)))
+                (put dst (+ (* i 2) 1) (digit (& b 15))))
+              (print (sum (slice dst 0 (* (len n) 2)))))""",
+         bytes(range(256)) + bytes(range(17))),
+        ("""(buf image u8 1024) (buf out u8 1024)
+            (for i 0 1024 (put image i (u8 (* i 7))))
+            (for y 1 15
+              (for x 1 63
+                (let p (+ (* y 64) x))
+                (var total 0)
+                (for row 0 3
+                  (let j (+ (- p 64) (* row 64)))
+                  (+= total (+ (u64 (get image (- j 1))) (u64 (get image j)) (u64 (get image (+ j 1))))))
+                (put out p (u8 (/ total 9)))))
+            (print (sum v out (u64 v)))""",
+         b""),
+        ("""(buf out u8 256) (var hash 0)
+            (for line (lines 256)
+              (let n (len line))
+              (for i 0 n (put out i (get line (- (- n 1) i))))
+              (for v (slice out 0 n) (set hash (+ (* hash 31) (u64 v)))))
+            (print hash)""",
+         b"short\n0123456789abcdef\n0123456789abcdefghijklmnop\n" + b"x"*97 + b"\n"),
     ]
     for ty in ("u32", "u64", "f32", "f64"):
         cases.append((f"""(buf a {ty} 263)
