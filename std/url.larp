@@ -1,0 +1,101 @@
+; URL percent encoding over byte views. Spaces become %20, '+' stays a plus.
+
+; True for the bytes left unencoded by RFC 3986.
+(fn _url_unreserved ((c u8)) bool
+  (or
+    (and (>= c 'A') (<= c 'Z'))
+    (and (>= c 'a') (<= c 'z'))
+    (and (>= c '0') (<= c '9'))
+    (== c '-')
+    (== c '.')
+    (== c '_')
+    (== c '~')))
+
+; One hexadecimal digit in upper case.
+(fn _url_hex_digit ((n u8)) u8
+  (if (< n 10) (+ n '0') (+ (- n 10) 'A')))
+
+; The value of a hex digit, or 16 when it is not one.
+(fn _url_hex ((c u8)) u64
+  (let low (| c 32))
+  (if (<= (- c '0') 9) (u64 (- c '0'))
+    (if (<= (- low 'a') 5) (+ (u64 (- low 'a')) 10) 16)))
+
+; Append the percent encoding of the text.
+(fn url_encode ((text (ro u8)) (to (list u8))) void
+  (for c text
+    (if (_url_unreserved c)
+      (push to c)
+      (do
+        (push to '%')
+        (push to (_url_hex_digit (& (>> c 4) 15)))
+        (push to (_url_hex_digit (& c 15)))))))
+
+; Append the decoded bytes and return true, or return false and append
+; nothing when a % is not followed by two hex digits.
+(fn url_decode ((text (ro u8)) (to (list u8))) bool
+  (let n (len text))
+  (var i 0)
+  (while (< i n)
+    (if (== (get text i) '%')
+      (do
+        (if (> (+ i 3) n) (return false))
+        (if (>= (_url_hex (get text (+ i 1))) 16) (return false))
+        (if (>= (_url_hex (get text (+ i 2))) 16) (return false))
+        (+= i 3))
+      (+= i 1)))
+  (var at 0)
+  (while (< at n)
+    (let c (get text at))
+    (if (== c '%')
+      (do
+        (let hi (_url_hex (get text (+ at 1))))
+        (let lo (_url_hex (get text (+ at 2))))
+        (push to (u8 (+ (* hi 16) lo)))
+        (+= at 3))
+      (do
+        (push to c)
+        (+= at 1))))
+  true)
+
+; Find a query parameter by its raw name and append the percent-decoded value
+; to the list. The query starts after the first '?', or at the start when
+; there is none, and ends at '#'. Names and values that contain & = are raw
+; only when percent encoded. The first match wins. An empty value returns true
+; without appending. False means the name is missing or its value is invalid.
+(fn url_query ((text (ro u8)) (name (ro u8)) (to (list u8))) bool
+  (let n (len text))
+  (var start 0)
+  (var i 0)
+  (while (< i n)
+    (if (== (get text i) '?')
+      (do
+        (set start (+ i 1))
+        (break)))
+    (+= i 1))
+  (var end n)
+  (let tail (slice text start n))
+  (let hash (find_eq tail '#'))
+  (if (< hash (len tail)) (set end (+ start hash)))
+  (while (< start end)
+    (var pair_end start)
+    (while (and (< pair_end end) (!= (get text pair_end) '&'))
+      (+= pair_end 1))
+    (if (> pair_end start)
+      (do
+        (var eq pair_end)
+        (var k start)
+        (while (< k pair_end)
+          (if (== (get text k) '=')
+            (do
+              (set eq k)
+              (break)))
+          (+= k 1))
+        (if (text_eq (slice text start eq) name)
+          (do
+            (let value_from (if (< eq pair_end) (+ eq 1) pair_end))
+            (return (url_decode (slice text value_from pair_end) to))))))
+    (if (< pair_end end)
+      (set start (+ pair_end 1))
+      (set start end)))
+  false)

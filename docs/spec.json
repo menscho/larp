@@ -79,6 +79,22 @@
       "(text_index_of_any TEXT CHARS) -> u64 first place of a byte of CHARS, or (len TEXT)",
       "(text_has_any TEXT CHARS) -> bool"
     ],
+    "std/base64": [
+      "(base64_encode DATA U8_LIST) -> void, appends standard base64 with '=' padding",
+      "(base64_decode TEXT U8_LIST) -> bool, appends decoded bytes or nothing on invalid input; space, tab, CR and LF are ignored and pad bits are not checked"
+    ],
+    "std/url": [
+      "(url_encode TEXT U8_LIST) -> void, appends percent encoding; leaves A-Z a-z 0-9 - . _ ~ and encodes space as %20",
+      "(url_decode TEXT U8_LIST) -> bool, appends decoded bytes or nothing on a bad % escape; '+' is literal",
+      "(url_query TEXT NAME U8_LIST) -> bool, appends the percent-decoded value of the first raw query parameter NAME or nothing when missing; '?' starts the query and '#' ends it"
+    ],
+    "std/csv": [
+      "(csv_read_field TEXT ROW COL U8_LIST) -> bool, appends the RFC 4180 field or nothing when missing or malformed",
+      "(csv_row_count TEXT) -> u64, records; CRLF, LF and CR separate records and final line breaks add none",
+      "(csv_col_count TEXT ROW) -> u64, fields in ROW or 0 when missing",
+      "(csv_escape TEXT U8_LIST) -> void, appends one field quoted when it holds comma, quote, CR or LF",
+      "(csv_write_field TEXT U8_LIST) -> void, the same as csv_escape"
+    ],
     "std/list": [
       "(list_first LIST_OR_BUFFER) -> element, traps R_BOUNDS if empty",
       "(list_last LIST_OR_BUFFER) -> element, traps R_BOUNDS if empty",

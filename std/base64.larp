@@ -1,0 +1,92 @@
+; Base64 over byte views, with the standard alphabet and '=' padding.
+; Decoding accepts ASCII space, tab, CR and LF anywhere and ignores the unused
+; bits of the last symbol. Invalid input leaves the output list untouched.
+
+(fn _b64_space ((c u8)) bool
+  (or (== c ' ') (== c '\t') (== c '\r') (== c '\n')))
+
+; The value of one symbol, or 64 when it is not in the alphabet.
+(fn _b64_value ((c u8)) u64
+  (if (<= (- c 'A') 25) (u64 (- c 'A'))
+    (if (<= (- c 'a') 25) (+ (u64 (- c 'a')) 26)
+      (if (<= (- c '0') 9) (+ (u64 (- c '0')) 52)
+        (if (== c '+') 62
+          (if (== c '/') 63 64))))))
+
+; The symbol of one value from 0 to 63.
+(fn _b64_char ((v u64)) u8
+  (if (< v 26) (u8 (+ v 65))
+    (if (< v 52) (u8 (+ (- v 26) 97))
+      (if (< v 62) (u8 (+ (- v 52) 48))
+        (if (== v 62) '+' '/')))))
+
+; Append the standard base64 encoding of the data.
+(fn base64_encode ((data (ro u8)) (to (list u8))) void
+  (let n (len data))
+  (var i 0)
+  (while (<= (+ i 3) n)
+    (let v (+ (<< (u64 (get data i)) 16)
+              (<< (u64 (get data (+ i 1))) 8)
+              (u64 (get data (+ i 2)))))
+    (push to (_b64_char (>> v 18)))
+    (push to (_b64_char (& (>> v 12) 63)))
+    (push to (_b64_char (& (>> v 6) 63)))
+    (push to (_b64_char (& v 63)))
+    (+= i 3))
+  (let left (- n i))
+  (if (== left 1)
+    (do
+      (let a (u64 (get data i)))
+      (push to (_b64_char (>> a 2)))
+      (push to (_b64_char (& (<< a 4) 63)))
+      (push to '=')
+      (push to '=')))
+  (if (== left 2)
+    (do
+      (let a (u64 (get data i)))
+      (let b (u64 (get data (+ i 1))))
+      (let v (+ (<< a 16) (<< b 8)))
+      (push to (_b64_char (>> v 18)))
+      (push to (_b64_char (& (>> v 12) 63)))
+      (push to (_b64_char (& (>> v 6) 63)))
+      (push to '='))))
+
+; Append the decoded bytes and return true, or return false and append
+; nothing. Padding must follow only the symbols that need it.
+(fn base64_decode ((text (ro u8)) (to (list u8))) bool
+  (var total 0)
+  (var pad 0)
+  (var after_pad false)
+  (for c text
+    (if (_b64_space c) (continue))
+    (if (== c '=')
+      (do
+        (set after_pad true)
+        (+= pad 1)
+        (if (> pad 2) (return false))
+        (+= total 1))
+      (do
+        (if after_pad (return false))
+        (if (>= (_b64_value c) 64) (return false))
+        (+= total 1))))
+  (if (!= (% total 4) 0) (return false))
+  (buf group u64 4)
+  (var idx 0)
+  (for c text
+    (if (_b64_space c) (continue))
+    (if (== c '=') (continue))
+    (put group idx (_b64_value c))
+    (if (== idx 3)
+      (do
+        (push to (u8 (| (<< (get group 0) 2) (>> (get group 1) 4))))
+        (push to (u8 (| (<< (& (get group 1) 15) 4) (>> (get group 2) 2))))
+        (push to (u8 (| (<< (& (get group 2) 3) 6) (get group 3))))
+        (set idx 0))
+      (+= idx 1)))
+  (if (== idx 2)
+    (push to (u8 (| (<< (get group 0) 2) (>> (get group 1) 4)))))
+  (if (== idx 3)
+    (do
+      (push to (u8 (| (<< (get group 0) 2) (>> (get group 1) 4))))
+      (push to (u8 (| (<< (& (get group 1) 15) 4) (>> (get group 2) 2))))))
+  true)

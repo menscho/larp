@@ -1,0 +1,178 @@
+; Practical RFC 4180 CSV over UTF-8 byte views. Records end with CRLF, LF or
+; CR. Quoted fields hold commas, quotes written as "" and line breaks.
+; A malformed field makes csv_read_field return false; the row and column
+; counts treat it as the end of the text.
+
+; Parse the field at at. The meta buffer receives the raw content start and
+; end, the next position, whether the field was quoted, and the delimiter
+; kind: 0 for a comma, 1 for a record or end of text, 2 for malformed.
+(fn _csv_field ((text (ro u8)) (at u64) (meta (rw u64))) void
+  (let n (len text))
+  (if (or (>= at n) (!= (get text at) '"'))
+    (do
+      (var i at)
+      (while (and (< i n)
+                  (!= (get text i) ',')
+                  (!= (get text i) '\r')
+                  (!= (get text i) '\n'))
+        (+= i 1))
+      (put meta 0 at)
+      (put meta 1 i)
+      (put meta 3 0)
+      (if (>= i n)
+        (do
+          (put meta 2 n)
+          (put meta 4 1))
+        (if (== (get text i) ',')
+          (do
+            (put meta 2 (+ i 1))
+            (put meta 4 0))
+          (do
+            (if (and (== (get text i) '\r') (< (+ i 1) n) (== (get text (+ i 1)) '\n'))
+              (put meta 2 (+ i 2))
+              (put meta 2 (+ i 1)))
+            (put meta 4 1)))))
+    (do
+      (put meta 0 (+ at 1))
+      (put meta 3 1)
+      (var i (+ at 1))
+      (var closed false)
+      (while (and (< i n) (not closed))
+        (if (== (get text i) '"')
+          (if (and (< (+ i 1) n) (== (get text (+ i 1)) '"'))
+            (set i (+ i 2))
+            (do
+              (put meta 1 i)
+              (set closed true)
+              (+= i 1)))
+          (+= i 1)))
+      (if (not closed)
+        (do
+          (put meta 1 n)
+          (put meta 2 n)
+          (put meta 4 2))
+        (if (>= i n)
+          (do
+            (put meta 2 n)
+            (put meta 4 1))
+          (do
+            (let c (get text i))
+            (if (== c ',')
+              (do
+                (put meta 2 (+ i 1))
+                (put meta 4 0))
+              (if (or (== c '\r') (== c '\n'))
+                (do
+                  (if (and (== c '\r') (< (+ i 1) n) (== (get text (+ i 1)) '\n'))
+                    (put meta 2 (+ i 2))
+                    (put meta 2 (+ i 1)))
+                  (put meta 4 1))
+                (do
+                  (put meta 2 n)
+                  (put meta 4 2))))))))))
+
+; Append the content of one field, undoing the doubled quotes of a quoted one.
+(fn _csv_append ((text (ro u8)) (from u64) (end u64) (quoted u64) (to (list u8))) void
+  (if (== quoted 0)
+    (append to (slice text from end))
+    (do
+      (var i from)
+      (while (< i end)
+        (if (and (== (get text i) '"') (< (+ i 1) end) (== (get text (+ i 1)) '"'))
+          (do
+            (push to '"')
+            (set i (+ i 2)))
+          (do
+            (push to (get text i))
+            (+= i 1)))))))
+
+; Append the field at row and column, both counted from 0. Returns false and
+; appends nothing when the row or column is missing or the CSV is malformed.
+(fn csv_read_field ((text (ro u8)) (row u64) (col u64) (to (list u8))) bool
+  (let n (len text))
+  (buf meta u64 5)
+  (var at 0)
+  (var r 0)
+  (while (< at n)
+    (var c 0)
+    (while true
+      (_csv_field text at meta)
+      (if (== (get meta 4) 2) (return false))
+      (if (and (== r row) (== c col))
+        (do
+          (_csv_append text (get meta 0) (get meta 1) (get meta 3) to)
+          (return true)))
+      (if (== (get meta 4) 1) (break))
+      (set at (get meta 2))
+      (+= c 1))
+    (set at (get meta 2))
+    (+= r 1))
+  false)
+
+; The number of records. Empty text has none and a final line break does not
+; add an empty record; a blank line between records is one empty field.
+(fn csv_row_count ((text (ro u8))) u64
+  (let n (len text))
+  (if (== n 0) (return 0))
+  (buf meta u64 5)
+  (var at 0)
+  (var rows 0)
+  (while (< at n)
+    (+= rows 1)
+    (var done false)
+    (while (not done)
+      (_csv_field text at meta)
+      (let status (get meta 4))
+      (set at (get meta 2))
+      (if (== status 1) (set done true))
+      (if (== status 2) (do (set at n) (set done true)))))
+  rows)
+
+; The number of fields in row, counted from 0, or 0 when the row is missing.
+(fn csv_col_count ((text (ro u8)) (row u64)) u64
+  (let n (len text))
+  (if (== n 0) (return 0))
+  (buf meta u64 5)
+  (var at 0)
+  (var r 0)
+  (while (< at n)
+    (var c 0)
+    (var done false)
+    (while (not done)
+      (_csv_field text at meta)
+      (let status (get meta 4))
+      (set at (get meta 2))
+      (if (== status 2)
+        (do
+          (set done true)
+          (if (== r row) (+= c 1)))
+        (if (== status 0)
+          (+= c 1)
+          (do
+            (set done true)
+            (if (== r row) (+= c 1))))))
+    (if (== r row) (return c))
+    (+= r 1))
+  0)
+
+; Append the field, quoted when it holds a comma, quote, CR or LF.
+(fn csv_escape ((text (ro u8)) (to (list u8))) void
+  (var quote false)
+  (for i 0 (len text)
+    (let c (get text i))
+    (if (or (== c ',') (== c '"') (== c '\r') (== c '\n'))
+      (set quote true)))
+  (if (not quote)
+    (do
+      (append to text)
+      (return)))
+  (push to '"')
+  (for i 0 (len text)
+    (let c (get text i))
+    (if (== c '"') (push to '"'))
+    (push to c))
+  (push to '"'))
+
+; The same as csv_escape, for a writer helper named after the field.
+(fn csv_write_field ((text (ro u8)) (to (list u8))) void
+  (csv_escape text to))

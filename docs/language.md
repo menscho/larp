@@ -397,7 +397,7 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, `std/text` and `std/list`, they work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, `std/text`, `std/list`, `std/base64`, `std/url` and `std/csv`, they work on Windows only so far.
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and `larp test` also give the file, line, column and source line, and `larp test --json` adds them to each failure. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
@@ -423,6 +423,53 @@ A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and 
 - `(text_count text part)` is the number of non-overlapping occurrences, zero for an empty `part`.
 - `(text_equal_ignore_case a b)` is `bool` for ASCII case-insensitive byte equality.
 - `(text_index_of_any text chars)` is the first place of any byte of `chars`, or `(len text)`. `(text_has_any text chars)` is `bool`.
+- These work on every target and need no effect.
+
+### Base64
+
+```larp
+(import "std/base64")
+(list bytes u8)
+(base64_decode "Zm9v" bytes)
+(assert (text_eq (slice bytes 0 (len bytes)) "foo"))
+```
+
+- `(base64_encode data to)` appends the standard alphabet with `=` padding to a `u8` list.
+- `(base64_decode text to)` appends decoded bytes and returns `bool`. It ignores ASCII space, tab, CR and LF, rejects any other invalid symbol or padding, and appends nothing when it returns `false`. Unused bits in the last symbol are not checked.
+- These work on every target and need no effect.
+
+### URL
+
+```larp
+(import "std/url")
+(list out u8)
+(url_encode "a b" out)
+(assert (text_eq out "a%20b"))
+(clear out)
+(assert (url_query "?x=1&y=a%20b" "y" out))
+(assert (text_eq out "a b"))
+```
+
+- `(url_encode text to)` appends percent encoding. It leaves `A-Z a-z 0-9 - . _ ~` and encodes everything else, with space as `%20` and hex digits in upper case.
+- `(url_decode text to)` appends decoded bytes and returns `bool`. A `%` needs two hex digits or the call fails and appends nothing. `+` stays a plus.
+- `(url_query text name to)` finds the first query parameter whose raw name equals `name` and appends its percent-decoded value, returning `bool`. The query starts after the first `?`, or at the start of the text when there is none, and ends at `#`. Segments end at `&`, split at the first `=`, and an empty value returns `true` without appending. `false` means the name is missing or its value has a bad `%` escape.
+- These work on every target and need no effect.
+
+### CSV
+
+```larp
+(import "std/csv")
+(list field u8)
+(assert (csv_read_field "a,\"b,c\"\r\nd,e" 0 1 field))
+(assert (text_eq field "b,c"))
+(assert (== (csv_row_count "a,b\nc,d\n") 2))
+(assert (== (csv_col_count "a,b,c" 0) 3))
+```
+
+- `(csv_read_field text row col to)` parses RFC 4180 fields and appends the requested one, both indices from 0. Quoted fields hold commas, doubled quotes and line breaks. It returns `false` and appends nothing when the row or column is missing or the CSV is malformed.
+- `(csv_row_count text)` counts records. Records end with CRLF, LF or CR; empty text has none and a final line break does not add a record.
+- `(csv_col_count text row)` counts the fields of a record, or 0 when it does not exist.
+- `(csv_escape text to)` appends one field, surrounding it with quotes and doubling its quotes when it holds a comma, quote, CR or LF. `(csv_write_field text to)` does the same.
 - These work on every target and need no effect.
 
 ### List
