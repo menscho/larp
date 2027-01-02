@@ -139,8 +139,8 @@
     ]
   },
   "forms": {
-    "let": "(let NAME VALUE) immutable scalar, named value or view. The name _ drops the value. VALUE can be text, (slice BUFFER START END), (arg I), (key DICT I), (word TEXT I) or (part TEXT SEPARATOR I).",
-    "var": "(var NAME VALUE) -> void, mutable",
+    "let": "(let NAME VALUE) immutable scalar, named value or view, or (let NAME TYPE VALUE) as the short form of (let NAME (TYPE VALUE)). The name _ drops the value. VALUE can be text, (slice BUFFER START END), (arg I), (key DICT I), (word TEXT I) or (part TEXT SEPARATOR I).",
+    "var": "(var NAME VALUE) or (var NAME TYPE VALUE), the short form of (var NAME (TYPE VALUE)). Mutable.",
     "set": "(set NAME SAME_TYPE_VALUE), (set (get WRITABLE_BUFFER U64_INDEX) ELEMENT) or (set (field PLACE FIELD) VALUE) -> void. PLACE is a var, a get or another field.",
     "+=": "(+= NAME VALUE) -> void, same as (set NAME (+ NAME VALUE)). NAME can be (get BUFFER U64_INDEX) or (field PLACE FIELD), its index is evaluated once. Also -= *= /= %= &= |= ^= <<= >>=",
     "do": "(do BODY...) -> last or void, lexical scope",

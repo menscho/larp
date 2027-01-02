@@ -14,7 +14,7 @@ Prefix forms, `;` comments. Statements at the top level run in order, no main ne
 
 **Types** `bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64`, `struct`, `enum`, `result`, `void`. No implicit conversion: `(i64 x)`, `(f64 x)`. Untyped literals are u64, `-1` is i64, `1.5` is f64, `'a'` is u8. A literal takes the type of the value to its left: write `(* x 2)`, or `(* (i64 2) x)`.
 
-**Names** `(let k 5)` constant, `(var n 0)` variable, `(set n 7)`, `(+= n 1)` and `-= *= /= %= &= |= ^= <<= >>=`. No shadowing. `(var n (i64 0))` for a signed counter.
+**Names** `(let k 5)` constant, `(var n 0)` variable, `(let k u64 5)` typed constant, `(set n 7)`, `(+= n 1)` and `-= *= /= %= &= |= ^= <<= >>=`. No shadowing. `(var n (i64 0))` for a signed counter.
 
 **Memory** `(buf b u32 1000)` is a zeroed array with a literal size, valid to the end of its block. `(get b i)`, `(put b i v)`, `(len b)`, `(zero b)`, `(slice b from to)`. Parameters are `(ro u8)` or `(rw u8)`. Indices are u64 and checked. Update an element with `(+= (get b i) 1)`. There is no heap, string type or closure, and no recursion: use a buffer as a stack.
 

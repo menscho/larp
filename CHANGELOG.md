@@ -29,6 +29,7 @@
 - `(zero b)` fills a writable buffer with zero in one call. `(clamp x lo hi)` is `(min (max x lo) hi)` and keeps the type of `x`. `(is_err r)` is the opposite of `(is_ok r)`.
 - Small fold edges are now total: `(min a)` and `(max a)` return `a`, `(and)` is true, `(or)` is false, and `(and x)` and `(or x)` return the operand.
 - A group of mutually recursive functions may now hold more than 128 names, as the runtime always allowed. The static limit of 128 still applies to a chain of distinct calls; the recursive analyzer's own stack bound is 2,048.
+- `(let x u64 5)` and `(var n i64 0)` are written out as `(let x (u64 5))` and `(var n (i64 0))` before checking, like the other short forms. They save a pair of parentheses and make the type visible.
 
 **Agents**
 

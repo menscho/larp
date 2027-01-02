@@ -989,6 +989,19 @@ fn small_forms_and_edge_cases() {
 }
 
 #[test]
+fn typed_let_and_var_are_short_forms() {
+    prints(
+        "(var n u64 0) (let x i64 -5) (let f f64 1.5)
+         (fn g () u64 (var a u64 2) (let b u64 3) (+ a b))
+         (assert (== n 0)) (assert (== x -5)) (assert (== f 1.5))
+         (assert (== (g) 5)) (print \"ok\")",
+        "",
+        "ok\n",
+    );
+    rejects("(let x u64 1 2)", "E_ARITY");
+}
+
+#[test]
 fn a_long_cycle_of_calls_is_allowed() {
     let n = 200;
     let mut src = String::new();

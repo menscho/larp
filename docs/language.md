@@ -60,7 +60,7 @@ A test has no parameters, permits no external effects and returns `bool`. Tests 
 (print total)
 ```
 
-`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. The name `_` binds nothing and can repeat, as in `(for _ 0 3 ...)`. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
+`let` binds an immutable scalar, a text or a view such as `(slice b 2 5)`. `var` permits `set` of the same type. `(let x u64 5)` and `(var n i64 0)` are short forms of `(let x (u64 5))` and `(var n (i64 0))`. For numeric variables, `(+= n x)` is equivalent to `(set n (+ n x))` and reads the old value before evaluating `x`. The same holds for `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=` and `>>=`. Parameters and loop indices are immutable. Bindings cannot shadow active names. The name `_` binds nothing and can repeat, as in `(for _ 0 3 ...)`. Put declarations directly in function, test, loop, `do` or top-level bodies. A `do` expression introduces a scope and can return a scalar. Each operand is evaluated once from left to right. `if`, `and` and `or` evaluate only selected operands.
 
 | Form | Rule |
 | --- | --- |

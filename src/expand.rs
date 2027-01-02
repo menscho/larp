@@ -2,7 +2,11 @@
 //!   (get b i f)        (field (get b i) f)
 //!   (put b i f v)      (set (field (get b i) f) v)
 //!   (match x (a ...))  (cond ((== x a) ...))
-use crate::syntax::{Form, Node, Result, Span};
+//!   (let x u64 5)      (let x (u64 5))
+use crate::{
+    syntax::{Form, Node, Result, Span},
+    types::Ty,
+};
 
 /// Ends a `match` without `else`. Only valid if the clauses cover the type.
 pub const COVERED: &str = "match ";
@@ -30,8 +34,14 @@ fn short(n: &Node, matches: bool) -> bool {
     match n.call() {
         Ok(("get", [_, _, _, ..]) | ("put", [_, _, _, _, ..])) => true,
         Ok(("match", _)) if matches => true,
+        Ok(("let" | "var", [_, t, _])) if type_name(t) => true,
         _ => items.iter().any(|n| short(n, matches)),
     }
+}
+
+/// A scalar type name in a typed declaration.
+fn type_name(n: &Node) -> bool {
+    n.atom().is_ok_and(|s| Ty::parse(s).is_some())
 }
 
 /// Whether a form is the value that `match` keeps for its clauses.
@@ -84,6 +94,17 @@ fn long<'a>(n: &Node<'a>, matches: bool, depth: usize) -> Result<Node<'a>> {
             let value = parts.pop().unwrap();
             parts[0] = atom("get", n.span);
             list([atom("set", n.span), element(parts), value], n.span)
+        }
+        Ok((op, [_, t, _])) if matches!(op, "let" | "var") && type_name(t) => {
+            let mut parts = items(depth)?;
+            parts.remove(0);
+            let init = parts.pop().unwrap();
+            let ty = parts.pop().unwrap();
+            let id = parts.pop().unwrap();
+            let at = init.span;
+            let cast = list([ty, init], at);
+            let head = if op == "let" { "let" } else { "var" };
+            list([atom(head, n.span), id, cast], n.span)
         }
         Ok(("match", args)) if matches => {
             let usage = || {
