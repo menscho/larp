@@ -8,6 +8,8 @@ const MODULES: &[&str] = &[
     "heapq",
     "functools",
     "bisect",
+    "itertools",
+    "operator",
     "typing",
     "string",
 ];
@@ -31,6 +33,21 @@ const BUILTINS: &[(&str, &str)] = &[
     ("math.", "gcd lcm isqrt"),
     ("bisect.", "bisect_left bisect_right insort"),
     ("functools.", "reduce"),
+    ("itertools.", "permutations combinations product"),
+];
+
+/// Functions of math on one and on two floats, by their names in the library.
+const MATHS: &[&str] = &[
+    "_exp", "_expm1", "_log", "_log2", "_log10", "_log1p", "_cbrt", "_sin", "_cos", "_tan",
+    "_asin", "_acos", "_atan", "_sinh", "_cosh", "_tanh", "_degrees", "_radians", "_ulp",
+];
+const MATHS2: &[&str] = &[
+    "_pow",
+    "_atan2",
+    "_hypot",
+    "_fmod",
+    "_remainder",
+    "_copysign",
 ];
 
 const F64: Ty = Ty::F(64);
@@ -48,6 +65,25 @@ fn split<'a>(args: &'a [Node<'a>]) -> (Vec<&'a Node<'a>>, Vec<(&'a str, &'a Node
 }
 fn take<'a>(named: &[(&'a str, &'a Node<'a>)], name: &str) -> Option<&'a Node<'a>> {
     named.iter().find(|n| n.0 == name).map(|n| n.1)
+}
+
+fn in_maths(all: &[&'static str], name: &str) -> Option<&'static str> {
+    let name = name.strip_prefix("math.")?;
+    all.iter().copied().find(|s| s[1..] == *name)
+}
+fn operator(name: &str) -> Option<&'static str> {
+    Some(match name.strip_prefix("operator.")? {
+        "add" | "concat" | "iadd" => "+",
+        "sub" => "-",
+        "mul" | "imul" => "*",
+        "floordiv" => "//",
+        "truediv" => "/",
+        "mod" => "%",
+        "and_" => "&",
+        "or_" | "ior" => "|",
+        "xor" | "ixor" => "^",
+        _ => return None,
+    })
 }
 
 impl<'a> Plain<'a> {
@@ -81,7 +117,8 @@ impl<'a> Plain<'a> {
     pub fn path(&self, n: &Node<'a>) -> Option<String> {
         if let Ok((".", [m, name])) = n.call() {
             let m = self.path(m)?;
-            let module = MODULES.contains(&m.as_str()) || m.starts_with("sys.std");
+            let module =
+                MODULES.contains(&m.as_str()) || m.starts_with("sys.std") || m == "itertools.chain";
             return module.then(|| format!("{m}.{}", name.atom().unwrap_or("")));
         }
         let s = n.atom().ok()?;
@@ -106,7 +143,10 @@ impl<'a> Plain<'a> {
         let (Ok(name), Some(full)) = (target.atom(), self.path(value)) else {
             return false;
         };
-        let value = matches!(full.split_once('.'), Some(("math" | "string", s)) if s.len() < 4 || s.contains('_') || s == "digits");
+        let value = matches!(
+            full.split_once('.'),
+            Some(("math", "pi" | "e" | "tau" | "inf" | "nan")) | Some(("string", _))
+        );
         if value || matches!(full.as_str(), "sys.argv" | "sys.maxsize" | "math.isqrt") {
             return full == "math.isqrt";
         }
@@ -136,6 +176,12 @@ impl<'a> Plain<'a> {
             return Ok(());
         }
         let names = names.trim_matches(|c: char| c.is_whitespace() || "()".contains(c));
+        if names == "*" && module == "itertools" {
+            for name in iters::NAMES.split_whitespace() {
+                let full = format!("itertools.{name}");
+                self.aliases.insert((usize::MAX, name), full);
+            }
+        }
         for one in names
             .split(',')
             .map(str::trim)
@@ -497,7 +543,21 @@ impl<'a> Plain<'a> {
             return match args {
                 [v] => self.convert(&name, v, f),
                 [a, b] if name == "max" || name == "min" => self.better(&name, a, b, f),
+                [a, b] if let Some(op) = operator(&name) => self.arith(op, a, b, f.span, f),
                 _ => self.plain(f, "this function is not supported here, use a lambda"),
+            };
+        }
+        if let (Ok(("call", [g, keys @ ..])), [v]) = (f.call(), args)
+            && self.path(g).is_some_and(|s| s == "operator.itemgetter")
+        {
+            let v = self.keep(v);
+            return match keys {
+                [i] => self.index_of(&v, i, f),
+                _ => {
+                    let all: Result<Vec<_>> =
+                        keys.iter().map(|i| self.index_of(&v, i, i)).collect();
+                    Ok(self.pack(f, &all?))
+                }
             };
         }
         if let Ok((".", [m, name])) = f.call() {
@@ -605,6 +665,29 @@ impl<'a> Plain<'a> {
                     Ok(Value::new(T::Int, &[n]))
                 }
             },
+            _ if (number || v.t == T::Float) && in_maths(MATHS, name).is_some() => {
+                let f = in_maths(MATHS, name).unwrap_or("");
+                self.real(f, std::slice::from_ref(v), at)
+            }
+            "math.fabs" if number => {
+                let v = self.coerce(v, T::Float, at);
+                self.convert(name, &v, n)
+            }
+            "math.factorial" if number => {
+                let v = self.as_int(v, at)?;
+                self.check(Bin::Ge, I64, v.p[0], Src::K(0), "R_VALUE", at);
+                self.limit(Bin::Le, I64, v.p[0], Src::K(20), "R_OVERFLOW", at);
+                self.lib("_perm", &[v.clone(), v], at)
+            }
+            "math.modf" | "math.frexp" if number || v.t == T::Float => {
+                let v = self.coerce(v, T::Float, at);
+                let f = if name == "math.modf" {
+                    "_modf"
+                } else {
+                    "_frexp"
+                };
+                self.lib(f, &[v], at)
+            }
             "abs" | "math.fabs" if v.t == T::Float => {
                 let d = self.b.reg(F64);
                 let a = v.p[0];
@@ -998,6 +1081,7 @@ impl<'a> Plain<'a> {
             }
             ("min" | "max" | "sum" | "any" | "all", _) => self.reduce(name, args, n),
             ("range" | "zip" | "map" | "filter" | "enumerate" | "reversed", _) => self.collect(n),
+            _ if name.starts_with("itertools.") => self.collect(n),
             ("len", [x]) if self.is_range(x) => {
                 let (_, ends) = x.call()?;
                 let [from, end, by] = self.range_of(&ends[1..], x)?;
@@ -1280,14 +1364,71 @@ impl<'a> Plain<'a> {
                 self.each(x, &mut |p, v| p.append(&all, v, span))?;
                 self.lib("_exact_sum", &[all], span)
             }
-            ("math.hypot", [a, b]) => {
-                let x = self.load_at(a)?;
-                let y = self.load_at(b)?;
-                let [x, y] = [x, y].map(|v| self.coerce(&v, T::Float, span).p[0]);
-                let x = self.b.bin(Bin::Mul, F64, x, x);
-                let y = self.b.bin(Bin::Mul, F64, y, y);
-                let s = self.b.bin(Bin::Add, F64, x, y);
-                Ok(self.square_root(&Value::new(T::Float, &[s]), span))
+            ("math.log", [x, base]) => {
+                let (x, b) = (self.float_at(x)?, self.float_at(base)?);
+                let x = self.real("_log", &[x], span)?;
+                let b = self.real("_log", &[b], base.span)?;
+                self.check(Bin::Ne, F64, b.p[0], Src::K(0), "R_ZERO", span);
+                let r = self.b.bin(Bin::Div, F64, x.p[0], b.p[0]);
+                Ok(Value::new(T::Float, &[r]))
+            }
+            (_, [a, b]) if in_maths(MATHS2, name).is_some() => {
+                let (a, b) = (self.float_at(a)?, self.float_at(b)?);
+                self.real(in_maths(MATHS2, name).unwrap_or(""), &[a, b], span)
+            }
+            ("math.hypot", all) => {
+                let c = self.cell_at(n, "parts");
+                let list = self.empty(T::List(c), 0);
+                for x in all {
+                    let v = self.float_at(x)?;
+                    self.append(&list, &v, x.span)?;
+                }
+                let r = self.lib("_norm", &[list], span)?;
+                Ok(r)
+            }
+            ("math.dist", [a, b]) => {
+                let a = self.collect(a)?;
+                let b = self.collect(b)?;
+                let (x, y) = (self.length(&a), self.length(&b));
+                self.check(Bin::Eq, U64, x, y, "R_VALUE", span);
+                self.lib("_dist", &[a, b], span)
+            }
+            ("math.ldexp", [x, k]) => {
+                let x = self.float_at(x)?;
+                let k = self.whole(k)?;
+                let r = self.lib("_ldexp", &[x.clone(), k], span)?;
+                self.still_finite(x.p[0], r.p[0], span);
+                Ok(r)
+            }
+            ("math.comb" | "math.perm", [a, b]) => {
+                let a = self.whole(a)?;
+                let a = self.keep(&a);
+                let b = self.whole(b)?;
+                for v in [&a, &b] {
+                    self.check(Bin::Ge, I64, v.p[0], Src::K(0), "R_VALUE", span);
+                }
+                let f = if name == "math.comb" {
+                    "_comb"
+                } else {
+                    "_perm"
+                };
+                let r = self.lib(f, &[a, b], span)?;
+                self.limit(Bin::Ge, I64, r.p[0], Src::K(0), "R_OVERFLOW", span);
+                Ok(r)
+            }
+            ("math.perm", [_]) => self.call_builtin("math.factorial", f, args, n),
+            ("math.isclose", [a, b]) => {
+                let mut v = vec![self.float_at(a)?, self.float_at(b)?];
+                for (name, or) in [("rel_tol", 1e-9f64), ("abs_tol", 0.0)] {
+                    v.push(match take(&named, name) {
+                        Some(x) => self.float_at(x)?,
+                        None => Value::new(T::Float, &[Src::K(or.to_bits())]),
+                    });
+                }
+                for x in &v[2..] {
+                    self.check(Bin::Ge, F64, x.p[0], Src::K(0), "R_VALUE", span);
+                }
+                self.lib("_isclose", &v, span)
             }
             ("heapq.heapify", [x]) => {
                 let h = self.load_at(x)?;
@@ -1411,6 +1552,32 @@ impl<'a> Plain<'a> {
             }
         }
     }
+    fn float_at(&mut self, n: &'a Node<'a>) -> Result<Value> {
+        let v = self.load_at(n)?;
+        let v = self.solo(&v, mix::NUMBER, "R_TYPE", n.span);
+        if !matches!(v.t, T::Any | T::Float) && !self.numeric(v.t) {
+            return self.wrong(n.span, "a number", v.t);
+        }
+        let v = self.coerce(&v, T::Float, n.span);
+        Ok(self.keep(&v))
+    }
+    /// A function of math. An answer that is no number stands for a wrong
+    /// argument, and an infinite one for a result that is too large.
+    pub fn real(&mut self, f: &'a str, args: &[Value], at: Span) -> Result<Value> {
+        let args: Vec<_> = args.iter().map(|v| self.coerce(v, T::Float, at)).collect();
+        let r = self.lib(f, &args, at)?;
+        let all = args
+            .iter()
+            .fold(Src::K(0), |a, v| self.b.bin(Bin::Add, F64, a, v.p[0]));
+        if !matches!(f, "_degrees" | "_radians" | "_copysign" | "_ulp" | "_atan2") {
+            let bad = self.b.bin(Bin::Ne, F64, r.p[0], r.p[0]);
+            let fine = self.b.bin(Bin::Eq, F64, all, all);
+            let bad = self.b.bin(Bin::And, Ty::Bool, bad, fine);
+            self.check(Bin::Eq, Ty::Bool, bad, Src::K(0), "R_VALUE", at);
+            self.still_finite(all, r.p[0], at);
+        }
+        Ok(r)
+    }
     /// What a default factory makes. Only empty and zero values are possible.
     fn made_by(&mut self, n: &'a Node<'a>) -> Result<T> {
         if let Ok(("lambda", [_, body])) = n.call() {
@@ -1460,9 +1627,9 @@ impl<'a> Plain<'a> {
                 Ok((".", [_, name])) => {
                     self.path(f).is_some() || ["items", "keys", "values"].iter().any(|s| name.is(s))
                 }
-                _ => self
-                    .path(f)
-                    .is_some_and(|s| s != "dict" && !s.contains('.')),
+                _ => self.path(f).is_some_and(|s| {
+                    s != "dict" && (!s.contains('.') || s.starts_with("itertools."))
+                }),
             },
             _ => false,
         };
@@ -1624,6 +1791,7 @@ impl<'a> Plain<'a> {
         let float = |v: f64| Ok(Value::new(T::Float, &[Src::K(v.to_bits())]));
         match (m.as_str(), name) {
             ("math", "inf") => float(f64::INFINITY),
+            ("math", "tau") => float(std::f64::consts::TAU),
             ("math", "pi") => float(std::f64::consts::PI),
             ("math", "e") => float(std::f64::consts::E),
             ("math", "nan") => float(f64::NAN),
@@ -2576,6 +2744,7 @@ impl<'a> Plain<'a> {
             "_bits" => Ok(Value::new(T::Nat, &[self.bits(U64, a(0))])),
             "_signed" => int(a(0)),
             "_trunc" => int(self.b.convert(F64, I64, a(0))),
+            "_real" => Ok(Value::new(T::Float, &[self.bits(F64, a(0))])),
             "_inf" => Ok(Value::new(T::Float, &[Src::K(f64::INFINITY.to_bits())])),
             "_number" => {
                 let args = [v[0].p[0], v[0].p[1]];

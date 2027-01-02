@@ -1472,7 +1472,7 @@ impl<'a> Plain<'a> {
             }
         }
         if op == "**" {
-            return self.power(a, b, at, n);
+            return self.power(a, b, at);
         }
         if op == "/" || a.t == Float || b.t == Float {
             let x = self.coerce(a, Float, at).p[0];
@@ -1764,13 +1764,25 @@ impl<'a> Plain<'a> {
         self.b.mark(end);
         Src::R(d)
     }
-    fn power(&mut self, a: &Value, b: &Value, at: Span, n: &Node<'a>) -> Result<Value> {
+    fn power(&mut self, a: &Value, b: &Value, at: Span) -> Result<Value> {
         if b.t == T::Float {
-            if b.p[0] != Src::K(0.5f64.to_bits()) {
-                return self.plain(n, "a power needs a whole exponent or 0.5");
-            }
             let x = self.coerce(a, T::Float, at);
-            return Ok(self.square_root(&x, at));
+            if b.p[0] == Src::K(0.5f64.to_bits()) {
+                return Ok(self.square_root(&x, at));
+            }
+            let (zero, down) = (Src::K(0), b.p[0]);
+            let zero = self.b.bin(Bin::Eq, F64, x.p[0], zero);
+            let down = self.b.bin(Bin::Lt, F64, down, Src::K(0));
+            let pole = self.b.bin(Bin::And, Ty::Bool, zero, down);
+            self.check(Bin::Eq, Ty::Bool, pole, Src::K(0), "R_ZERO", at);
+            return self.real("_pow", &[x, b.clone()], at);
+        }
+        if let (T::Int, Src::K(k)) = (b.t, b.p[0])
+            && (k as i64) < 0
+            && a.t != T::Float
+        {
+            let x = self.coerce(a, T::Float, at);
+            return self.float_power(x.p[0], b.p[0], at);
         }
         if a.t == T::Wide || self.wide && matches!(a.t, T::Int | T::Nat) {
             let y = self.as_int(b, at)?;
@@ -1838,7 +1850,7 @@ impl<'a> Plain<'a> {
         Ok(r)
     }
     /// A finite number must not become infinite.
-    fn still_finite(&mut self, x: Src, r: Src, at: Span) {
+    pub fn still_finite(&mut self, x: Src, r: Src, at: Span) {
         let sub = Bin::Sub;
         let a = self.b.bin(sub, F64, x, x);
         let b = self.b.bin(sub, F64, r, r);
@@ -2119,16 +2131,19 @@ impl<'a> Plain<'a> {
     }
     fn index(&mut self, c: &'a Node<'a>, i: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
         let base = self.load_at(c)?;
+        self.index_of(&base, i, n)
+    }
+    pub fn index_of(&mut self, base: &Value, i: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
         if let T::Tuple(_) = base.t {
             let types = self.elements(base.t);
             let Some(k) = self.constant(i) else {
-                let (base, i) = (self.keep_over(&base, i), self.whole(i)?);
+                let (base, i) = (self.keep_over(base, i), self.whole(i)?);
                 let len = Src::K(types.len() as u64);
                 let k = self.place_of(len, &i, n.span)?;
                 if types.iter().all(|t| *t == types[0]) {
                     return Ok(self.pick_one(&base, types[0], k));
                 }
-                let list = self.list_of(&base, c.span)?;
+                let list = self.list_of(&base, n.span)?;
                 return Ok(self.element(&list, k));
             };
             let k = if k < 0 { k + types.len() as i128 } else { k };
@@ -2142,9 +2157,9 @@ impl<'a> Plain<'a> {
             }
             let t = types[k as usize];
             let size = self.parts(t).len();
-            return Ok(Value::new(t, &cut(&base, from, size)));
+            return Ok(Value::new(t, &cut(base, from, size)));
         }
-        let base = self.keep_over(&base, i);
+        let base = self.keep_over(base, i);
         let i = self.expr(i)?;
         self.item(&base, &i, n.span)
     }

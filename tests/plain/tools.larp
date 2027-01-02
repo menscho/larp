@@ -1,0 +1,43 @@
+import sys, operator, itertools as it
+from itertools import *
+from operator import itemgetter, mul
+def show(name, xs):
+    print(name, xs)
+word = "cab"
+print([''.join(p) for p in sorted(set(permutations(word)))])
+print(list(permutations([1, 2, 3], 2)), list(permutations([1, 2], 3)), list(permutations([])))
+print(list(combinations("abcd", 2)), list(combinations([1, 2, 3], 0)), list(combinations([1], 2)))
+print(list(combinations_with_replacement([1, 2, 3], 2)), list(combinations_with_replacement([], 2)))
+for a, b in combinations([5, 1, 4], 2): print(a, b, a * b)
+print(list(product([1, 2], "ab")), list(product([0, 1], repeat=3)), list(product([1], [])))
+k = int("3")
+print(sum(1 for c in combinations(range(6), k) if sum(c) % 2 == 0), [sum(p) for p in product([1, 2], repeat=k)])
+print(["".join(t) for t in product(*["ab", "cd", "e"])], list(product(*[[1, 2], [3]])))
+print(list(chain([1, 2], (3, 4), range(5, 7))), list(chain.from_iterable([[1], [2, 3]])), list(chain(*[[1], [4]])), list(chain([1], "a")))
+for i in islice(count(5), 3): print(i)
+for i in count(10, -5):
+    if i < 0: break
+    print(i)
+print(list(islice("abcdefg", 2)), list(islice(range(20), 3, 15, 4)), list(islice([1, 2, 3], 1, None)))
+n = 0
+for c in cycle("xyz"):
+    n += 1
+    if n > 7: break
+    print(c, end=" ")
+print(list(repeat(7, 3)), list(takewhile(lambda x: x < 3, [1, 2, 5, 1])), list(dropwhile(lambda x: x < 3, [1, 2, 5, 1])))
+print(list(accumulate([1, 2, 3, 4])), list(accumulate([3, 1, 4, 1, 5], max)), list(accumulate([1, 2, 3], lambda a, b: a * b)), list(accumulate([1, 2], initial=10)), list(accumulate([1, 2.5])), list(accumulate([2, 3, 4], mul)))
+for key, group in groupby("aaabbc"): print(key, len(list(group)))
+for key, group in groupby(sorted([5, 12, 7, 18, 25]), key=lambda x: x // 10): print(key, list(group))
+print(list(zip_longest([1, 2, 3], "ab")), list(zip_longest([1, 2, 3], [4], fillvalue=0)))
+print(list(pairwise([1, 4, 9])), list(starmap(lambda a, b: a + b, [(1, 2), (3, 4)])), list(filterfalse(lambda x: x % 2, range(6))))
+rows = [("b", 2), ("a", 3), ("c", 1)]
+print(sorted(rows, key=itemgetter(1)), sorted(rows, key=operator.itemgetter(0), reverse=True), max(rows, key=itemgetter(1, 0)))
+d = {"x": 3, "y": 9}
+print(max(d.items(), key=operator.itemgetter(1))[0], next(permutations([3, 2, 1])))
+best = min((a + b, a, b) for a, b in it.product(range(3), repeat=2) if a != b)
+print(best)
+for i, (a, b, c) in enumerate(permutations("xyz")): print(i, a + b + c, end=";")
+print(list(map(list, permutations([1, 2]))), len(list(permutations(range(7)))))
+try: print(list(permutations([1], -1)))
+except ValueError: print("neg")
+show("x", 1)

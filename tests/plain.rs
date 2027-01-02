@@ -91,9 +91,27 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/sums.larp"),
             include_str!("plain/sums.txt"),
         ),
+        (
+            include_str!("plain/tools.larp"),
+            include_str!("plain/tools.txt"),
+        ),
+        (
+            include_str!("plain/maths.larp"),
+            include_str!("plain/maths.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }
+}
+
+/// Nothing else in the program gives the list of positions a type.
+#[test]
+fn an_iterator_works_alone() {
+    let all =
+        "from itertools import combinations_with_replacement as c\nprint(list(c([1, 2], 2)))\n";
+    prints(all, "", "[(1, 1), (1, 2), (2, 2)]\n");
+    let product = "from itertools import product\nprint(len(list(product([1, 2], repeat=10))))\n";
+    prints(product, "", "1024\n");
 }
 
 #[test]

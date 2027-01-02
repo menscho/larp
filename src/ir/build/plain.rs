@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod bytes;
 mod calls;
 mod format;
+mod iters;
 mod loops;
 mod mix;
 mod values;
@@ -110,7 +111,10 @@ const KINDS: &[(&str, &str)] = &[
     ("NameError", "Exception"),
 ];
 
-static PRELUDE: &str = include_str!("plain/prelude.larp");
+static PRELUDE: &str = concat!(
+    include_str!("plain/prelude.larp"),
+    include_str!("plain/maths.larp")
+);
 
 /// A function of the library. Reading all of them takes longer than compiling
 /// a small program, so each is read when something first calls it.

@@ -14,7 +14,7 @@ for word, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
 
 ## What works
 
-Functions with defaults and named arguments, nested functions, recursion, `global` and `nonlocal`, all loops and comprehensions, `try` with own exception classes, f-strings and `%` formats, slices, unpacking, `bool int float str bytes bytearray list tuple dict set`, `deque`, `defaultdict`, `Counter`, `lru_cache`, and the usual functions of `sys`, `math`, `collections`, `heapq`, `functools`, `bisect` and `string`.
+Functions with defaults and named arguments, nested functions, recursion, `global` and `nonlocal`, all loops and comprehensions, `try` with own exception classes, f-strings and `%` formats, slices, unpacking, `bool int float str bytes bytearray list tuple dict set`, `deque`, `defaultdict`, `Counter`, `lru_cache`, and the usual functions of `sys`, `math`, `collections`, `heapq`, `functools`, `bisect`, `itertools`, `operator` and `string`.
 
 ## Types
 
@@ -24,11 +24,12 @@ Every variable, and the elements of every container, have one type, found before
 
 - An int has 64 bits and never wraps. It stops the program with `R_OVERFLOW` instead. A program that compares with a limit of 64 bits, such as `x < 2**63`, gets ints of 128 bits. `u64(text)` reads unsigned numbers.
 - A `str` holds UTF-8 bytes. Its length and indices count bytes.
-- A float power needs a whole exponent or 0.5.
+- The functions of `math` round correctly and give the same digits on every machine. The C library below CPython can differ in the last digit.
+- An int to a negative power is a float only if the exponent is a constant, as in `10 ** -9`.
 - Sets keep the order of insertion. CPython has another one.
 - Memory errors, `R_OVERFLOW` and endless recursion stop the program, and no handler sees them. An uncaught exception prints `CODE@BYTE` and exits with status 101, in CPython with 1.
-- `zip`, `map`, `enumerate` and generator expressions are lists when they are kept in a variable. The texts of built-in exceptions differ.
-- There are no classes except exceptions, no generator functions, functions as values, `match`, `with`, `*args` in a definition, `re` and `itertools`. Leaving a `try` with `finally` by `return` is not supported. All of this is reported before the program starts.
+- `zip`, `map`, `enumerate`, generator expressions and the iterators of `itertools` are lists when they are kept in a variable. The texts of built-in exceptions differ.
+- There are no classes except exceptions, no generator functions, functions as values, `match`, `with`, `*args` in a definition and `re`. Leaving a `try` with `finally` by `return` is not supported. All of this is reported before the program starts.
 - `serve`, `diff`, `test`, `compact`, `emit`, the C backend and the interface services need the prefix form.
 
 `tools/plain.py` compares random programs with CPython.

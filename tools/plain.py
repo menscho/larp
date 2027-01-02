@@ -28,7 +28,8 @@ TYPES = SCALARS + ["list[int]", "list[str]", "list[list[int]]", "dict[str, int]"
                    "dict[num, str]", "dict[any, num]", "dict[str, any]", "tuple[num, any]",
                    "bytes", "bytearray"]
 # Values whose kind is only known at run time.
-MIXED = """import math
+MIXED = """import math, operator
+from itertools import *
 NUM = [0, 1, 2.0, 0.5, -3, -2.25, 7, 1e3, 1.0, 2]
 ANY = [0, "a", 1.0, True, "ab", 2.5, -3, "", 1, False, "12", 2.0]
 def num(i): return NUM[i % 10]
@@ -274,21 +275,28 @@ class Gen:
             lambda: f"float({e('int')})", lambda: f"abs({e('float')})", lambda: f"(-{e('float')})",
             lambda: f"{self.pick('min', 'max')}({e('float')}, {e('float')})",
             lambda: f"round({e('float')}, {self.r.randint(0, 4)})",
+            # C libraries round the last digit in different ways, Larp exactly.
+            lambda: f"round(math.{self.pick('sin', 'cos', 'atan', 'tanh', 'cbrt')}({e('float')} % 9), 9)",
+            lambda: f"round(math.{self.pick('log', 'log2', 'log10', 'sqrt', 'log1p')}(abs({e('float')}) + 1), 9)",
+            lambda: f"round(math.{self.pick('exp', 'asin', 'acos', 'expm1', 'sinh')}({e('float')} % 1), 9)",
+            lambda: f"round(math.{self.pick('atan2', 'fmod', 'copysign', 'hypot', 'remainder')}({e('float')}, {e(self.pick('int', 'float'))}), 6)",
+            lambda: f"round((abs({e('float')}) % 50) ** {self.pick('0.5', '1.5', '-0.3', '2.0', '0.1')}, 7)",
             lambda: f"float({self.pick('1.5', ' 2e3', 'x', '-0', '1_0.5', '.5', '7.')!r})",
         ])()
 
     def comp(self, ty):
         """The inside of a generator expression."""
-        source = self.pick("list[int]", "list[str]", "list[num]", "list[any]", "range", "str", "list[tuple[int, str]]", "items", "enumerate", "zip")
+        source = self.pick("pairs", "list[int]", "list[str]", "list[num]", "list[any]", "range", "str", "list[tuple[int, str]]", "items", "enumerate", "zip")
         v, w = self.name(), self.name()
         scope = {}
         if source == "range":
             text, scope[v] = f"range({self.range()})", "int"
         elif source == "str":
             text, scope[v] = self.expr("str", 3), "str"
-        elif source in ("items", "enumerate", "zip", "list[tuple[int, str]]"):
+        elif source in ("items", "enumerate", "zip", "list[tuple[int, str]]", "pairs"):
             key, value, text = {
                 "items": ("str", "int", lambda: self.expr("dict[str, int]", 3) + ".items()"),
+                "pairs": ("int", "int", lambda: f"{self.pick('combinations', 'permutations', 'combinations_with_replacement')}({self.expr('list[int]', 3)}[:5], 2)"),
                 "enumerate": ("int", "str", lambda: f"enumerate({self.expr('list[str]', 3)})"),
                 "zip": ("int", "str", lambda: f"zip({self.expr('list[int]', 3)}, {self.expr('str', 3)})"),
             }.get(source, ("int", "str", lambda: self.expr("list[tuple[int, str]]", 3)))
@@ -319,8 +327,27 @@ class Gen:
             lambda: f"({e(ty)} * {self.r.randint(0, 2)})",
         ]
         v = self.name()
+        few = lambda: f"{e(ty)}[:{self.r.randint(0, 4)}]"
+        options += [
+            lambda: f"list(chain({e(ty)}, {e(ty)}))",
+            lambda: f"list(islice({e(ty)}, {self.r.randint(0, 3)}, {self.pick('None', '2', '5')}))",
+            lambda: f"list({self.pick('takewhile', 'dropwhile', 'filterfalse')}(lambda {v}: {v} == {v} and {e('bool')}, {e(ty)}))",
+            lambda: f"[{v}[{self.pick(0, -1)}] for {v} in {self.pick('permutations', 'combinations')}({few()}, {self.r.randint(1, 3)})]",
+            lambda: f"[{v}[0] for {v} in product({few()}, {few()})]",
+            lambda: f"[{v} for {v}, _ in groupby({e(ty)})]",
+            lambda: f"[{v} for {v}, _ in zip(cycle({e(ty)}), range(5))]",
+        ]
+        if ty == "list[list[int]]":
+            options += [lambda: f"[list({v}) for {v} in {self.pick('permutations', 'combinations', 'combinations_with_replacement')}({e('list[int]')}[:4], {self.pick(0, 1, 2, 3, 'len(' + e('str') + ') % 4')})]",
+                        lambda: f"[list({v}) for {v} in product({e('list[int]')}[:3], repeat={self.pick(1, 2, 3)})]",
+                        lambda: f"[list({v}) for _, {v} in groupby(sorted({e('list[int]')}), key=lambda {v}: {v} % 3)]",
+                        lambda: f"[[{v} or 0, len({v}_ or '')] for {v}, {v}_ in zip_longest({e('list[int]')}, {e('list[str]')})]"]
         if ty == "list[int]":
-            options += [lambda: f"list({e(self.pick('bytes', 'bytearray'))})", lambda: f"sorted({e('bytearray')})",
+            options += [lambda: f"list(accumulate({e(ty)}{self.pick('', ', max', ', lambda a, b: a - b')}))",
+                        lambda: f"[{v}[1] - {v}[0] for {v} in pairwise({e(ty)})]",
+                        lambda: f"list(islice(count({self.small()}, {self.small()}), 4))",
+                        lambda: f"list(starmap(operator.{self.pick('add', 'sub', 'mul')}, zip({e(ty)}, {e(ty)})))",
+                        lambda: f"list({e(self.pick('bytes', 'bytearray'))})", lambda: f"sorted({e('bytearray')})",
                         lambda: f"[1 if {v} > {self.small()} else 0 for {v} in {e(ty)}]",
                         lambda: f"list(range({self.range()}))", lambda: f"sorted({e('set[int]')})",
                         lambda: f"list({e('dict[str, int]')}.values())", lambda: f"list(map(len, {e('list[str]')}))",

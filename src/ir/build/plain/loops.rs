@@ -1,4 +1,5 @@
 //! Loops and everything that yields one value after another.
+use super::iters::Tool;
 use super::*;
 
 pub enum Iter<'a> {
@@ -47,15 +48,18 @@ pub enum Iter<'a> {
         f: &'a Node<'a>,
         of: Vec<Self>,
     },
+    /// The values for which the answer is `keep`.
     Filter {
         f: &'a Node<'a>,
         it: Box<Self>,
+        keep: bool,
     },
     Lines(T),
+    Tool(Box<Tool<'a>>),
 }
 
 impl<'a> Plain<'a> {
-    fn start(&mut self, v: Src) -> Reg {
+    pub fn start(&mut self, v: Src) -> Reg {
         let i = self.b.reg(I64);
         self.b.set(i, v);
         i
@@ -188,7 +192,8 @@ impl<'a> Plain<'a> {
                     }
                     ("filter", [f, x]) => {
                         let it = Box::new(self.open(x)?);
-                        return Ok(Iter::Filter { f, it });
+                        let keep = true;
+                        return Ok(Iter::Filter { f, it, keep });
                     }
                     ("iter", [x]) => return self.open(x),
                     ("reversed", [x]) => return self.backwards(x),
@@ -199,6 +204,9 @@ impl<'a> Plain<'a> {
                         return self.plain(n, "this call is not supported with these arguments");
                     }
                     _ => {}
+                }
+                if let Some(tool) = name.strip_prefix("itertools.") {
+                    return self.tool(tool, args, n);
                 }
             }
             if let (Ok((".", [x, name])), []) = (f.call(), args)
@@ -290,7 +298,7 @@ impl<'a> Plain<'a> {
         Ok(Iter::Back { v, i })
     }
     /// The element at a position of a list or a text.
-    fn nth(&mut self, v: &Value, i: Src) -> Value {
+    pub fn nth(&mut self, v: &Value, i: Src) -> Value {
         match v.t {
             T::Str => {
                 let p = self.b.bin(Bin::Add, U64, v.p[0], i);
@@ -418,7 +426,7 @@ impl<'a> Plain<'a> {
                 }
                 self.apply(f, &args)
             }
-            Iter::Filter { f, it } => {
+            Iter::Filter { f, it, keep } => {
                 let again = self.b.label();
                 self.b.mark(again);
                 let v = self.step(it, stop, at)?;
@@ -428,7 +436,7 @@ impl<'a> Plain<'a> {
                     self.apply(f, std::slice::from_ref(&v))?
                 };
                 let t = self.truth(&good);
-                self.b.branch(t.0, t.1, t.2, t.3, false, again);
+                self.b.branch(t.0, t.1, t.2, t.3, !*keep, again);
                 Ok(v)
             }
             Iter::Gen {
@@ -452,6 +460,7 @@ impl<'a> Plain<'a> {
                     .branch(Bin::Eq, U64, line.p[1], Src::K(0), true, stop);
                 Ok(line)
             }
+            Iter::Tool(tool) => self.step_tool(tool, stop, at),
         }
     }
     /// Two values with the cells of a place in the source.
@@ -565,7 +574,7 @@ impl<'a> Plain<'a> {
         let it = self.over(&v, source.span)?;
         self.drain(it, source.span, f)
     }
-    fn drain(
+    pub fn drain(
         &mut self,
         mut it: Iter<'a>,
         at: Span,
