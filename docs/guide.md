@@ -163,6 +163,46 @@ The two matches start at bytes 7 and 18. Use the second `start` as `at` and subs
 
 The search includes comments, strings and overlapping occurrences. A query takes 1 to 256 UTF-8 bytes. Each match includes zero-based byte offsets `start` and `end` (exclusive), a one-based `line` and up to 80 bytes of surrounding text on each side within the line. The default page has eight matches. Set `limit` to 1 through 64. If a reply includes `next`, use it as `from` with the same query and the returned revision as `base`. On `E_STALE`, repeat the search on the current document before editing.
 
+### A complete session
+
+This program adds a fee of 5 to orders of at most 100. Orders of exactly 100 should be free. Each request is followed by its reply, as the server prints it. Open the program and find the limit.
+
+```json
+{"id":1,"op":"open","source":"(fn fee ((total u64)) u64 (if (> total 100) 0 5))\n(for total (ints) (print (+ total (fee total))))","reply":"brief"}
+{"id":1,"ok":true,"result":{"functions":2,"rev":"b6cdd3a1492c0aa5"}}
+{"id":2,"op":"find","text":"100"}
+{"id":2,"ok":true,"result":{"matches":[{"end":42,"line":1,"start":39,"text":"(fn fee ((total u64)) u64 (if (> total 100) 0 5))"}],"rev":"b6cdd3a1492c0aa5"}}
+```
+
+The first try excludes the wrong number, and an example shows it. The second has a typo, and the diagnostic contains the repair. Both leave the document at its revision, so the next edit still uses the same `base`.
+
+```json
+{"id":3,"op":"apply","base":"b6cdd3a1492c0aa5","edits":[{"at":30,"replace":["(> total 100)","(> total 101)"]}],"cases":[{"stdin":"99 100","stdout":"104\n100\n"}]}
+{"id":3,"ok":false,"diagnostics":[{"code":"E_CASE","column":1,"end":0,"line":1,"message":"case 1: stdout byte 6, expected \"0\\n\", got \"5\\n\"","offsets":"candidate","start":0,"text":"(fn fee ((total u64)) u64 (if (> total 101) 0 5))"}]}
+{"id":4,"op":"apply","base":"b6cdd3a1492c0aa5","edits":[{"replace":["(> total 100)","(>= totl 100)"]}]}
+{"id":4,"ok":false,"diagnostics":[{"code":"E_NAME","column":35,"end":38,"fix":{"end":38,"replacement":"total","start":34},"line":1,"message":"unknown binding 'totl'","offsets":"candidate","similar":"total","start":34,"text":"(fn fee ((total u64)) u64 (if (>= totl 100) 0 5))"}]}
+```
+
+The third is right and passes both examples, which gives a new revision. An edit that still names the old one is refused. Read the function again, then change it from there.
+
+```json
+{"id":5,"op":"apply","base":"b6cdd3a1492c0aa5","edits":[{"replace":["(> total 100)","(>= total 100)"]}],"cases":[{"stdin":"99 100","stdout":"104\n100\n"},{"stdin":"","stdout":""}]}
+{"id":5,"ok":true,"result":{"cases":{"passed":2},"changed":["fee"],"rev":"82f0240da1650c1e"}}
+{"id":6,"op":"apply","base":"b6cdd3a1492c0aa5","edits":[{"replace":["0 5","0 7"]}]}
+{"id":6,"ok":false,"diagnostics":[{"code":"E_STALE","column":1,"end":0,"line":1,"message":"base is not current, the document is at 82f0240da1650c1e","start":0}]}
+{"id":7,"op":"get","name":"fee"}
+{"id":7,"ok":true,"result":{"rev":"82f0240da1650c1e","source":"(fn fee ((total u64)) u64 (if (>= total 100) 0 5))"}}
+{"id":8,"op":"apply","base":"82f0240da1650c1e","edits":[{"replace":["0 5","0 7"]}],"cases":[{"stdin":"99 100","stdout":"106\n100\n"}]}
+{"id":8,"ok":true,"result":{"cases":{"passed":1},"changed":["fee"],"rev":"ff424c14f535c48c"}}
+```
+
+Fetch the whole document at the end and write it to the file. The server never writes files itself.
+
+```json
+{"id":9,"op":"get"}
+{"id":9,"ok":true,"result":{"rev":"ff424c14f535c48c","source":"(fn fee ((total u64)) u64 (if (>= total 100) 0 7))\n(for total (ints) (print (+ total (fee total))))"}}
+```
+
 ### Repair a file
 
 `larp fix FILE --json` returns the proposed source and a list of replacements. Read the offsets in order, each relative to the result of earlier replacements. With `--write` the compiler replaces the entry file only after it checks cleanly. Imported sources stay unchanged. If a diagnostic names an imported file, repair that file separately. Use `--all` only after reviewing conversions marked `requires_review`.

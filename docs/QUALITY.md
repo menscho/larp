@@ -35,6 +35,24 @@ For the final assessment, freeze the compiler and evaluation harness before meas
 
 The [native comparison](../bench/CURRENT.md), [0.6 measurements](../bench/RELEASE06.md) and [code generation study](../bench/held.md) give the baselines. The [platform plan](PLAN-0.7.md) tracks the longer-term application and library work.
 
+## Status of the quality branch
+
+Measured on Windows x64 on 2 January 2027, after objects with shared fields, lists of objects and read-only borrows joined the branch. The targets are those of the table at the top.
+
+| Area | State | Evidence and misses |
+| --- | --- | --- |
+| Correctness | Met locally | 277 release tests passed. 5,000 generated programs agreed in the model, the evaluator and native code with seed 55120943, including 1,563 traps. 20,000 mutations with seed 6620115 gave no disagreement, 2,259 ran to an equal result and 12 more were declined by the model. CI has not run on these commits. |
+| Agent results | Open | No new model answers were paid for. The replay of old answers passes 26 of 28 at first and 27 after automatic repair, which says nothing about new tasks. |
+| Editing | Met for the fixed tasks | The [guide](guide.md#a-complete-session) has a session with a failed example, a typo and a stale revision, and a test compares every reply. Both edit methods pass 5 of 5 tasks with 9,120 and 1,058 request bytes. |
+| Compiler | Size missed | The small build has 1,521,152 bytes, 472,576 over 1 MiB. The normal one has 1,872,384. The p95 latency was 1.366 ms for a function, 1.313 ms for text and 1.500 ms for text with examples, under the 2 ms limit. |
+| Native code | Open | Cycles against Clang over seven rounds have a geometric mean of 0.930 on the 21 original programs and 0.872 on the 20 under `bench/held`. The worst ratios are `chacha` at 1.15, `fannkuch` at 1.12 and `moving` at 1.09. Both suites were used for tuning. An independent one is missing. |
+| Portability | Partly met | Linux x64 under WSL and WASI pass. macOS and ARM64 binaries were only cross-built on these commits. |
+| Production use | Partly met | The CSV report matches Python on 504 records, and 73 sources from releases 0.4 to 0.6 still check and keep their output, also with the small build. No new package was built. |
+
+Of the milestones above, the harness still counts an answer without usage as an error instead of a missing value. `heapsort` measured 0.94 here after 1.31 to 2.51 in the runs below. Nothing in this work aimed at it, so treat its ratio as unstable.
+
+Objects cost fewer cycles than in the first compiler that had shared fields, as the median of 15 paired rounds of [this benchmark](../bench/objects.py): 2.50 times fewer for borrowing a struct, 1.56 for a parent with a shared child, 1.22 for a local box and 1.09 for a handle that escapes.
+
 ## Verification on 2 January 2027
 
 A later build on the same day includes small x64 copies, literal comparisons, quotient reuse and more precise object storage accounting. The earlier measurements below remain as a baseline.

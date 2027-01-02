@@ -1552,6 +1552,23 @@ fn exit_flushes_and_ends_with_its_status() {
 }
 
 #[test]
+fn the_session_in_the_guide_gives_the_documented_replies() {
+    let guide = include_str!("../docs/guide.md");
+    let (_, session) = guide.split_once("### A complete session").unwrap();
+    let session = session.split("\n### ").next().unwrap();
+    let lines: Vec<Value> = (session.lines().filter(|l| l.starts_with('{')))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (asked, told): (Vec<_>, Vec<_>) = lines.chunks(2).map(|p| (p[0].clone(), &p[1])).unzip();
+    assert_eq!(asked.len(), 9);
+    let replies = serve(&asked);
+    assert_eq!(replies.len(), told.len());
+    for (reply, told) in replies.iter().zip(told) {
+        assert_eq!(reply, told);
+    }
+}
+
+#[test]
 fn serve_keeps_the_full_exit_status() {
     let src = "(print 42)(exit 2147483647)";
     let replies = serve(&[json!({"op":"run","source":src,"run":{}})]);
