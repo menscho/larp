@@ -492,6 +492,37 @@ All but `time_text` and `time_read` have the effect `time`.
 
 Without a stated result they return `bool`. All have the effect `fs`. Paths are UTF-8 with at most 1,024 UTF-16 units, of which Windows accepts 259 by default. Every write is one call of the system, so collect small pieces in a list first. Other programs can read, write, rename and remove an open file. A file that does not fit into the list traps with `R_LIST`.
 
+### Environment
+
+```larp
+(import "std/env")
+(list path u8)
+(if (env_get "PATH" path) (print (len path)))
+(assert (env_set "LARP_EXAMPLE" "1"))
+(assert (env_remove "LARP_EXAMPLE"))
+```
+
+- `(env_get name to)` appends the value of an environment variable to a `u8` list. `false` when it is missing, empty or longer than 4,096 UTF-16 units.
+- `(env_set name value)` sets an environment variable for this program and those it starts. Names are at most 1,024 UTF-16 units and values 4,096.
+- `(env_remove name)` removes an environment variable.
+- `(current_dir to)` appends the working directory to a `u8` list, without a trailing slash except at a drive root.
+- `(temp_dir to)` appends the temporary folder with its trailing slash.
+
+Without a stated result they return `bool`. All have the effect `native` and work on Windows only. Names and values are UTF-8 without NUL; invalid text fails. A failure leaves the list unchanged.
+
+### Processes
+
+```larp
+(import "std/process")
+(list out u8)
+(let code (process_run "echo hello" out))
+(print code " " out)
+```
+
+- `(process_run command to)` runs `cmd.exe /c command`, reads its standard output and error into a `u8` list and waits for it. It returns the exit code as `i64`, or -1 when the command cannot start, its output cannot be read or it writes more than 1 MiB. On failure the list keeps its length.
+
+The command is UTF-8 without NUL and at most 4,096 UTF-16 units after `cmd.exe /c `. It has the effect `native` and works on Windows only. `cmd.exe` parses the command, so its own quoting and redirection rules apply.
+
 ### Connections
 
 ```larp

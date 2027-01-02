@@ -1,0 +1,110 @@
+; Run a command through cmd.exe and collect its output.
+(extern "kernel32.dll" native
+  (_proc_wide "MultiByteToWideChar" ((page u32) (flags u32) (from (ro u8)) (n (len from))
+    (to (rw u16)) (room (len to))) i32)
+  (_proc_pipe "CreatePipe" ((read (rw i64)) (write (rw i64)) (security (ro _ProcSecurity))
+    (size u32)) bool)
+  (_proc_start "CreateProcessW" ((application i64) (command (rw u16)) (process_attr i64)
+    (thread_attr i64) (inherit bool) (flags u32) (environment i64) (dir i64)
+    (startup (ro _ProcStartup)) (info (rw _ProcInfo))) bool)
+  (_proc_read "ReadFile" ((h i64) (to (rw u8)) (n (len to)) (done (rw u32)) (wait i64)) bool)
+  (_proc_wait "WaitForSingleObject" ((h i64) (ms u32)) u32)
+  (_proc_code "GetExitCodeProcess" ((h i64) (code (rw u32))) bool)
+  (_proc_term "TerminateProcess" ((h i64) (code u32)) bool)
+  (_proc_close "CloseHandle" ((h i64)) bool)
+  (_proc_error "GetLastError" () u32))
+
+; The Windows x64 layouts of the structures these calls read and write.
+(struct _ProcSecurity (_length u32) (_descriptor i64) (_inherit u32))
+(struct _ProcStartup
+  (_cb u32) (_reserved i64) (_desktop i64) (_title i64)
+  (_x u32) (_y u32) (_x_size u32) (_y_size u32)
+  (_x_chars u32) (_y_chars u32) (_fill u32) (_flags u32)
+  (_show u16) (_extra u16) (_extra_ptr i64)
+  (_in i64) (_out i64) (_err i64))
+(struct _ProcInfo (_h_process i64) (_h_thread i64) (_pid u32) (_tid u32))
+
+; Build "cmd.exe /c COMMAND" in a buffer of 4097 units, and fail on NUL,
+; invalid UTF-8 or a line longer than 4096 units.
+(fn _proc_command ((command (ro u8)) (wide (rw u16))) bool
+  (if (or (!= (count b command (== b 0)) 0) (> (len command) 12255)) (return false))
+  (var i 0)
+  (while (< i 11)
+    (put wide i (u16 (get "cmd.exe /c " i)))
+    (+= i 1))
+  (if (== (len command) 0)
+    (do
+      (put wide 11 0)
+      (return true)))
+  (let n (_proc_wide 65001 8 command (slice wide 11 4096)))
+  (if (<= n 0) (return false))
+  (put wide (+ 11 (u64 n)) 0)
+  true)
+
+; Run the command and append its output (stdout and stderr) to the list.
+; Returns the exit code, or -1 when the command cannot start, fails to read
+; or produces more than 1 MiB of output. On failure the list keeps its length.
+(fn process_run ((command (ro u8)) (to (list u8))) i64
+  (buf wide u16 4097)
+  (if (not (_proc_command command wide)) (return -1))
+  (buf security _ProcSecurity 1)
+  (put security 0 _length 24)
+  (put security 0 _inherit 1)
+  (buf read_at i64 1)
+  (buf write_at i64 1)
+  (if (not (_proc_pipe read_at write_at security 0))
+    (return -1))
+  (let reader (get read_at 0))
+  (let writer (get write_at 0))
+  (buf startup _ProcStartup 1)
+  (put startup 0 _cb 104)
+  (put startup 0 _flags 0x100)
+  (put startup 0 _out writer)
+  (put startup 0 _err writer)
+  (buf info _ProcInfo 1)
+  (if (not (_proc_start 0 wide 0 0 true 0x08000000 0 0 startup info))
+    (do
+      (let _ (_proc_close reader))
+      (let _ (_proc_close writer))
+      (return -1)))
+  ; The child holds the writer now; closing ours lets the read end see EOF.
+  (let _ (_proc_close writer))
+  (let process (get info 0 _h_process))
+  (let thread (get info 0 _h_thread))
+  (let start (len to))
+  (buf chunk u8 4096)
+  (buf done u32 1)
+  (var total 0)
+  (var failed false)
+  (var stop false)
+  (while (not stop)
+    (put done 0 0)
+    (if (_proc_read reader chunk done 0)
+      (do
+        (let n (u64 (get done 0)))
+        (if (== n 0)
+          (set stop true)
+          (if (> (+ total n) 1048576)
+            (do
+              (set failed true)
+              (set stop true))
+            (do
+              (append to (slice chunk 0 n))
+              (+= total n)))))
+      (do
+        (if (!= (_proc_error) 109) (set failed true))
+        (set stop true))))
+  (let _ (_proc_close reader))
+  (if failed
+    (do
+      (let _ (_proc_term process 1))))
+  (let waited (_proc_wait process 0xffffffff))
+  (buf exit_code u32 1)
+  (let coded (_proc_code process exit_code))
+  (let _ (_proc_close process))
+  (let _ (_proc_close thread))
+  (if (or failed (not coded) (!= waited 0))
+    (do
+      (resize to start)
+      (return -1)))
+  (i64 (get exit_code 0)))
