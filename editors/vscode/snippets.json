@@ -148,5 +148,67 @@
       "(cond (${1:c} ${2:a})",
       "      (else ${3:b}))"
     ]
+  },
+  "Assert equal": {
+    "prefix": "assert_eq",
+    "body": [
+      "(assert_eq ${1:left} ${2:right})"
+    ]
+  },
+  "Assert not equal": {
+    "prefix": "assert_ne",
+    "body": [
+      "(assert_ne ${1:left} ${2:right})"
+    ]
+  },
+  "Clamp a number": {
+    "prefix": "clamp",
+    "body": [
+      "(clamp ${1:value} ${2:0} ${3:10})"
+    ]
+  },
+  "Zero a buffer": {
+    "prefix": "zero",
+    "body": [
+      "(zero ${1:buffer})"
+    ]
+  },
+  "Check result error": {
+    "prefix": "is_err",
+    "body": [
+      "(if (is_err ${1:r})",
+      "  ${2:(eprint \"error\" (error $1))}",
+      "  ${3:(print (unwrap $1))})"
+    ]
+  },
+  "Typed constant": {
+    "prefix": "let_u64",
+    "body": [
+      "(let ${1:x} u64 ${2:5})"
+    ]
+  },
+  "Typed variable": {
+    "prefix": "var_i64",
+    "body": [
+      "(var ${1:n} i64 ${2:0})"
+    ]
+  },
+  "Text helpers": {
+    "prefix": "std_text",
+    "body": [
+      "(import \"std/text\")",
+      "(assert (text_has ${1:\"hello world\"} ${2:\"world\"}))",
+      "(list ${3:out} u8)",
+      "(text_trim ${4:\"  spaced  \"} $3)",
+      "(write $3)"
+    ]
+  },
+  "Match on a value": {
+    "prefix": "match",
+    "body": [
+      "(match ${1:value}",
+      "  (${2:case} ${3:result})",
+      "  (else ${4:other}))"
+    ]
   }
 }

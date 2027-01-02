@@ -387,6 +387,7 @@
     "larp test FILE [--json] [-k TEXT | --list] [--jobs N] [--backend auto|fast]",
     "larp build FILE [-o PATH] [--json] [--native] [--fresh] [--backend auto|fast|direct] [--target host|linux-x64|linux-arm64|macos-x64|macos-arm64|wasm32-wasi]",
     "larp doc [NAME]",
+    "larp recipes [NAME]",
     "larp spec",
     "larp serve",
     "larp compact FILE",
