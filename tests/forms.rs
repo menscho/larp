@@ -883,6 +883,9 @@ fn sorts_every_integer_width() {
         (buf g u64 5) (put g 0 10000000000000000000) (put g 1 7) (put g 2 0) (put g 3 400) (put g 4 7) (sort g) (for x g (print x))
         (buf h i64 6) (put h 0 -9000000000000000000) (put h 1 5) (put h 2 -1) (put h 3 9000000000000000000) (put h 4 -1) (put h 5 0) (sort h) (for x h (print x))
         (buf k bool 3) (put k 0 true) (put k 1 false) (put k 2 true) (sort k) (for x k (if x (print 1) (print 0)))
+        (buf p u32 5) (put p 0 9) (put p 1 5) (put p 2 3) (put p 3 7) (put p 4 1) (sort (slice p 1 4)) (for x p (print x))
+        (buf q i64 5) (put q 0 9) (put q 1 -5) (put q 2 -3) (put q 3 7) (put q 4 1) (sort (slice q 1 4)) (for x q (print x))
+        (buf z u32 1) (sort z) (print (get z 0))
     ";
     prints(
         src,
@@ -890,7 +893,8 @@ fn sorts_every_integer_width() {
         "0\n3\n3\n200\n255\n-128\n-5\n0\n5\n5\n127\n0\n7\n7\n400\n65535\n\
          -32768\n-1\n-1\n0\n300\n32767\n0\n7\n7\n400\n4000000000\n\
          -2000000000\n-1\n-1\n0\n5\n2000000000\n0\n7\n7\n400\n10000000000000000000\n\
-         -9000000000000000000\n-1\n-1\n0\n5\n9000000000000000000\n0\n1\n1\n",
+         -9000000000000000000\n-1\n-1\n0\n5\n9000000000000000000\n0\n1\n1\n\
+         9\n3\n5\n7\n1\n9\n-5\n-3\n7\n1\n0\n",
     );
 }
 
