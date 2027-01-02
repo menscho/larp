@@ -1,0 +1,55 @@
+; List helpers. The element type is generic and settled at each call.
+
+; The first element, traps R_BOUNDS when empty.
+(fn list_first ((xs (ro T))) T
+  (get xs 0))
+
+; The last element, traps R_BOUNDS when empty.
+(fn list_last ((xs (ro T))) T
+  (get xs (- (len xs) 1)))
+
+; The first place of the value, or (len xs) when it is absent.
+; Needs an element type with equality, a scalar or an enum.
+(fn list_index ((xs (ro T)) (value T)) u64
+  (for i 0 (len xs)
+    (if (== (get xs i) value) (return i)))
+  (len xs))
+
+; True when the list contains the value.
+(fn list_contains ((xs (ro T)) (value T)) bool
+  (< (list_index xs value) (len xs)))
+
+; The sum of the elements in order. Integers wrap at their width.
+(fn list_sum ((xs (ro T))) T
+  (var total (T 0))
+  (for x xs (+= total x))
+  total)
+
+; The smallest element, traps R_BOUNDS when empty.
+(fn list_min ((xs (ro T))) T
+  (var best (get xs 0))
+  (for i 1 (len xs) (set best (min best (get xs i))))
+  best)
+
+; The largest element, traps R_BOUNDS when empty.
+(fn list_max ((xs (ro T))) T
+  (var best (get xs 0))
+  (for i 1 (len xs) (set best (max best (get xs i))))
+  best)
+
+; Reverse the elements in place.
+(fn list_reverse ((xs (rw T))) void
+  (let n (len xs))
+  (if (< n 2) (return))
+  (var i 0)
+  (var j (- n 1))
+  (while (< i j)
+    (let x (get xs i))
+    (put xs i (get xs j))
+    (put xs j x)
+    (+= i 1)
+    (-= j 1)))
+
+; Set the length to zero, as clear.
+(fn list_clear ((xs (list T))) void
+  (clear xs))

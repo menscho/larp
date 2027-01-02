@@ -14,6 +14,7 @@ use std::{
 /// The built-in library, in the order in which modules may use each other.
 const LIBRARY: &[(&str, &str)] = &[
     ("std/text", include_str!("../std/text.larp")),
+    ("std/list", include_str!("../std/list.larp")),
     ("std/time", include_str!("../std/time.larp")),
     ("std/file", include_str!("../std/file.larp")),
     ("std/net", include_str!("../std/net.larp")),

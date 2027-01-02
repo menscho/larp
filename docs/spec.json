@@ -67,7 +67,28 @@
       "(text_has TEXT PART) -> bool",
       "(text_lower TEXT U8_LIST) -> void, appends ASCII lower case",
       "(text_upper TEXT U8_LIST) -> void, appends ASCII upper case",
-      "(text_trim TEXT U8_LIST) -> void, appends without spaces at both ends"
+      "(text_trim TEXT U8_LIST) -> void, appends without spaces at both ends",
+      "(text_trim_start TEXT U8_LIST) -> void, appends without spaces at the start",
+      "(text_trim_end TEXT U8_LIST) -> void, appends without spaces at the end",
+      "(text_repeat TEXT COUNT U8_LIST) -> void, appends TEXT COUNT times",
+      "(text_pad_left TEXT WIDTH FILL U8_LIST) -> void, appends with FILL bytes on the left up to WIDTH",
+      "(text_pad_right TEXT WIDTH FILL U8_LIST) -> void, appends with FILL bytes on the right up to WIDTH",
+      "(text_replace TEXT OLD NEW U8_LIST) -> void, replaces every non-overlapping OLD with NEW; empty OLD keeps TEXT",
+      "(text_count TEXT PART) -> u64, non-overlapping occurrences, 0 for empty PART",
+      "(text_equal_ignore_case A B) -> bool, ASCII case-insensitive byte equality",
+      "(text_index_of_any TEXT CHARS) -> u64 first place of a byte of CHARS, or (len TEXT)",
+      "(text_has_any TEXT CHARS) -> bool"
+    ],
+    "std/list": [
+      "(list_first LIST_OR_BUFFER) -> element, traps R_BOUNDS if empty",
+      "(list_last LIST_OR_BUFFER) -> element, traps R_BOUNDS if empty",
+      "(list_contains LIST_OR_BUFFER VALUE) -> bool, element type must have equality (scalar or enum)",
+      "(list_index LIST_OR_BUFFER VALUE) -> u64 first place or (len LIST)",
+      "(list_sum LIST_OR_BUFFER) -> element, sum in order; integers wrap",
+      "(list_min LIST_OR_BUFFER) -> element, numeric, traps R_BOUNDS if empty",
+      "(list_max LIST_OR_BUFFER) -> element, numeric, traps R_BOUNDS if empty",
+      "(list_reverse LIST_OR_BUFFER) -> void, in place",
+      "(list_clear LIST) -> void, length zero"
     ],
     "std/time": [
       "(time_ms) -> i64, milliseconds since 1970 in UTC",

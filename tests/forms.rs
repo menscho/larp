@@ -1060,6 +1060,137 @@ fn the_text_module() {
 }
 
 #[test]
+fn the_text_helpers() {
+    let src = r#"(import "std/text")
+(list out u8)
+(text_repeat "ab" 3 out)
+(assert (text_eq (slice out 0 (len out)) "ababab"))
+(clear out) (text_repeat "" 4 out)
+(assert (== (len out) 0))
+(clear out) (text_repeat "x" 0 out)
+(assert (== (len out) 0))
+(clear out) (text_pad_left "ab" 5 '-' out)
+(assert (text_eq (slice out 0 (len out)) "---ab"))
+(clear out) (text_pad_left "abcdef" 3 '-' out)
+(assert (text_eq (slice out 0 (len out)) "abcdef"))
+(clear out) (text_pad_left "" 2 ' ' out)
+(assert (text_eq (slice out 0 (len out)) "  "))
+(clear out) (text_pad_right "ab" 5 '-' out)
+(assert (text_eq (slice out 0 (len out)) "ab---"))
+(clear out) (text_pad_right "abcdef" 3 '-' out)
+(assert (text_eq (slice out 0 (len out)) "abcdef"))
+(clear out) (text_pad_right "" 2 ' ' out)
+(assert (text_eq (slice out 0 (len out)) "  "))
+(clear out) (text_replace "a-b-a" "-" "+" out)
+(assert (text_eq (slice out 0 (len out)) "a+b+a"))
+(clear out) (text_replace "abc" "zz" "x" out)
+(assert (text_eq (slice out 0 (len out)) "abc"))
+(clear out) (text_replace "aaa" "aa" "b" out)
+(assert (text_eq (slice out 0 (len out)) "ba"))
+(clear out) (text_replace "abc" "" "x" out)
+(assert (text_eq (slice out 0 (len out)) "abc"))
+(clear out) (text_replace "" "a" "b" out)
+(assert (== (len out) 0))
+(clear out) (text_replace "abc" "b" "" out)
+(assert (text_eq (slice out 0 (len out)) "ac"))
+(assert (== (text_count "aaa" "aa") 1))
+(assert (== (text_count "abababa" "aba") 2))
+(assert (== (text_count "abc" "zz") 0))
+(assert (== (text_count "abc" "") 0))
+(assert (== (text_count "" "a") 0))
+(assert (text_equal_ignore_case "HeLLo" "hello"))
+(assert (not (text_equal_ignore_case "hello" "hell")))
+(assert (not (text_equal_ignore_case "hello" "hallo")))
+(assert (text_equal_ignore_case "" ""))
+(assert (text_equal_ignore_case "ä" "ä"))
+(clear out) (text_trim_start "  hi  " out)
+(assert (text_eq (slice out 0 (len out)) "hi  "))
+(clear out) (text_trim_start "" out)
+(assert (== (len out) 0))
+(clear out) (text_trim_end "  hi  " out)
+(assert (text_eq (slice out 0 (len out)) "  hi"))
+(clear out) (text_trim_end "  " out)
+(assert (== (len out) 0))
+(assert (== (text_index_of_any "hello" "lW") 2))
+(assert (== (text_index_of_any "hello" "xyz") (len "hello")))
+(assert (== (text_index_of_any "hello" "") (len "hello")))
+(assert (== (text_index_of_any "" "a") 0))
+(assert (text_has_any "hello" "ol"))
+(assert (not (text_has_any "hello" "xyz")))
+(assert (not (text_has_any "hello" "")))
+(assert (not (text_has_any "" "a")))
+(print "ok")"#;
+    prints(src, "", "ok\n");
+}
+
+#[test]
+fn the_list_module() {
+    let src = r#"(import "std/list")
+(list xs u64)
+(for i 1 6 (push xs i))
+(assert (== (list_first xs) 1))
+(assert (== (list_last xs) 5))
+(assert (list_contains xs 3))
+(assert (not (list_contains xs 9)))
+(assert (== (list_index xs 3) 2))
+(assert (== (list_index xs 9) (len xs)))
+(assert (== (list_sum xs) 15))
+(assert (== (list_min xs) 1))
+(assert (== (list_max xs) 5))
+(list_reverse xs)
+(assert (== (list_first xs) 5))
+(assert (== (list_last xs) 1))
+(assert (== (get xs 1) 4))
+(list_clear xs)
+(assert (== (len xs) 0))
+(assert (== (list_sum xs) 0))
+(list empty u64)
+(assert (== (list_sum empty) 0))
+(assert (not (list_contains empty 1)))
+(assert (== (list_index empty 1) (len empty)))
+(list_reverse empty)
+(assert (== (len empty) 0))
+(list_clear empty)
+(assert (== (len empty) 0))
+(list one u64)
+(push one 7)
+(list_reverse one)
+(assert (== (list_first one) 7))
+(list signed i64)
+(push signed 2) (push signed -1) (push signed 4)
+(assert (== (list_sum signed) 5))
+(assert (== (list_min signed) -1))
+(assert (== (list_max signed) 4))
+(list floats f64)
+(push floats 1.5) (push floats -2.5)
+(assert (== (list_sum floats) -1.0))
+(assert (== (list_min floats) -2.5))
+(assert (== (list_max floats) 1.5))
+(buf bs u64 3)
+(put bs 0 1) (put bs 1 2) (put bs 2 3)
+(list_reverse bs)
+(assert (and (== (get bs 0) 3) (== (get bs 2) 1)))
+(enum Kind a b)
+(list kinds Kind)
+(push kinds a) (push kinds b)
+(assert (list_contains kinds b))
+(assert (== (list_index kinds b) 1))
+(print "ok")"#;
+    prints(src, "", "ok\n");
+}
+
+#[test]
+fn empty_list_extremes_trap() {
+    for call in ["list_first", "list_last", "list_min", "list_max"] {
+        traps(
+            &format!(r#"(import "std/list") (list xs u64) (print ({call} xs))"#),
+            "",
+            "R_BOUNDS",
+        );
+    }
+}
+
+#[test]
 fn assertions_compare_two_values() {
     prints(
         "(assert_eq 1 1) (assert_ne 1 2) (let x 3) (assert_eq x 3) (print \"ok\")",
