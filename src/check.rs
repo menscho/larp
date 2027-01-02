@@ -11,6 +11,21 @@ mod system;
 mod text;
 mod ui;
 
+/// A handle taken from a read-only object could change what it refers to.
+fn sealed(name: &str) -> String {
+    format!(
+        "'{name}' is read-only, read its fields, name a part with let or pass it to a (ro (box S)) parameter"
+    )
+}
+
+/// The name at the start of a path of fields.
+fn origin<'a>(mut n: &'a Node<'a>) -> &'a str {
+    while let Ok((_, [x, ..])) = n.call() {
+        n = x;
+    }
+    n.atom().unwrap_or_default()
+}
+
 /// A buffer keeps its identity under every slice and name.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Origin {
@@ -41,6 +56,8 @@ impl Buffer {
 enum Local {
     /// A value, and whether it can change.
     Scalar(Ty, bool),
+    /// An object that can only be read, or a struct taken from one.
+    Look(Ty),
     Buf(Buffer),
     List(Origin, Ty),
     Dict(Origin, Option<Ty>),
@@ -151,6 +168,7 @@ pub fn check(
         let root = Origin::Parameter(i);
         let local = match p.mode {
             Mode::Value => Local::Scalar(p.ty, false),
+            Mode::Look => Local::Look(p.ty),
             Mode::List => {
                 if matches!(p.ty, Ty::Shared(_)) {
                     c.reassigned.insert(p.ty);
@@ -186,6 +204,40 @@ impl<'a> Check<'a> {
         match self.lookup(n.atom().ok()?)? {
             Local::Scalar(t, _) if t.object().is_some() => Some(t),
             _ => None,
+        }
+    }
+    /// The type of a path that starts at a read-only object. All that it
+    /// reaches is read-only too, so no handle can leave it.
+    fn look(&self, n: &Node) -> Result<Option<Ty>> {
+        match n.call() {
+            Ok(("field", [object, key])) if !self.own("field") => {
+                let of = self.look(object)?;
+                of.map(|t| self.field(t.object().unwrap_or(t), key))
+                    .transpose()
+            }
+            Ok(("unbox", [x])) if !self.own("unbox") => Ok(self.look(x)?.and_then(Ty::object)),
+            _ => Ok(match n.atom().ok().and_then(|s| self.lookup(s)) {
+                Some(Local::Look(t)) => Some(t),
+                _ => None,
+            }),
+        }
+    }
+    /// The type of an operand that is only read, and whether it is read-only.
+    fn read(&mut self, n: &'a Node<'a>) -> Result<(Ty, bool)> {
+        if let Some(t) = self.look(n)? {
+            return Ok((t, true));
+        }
+        let ty = match self.handle(n) {
+            Some(t) => t,
+            None => self.scalar(n, None)?,
+        };
+        Ok((ty, false))
+    }
+    /// The value read from `x`, unless it holds a handle that must stay there.
+    fn part(&self, ty: Ty, look: bool, x: &Node) -> Result<Ty> {
+        match look && self.records.managed(ty) {
+            true => Err(x.span.err("E_READONLY", sealed(origin(x)))),
+            false => Ok(ty),
         }
     }
     fn local_box(&self, n: &Node) -> Option<Ty> {
@@ -276,6 +328,16 @@ impl<'a> Check<'a> {
                 let view = self.buffer(init, false)?;
                 self.bind(id, Local::Buf(view))?;
             }
+            ("let", [id, init])
+                if let Some(ty) = self.look(init)?
+                    && self.records.managed(ty) =>
+            {
+                // A name for the object itself shares its owner, a part needs one.
+                if init.list().is_ok() {
+                    self.hold(ty);
+                }
+                self.bind(id, Local::Look(ty))?;
+            }
             (_, [id, init]) => {
                 let ty = self.scalar(init, None)?;
                 // A nested block with a result can transfer its local to the caller.
@@ -355,6 +417,7 @@ impl<'a> Check<'a> {
                 ));
             }
             Some(Local::Scalar(ty, _)) => return Ok(ty),
+            Some(Local::Look(_)) => return Err(span.err("E_READONLY", sealed(s))),
             Some(Local::Dict(..)) => "a dict cannot be copied or returned",
             Some(_) => "buffer cannot be copied or returned",
             None => {
@@ -413,14 +476,12 @@ impl<'a> Check<'a> {
                 return Ok(ty);
             }
             ("unbox", [x]) => {
-                let ty = match self.handle(x) {
-                    Some(t) => t,
-                    None => self.scalar(x, None)?,
-                };
-                return ty.object().ok_or_else(|| {
+                let (ty, look) = self.read(x)?;
+                let inner = ty.object().ok_or_else(|| {
                     x.span
                         .err("E_TYPE", "unbox requires a box or shared object")
-                });
+                })?;
+                return self.part(inner, look, x);
             }
             ("new" | "field" | "variant" | "ok" | "err" | "is_ok" | "unwrap" | "error", _) => {
                 return self.record(op, args, span);
@@ -717,6 +778,13 @@ impl<'a> Check<'a> {
 
     /// The type of what an assignment changes.
     fn place(&mut self, n: &'a Node<'a>, right: &Node) -> Result<(Ty, bool)> {
+        if self.look(n)?.is_some() {
+            let text = format!(
+                "'{}' is read-only, a function needs a (box S) or (shared S) parameter to change it",
+                origin(n)
+            );
+            return Err(n.span.err("E_READONLY", text));
+        }
         match n.call() {
             Ok(("field", [object, key])) => {
                 if let Some(t) = self.handle(object) {
@@ -903,22 +971,35 @@ impl<'a> Check<'a> {
             }
             let ty = resolve(p.ty, &binds);
             let open = matches!(ty, Ty::Any(_));
-            if p.mode == Mode::Value && ty.object().is_some() {
-                if let Some(t) = self.handle(a) {
-                    t.expect(ty, a.span)?;
+            let look = p.mode == Mode::Look;
+            if look || p.mode == Mode::Value && ty.object().is_some() {
+                // A reader does not care who owns the object.
+                let fits = |t: Ty| match look && t.object() == ty.object() {
+                    true => Ok(()),
+                    false => t.expect(ty, a.span),
+                };
+                if let Some(t) = self.look(a)? {
+                    fits(self.part(t, !look, a)?)?;
+                    if a.list().is_ok() {
+                        self.hold(t);
+                    }
+                } else if let Some(t) = self.handle(a) {
+                    fits(t)?;
                     let name = a.atom()?;
-                    if matches!(t, Ty::Box(_)) && args[..i].iter().any(|x| x.is(name)) {
-                        return Err(a
-                            .span
-                            .err("E_ALIAS", "a box can be borrowed only once per call"));
+                    let writes = |q: &Param| q.mode != Mode::Look;
+                    let taken = |(x, q): (&Node, &Param)| x.is(name) && (writes(q) || writes(p));
+                    if matches!(t, Ty::Box(_)) && args[..i].iter().zip(&f.params).any(taken) {
+                        let text = "a box can be borrowed only once per call, unless every borrow is (ro (box S))";
+                        return Err(a.span.err("E_ALIAS", text));
                     }
                     if matches!(t, Ty::Shared(_)) && rebinds(&args[i + 1..], name) {
                         self.hold(t);
                     }
                 } else {
-                    self.typed(a, ty)?;
-                    if matches!(ty, Ty::Shared(_)) && !self.allocated(a) {
-                        self.hold(ty);
+                    let t = self.scalar(a, (!look).then_some(ty))?;
+                    fits(t)?;
+                    if matches!(t, Ty::Shared(_)) && !self.allocated(a) {
+                        self.hold(t);
                     }
                 }
                 continue;

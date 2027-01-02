@@ -363,7 +363,10 @@ impl<'a> Check<'a> {
             ("clear" | "release", []) => {}
             ("resize", [n]) => {
                 if self.records.managed(ty) {
-                    return Err(span.err("E_TYPE", "shared objects have no zero value, use push or pop"));
+                    return Err(span.err(
+                        "E_TYPE",
+                        "shared objects have no zero value, use push or pop",
+                    ));
                 }
                 self.typed(n, U64)?;
             }
@@ -476,11 +479,9 @@ impl<'a> Check<'a> {
                 Ok(ty)
             }
             ("field", [object, key]) => {
-                let of = match self.handle(object) {
-                    Some(t) => t,
-                    None => self.scalar(object, None)?,
-                };
-                self.field(of.object().unwrap_or(of), key)
+                let (of, look) = self.read(object)?;
+                let ty = self.field(of.object().unwrap_or(of), key)?;
+                self.part(ty, look, object)
             }
             ("variant", [name, key]) => {
                 let (ty, Shape::Enum(tags)) = named(name)? else {

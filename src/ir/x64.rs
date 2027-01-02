@@ -2805,6 +2805,26 @@ mod tests {
     }
 
     #[test]
+    fn readers_borrow_both_kinds_of_owners_without_counting() {
+        use crate::program::{Goal, compile};
+        let nodes = crate::syntax::parse(
+            "(struct C (n u64) (m u64))
+             (fn value ((c (ro (box C)))) u64 (let d c) (+ (field d n) (field c m)))
+             (fn one ((c (shared C))) u64 (value c))
+             (fn two ((c (box C))) u64 (+ (value c) (value c)))
+             (let c (shared (new C 1 2)))
+             (let b (box (unbox c)))
+             (print (one c) (two b))",
+        )
+        .unwrap();
+        let p = compile(&nodes, Goal::Build, None, None).unwrap();
+        let m = p.module.unwrap().ok().unwrap();
+        for f in &m.funcs[..3] {
+            assert!(!f.ops.iter().any(|op| matches!(op, Op::Store { .. })));
+        }
+    }
+
+    #[test]
     fn shared_fields_borrow_named_owners_for_simple_access() {
         use crate::program::{Goal, compile};
         let nodes = crate::syntax::parse(

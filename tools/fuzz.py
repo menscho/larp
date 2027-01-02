@@ -928,12 +928,24 @@ class Generator:
 (struct Pair (left (shared Obj)) (tag u8) (right (shared Obj)))
 (fn make_obj ((k u64)) (shared Obj) (shared (new Obj ({t} k))))
 (fn snapshot ((p Pair)) Pair (new Pair (field p right) (field p tag) (field p left)))
+(fn peek ((o (ro ({r.choice(['box', 'shared'])} Obj))) (k {t})) {t} (+ (field o v) k))
+(fn total ((a (ro (box Pair))) (b (ro (box Pair))) (k {t})) {t}
+  (let all (unbox b))
+  (let part (field {r.choice(['a', 'all'])} {side}))
+  (+ (peek (field a left) k) (field (field b right) v) (field (unbox part) v) (peek (field all left) 1)))
+(fn lose ((p (ro (box Pair))) (c (shared Pair)) (o (shared Obj))) {t}
+  (let part (field p {side}))
+  (set (field c {side}) o)
+  (+ (peek part 1) (peek (field p {side}) 2)))
 (let initial (make_obj {start}))
 (let pair ({parent} (new Pair initial 3 initial)))
 (for i 0 {n}
   (let before (snapshot (unbox pair)))
   (let old (field pair {side}))
   (+= (field (field pair {side}) v) (do (set (field pair {side}) {child}) {step}))
+  (print (total pair pair (do (set (field pair {side}) {child}) (field old v))))
+  (let twin (shared (unbox pair)))
+  (print (lose twin twin (make_obj i)))
   (print (field old v) " " (field (field before left) v) " " (field (field before right) v)))
 (print (field (field pair left) v) " " (field (field pair right) v))"""
         change = r.choice(["(set obj alias)", "(set obj (shared (unbox one)))",
@@ -941,7 +953,8 @@ class Generator:
         return f"""(struct Obj (tag u8) (v {t}))
 (fn make_obj ((k u64)) (shared Obj) (shared (new Obj (u8 k) ({t} k))))
 (fn inc_obj ((v (shared Obj))) (shared Obj) (+= (field v v) {step}) v)
-(fn copy_obj ((v (box Obj))) (box Obj) (box (unbox v)))
+(fn copy_obj ((v {r.choice(['(box Obj)', '(ro (box Obj))'])})) (box Obj) (box (unbox v)))
+(fn both ((a (ro (box Obj))) (b (shared Obj))) {t} (+= (field b v) {step}) (field a v))
 (var obj (make_obj {start}))
 (let alias obj)
 (for i 0 {n}
@@ -949,6 +962,7 @@ class Generator:
   (let two (copy_obj one))
   (+= (field two v) {step})
   (let saved (inc_obj obj))
+  (print (both one obj) " " (both two alias) " " (both obj alias) " " (both (make_obj i) obj))
   {change}
   (print (field one v) " " (field two v) " " (field saved v) " " (field obj v)))
 (print (field alias v) " " (field obj tag))"""

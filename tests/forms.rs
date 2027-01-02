@@ -624,6 +624,243 @@ fn object_ownership_and_type_errors() {
 }
 
 #[test]
+fn read_only_objects_pass_through_calls() {
+    prints(
+        r#"(struct C (v u64))
+        (struct In (c (shared C)) (n i64))
+        (struct P (in In) (c (shared C)))
+        (fn get_v ((c (ro (box C)))) u64 (field c v))
+        (fn same ((a (ro (box P))) (b (ro (shared P)))) u64
+          (+ (get_v (field a c)) (field (field (field b in) c) v) (field (unbox (field a c)) v)))
+        (fn outer ((p (ro (box P))) (n u64)) u64 (+ (same p p) n))
+        (fn seen ((a (ro (box C))) (b (shared C))) u64 (+= (field b v) 1) (field a v))
+        (fn kept ((c (ro (box C))) (p (shared P))) u64
+          (set (field p c) (shared (new C 90))) (field c v))
+        (fn held ((p (ro (box P))) (q (shared P))) u64 (kept (field p c) q))
+        (let c (shared (new C 5)))
+        (let b (box (new P (new In c -3) c)))
+        (print (outer b 1) " " (get_v c) " " (same b (shared (unbox b))))
+        (print (seen c c) " " (seen (shared (new C 2)) c) " " (field c v))
+        (var x (shared (new C 1)))
+        (print (seen x (do (set x (shared (new C 8))) (shared (new C 3)))) " " (get_v x))
+        (let p (shared (new P (new In c 0) (shared (new C 30)))))
+        (print (held p p) " " (get_v (field p c)))
+        (list xs (shared C) 2)
+        (push xs c)
+        (let own (box (new C 4)))
+        (print (get_v (get xs 0)) " " (get_v own) " " (get_v (box (new C 6))) " " (sum i xs (get_v i)))"#,
+        "",
+        "16 5 15\n6 2 7\n1 8\n30 90\n7 4 6 7\n",
+    );
+}
+
+#[test]
+fn names_for_parts_of_read_only_objects_keep_them_alive() {
+    prints(
+        r#"(struct C (v u64))
+        (struct P (c (shared C)) (n u8))
+        (struct O (p P) (k (shared P)))
+        (fn get_v ((c (ro (box C)))) u64 (field c v))
+        (fn drop_all ((q (shared O))) void
+          (let fresh (shared (new C 1)))
+          (set (field (field q p) c) fresh)
+          (set (field q k) (shared (new P fresh 1)))
+          (for i 0 9 (let _ (shared (new C (+ i 100))))))
+        (fn look ((o (ro (box O))) (q (shared O)) (show bool)) u64
+          (let same o)
+          (let c (field (field same p) c))
+          (let all (unbox o))
+          (let k (field all k))
+          (let n (field k n))
+          (let deep (field (unbox k) c))
+          (drop_all q)
+          (if show (print (field c v) " " (get_v c) " " n " " (field deep v) " " (field (field (field all p) c) v)))
+          (if (== n 1) (return 0))
+          (+ (get_v (field (field o k) c)) (get_v deep)))
+        (fn run ((i u64) (show bool)) u64
+          (let o (shared (new O (new P (shared (new C i)) 2) (shared (new P (shared (new C (* i 2))) 3)))))
+          (+ (look o o show) (look o o show)))
+        (print (run 20 true))
+        (for i 0 3000 (let _ (run i false)))
+        (print (run 7 false))"#,
+        "",
+        "20 20 3 40 20\n1 1 1 1 1\n41\n15\n",
+    );
+}
+
+#[test]
+fn read_only_objects_reject_every_way_to_change_them() {
+    for (body, code) in [
+        (
+            "(fn f ((c (ro (shared C)))) void (set (field c v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((c (ro (box C)))) void (+= (field c v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((c (ro (box C)))) void (set c (box (new C 1))))",
+            "E_READONLY",
+        ),
+        // What the object refers to is read-only as well.
+        (
+            "(fn f ((p (ro (box P)))) void (+= (field (field p c) v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box O)))) void (+= (field (field (field p p) c) v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (set (field p c) (shared (new C 1))))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (+= (field (field (unbox p) c) v) 1))",
+            "E_READONLY",
+        ),
+        // So is every name for a part of it.
+        (
+            "(fn f ((c (ro (box C)))) void (let d c) (+= (field d v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (let c (field p c)) (+= (field c v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (let c (field p c)) (let d c) (set (field d v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (let q (unbox p)) (+= (field (field q c) v) 1))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((o (ro (box O)))) void (let p (field o p)) (+= (field (field p c) v) 1))",
+            "E_READONLY",
+        ),
+        // No handle that permits a change can leave it.
+        ("(fn f ((c (ro (box C)))) void (var d c))", "E_READONLY"),
+        (
+            "(fn f ((p (ro (box P)))) void (var c (field p c)))",
+            "E_READONLY",
+        ),
+        ("(fn f ((c (ro (box C)))) (box C) c)", "E_READONLY"),
+        ("(fn f ((c (ro (box C)))) (box C) (return c))", "E_READONLY"),
+        (
+            "(fn f ((p (ro (box P)))) (shared C) (field p c))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) (shared C) (let c (field p c)) c)",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) (shared C) (let c (field p c)) (return c))",
+            "E_READONLY",
+        ),
+        ("(fn f ((p (ro (box P)))) P (unbox p))", "E_READONLY"),
+        (
+            "(fn f ((p (ro (box P)))) void (let q (new P (field p c))))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (let d (if true (field p c) (shared (new C 1)))))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P))) (q (shared P))) void (let c (field p c)) (set (field q c) c))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P))) (xs (list (shared C)))) void (push xs (field p c)))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P))) (xs (list P))) void (let q (unbox p)) (push xs q))",
+            "E_READONLY",
+        ),
+        (
+            "(fn f ((p (ro (box P)))) void (let b (box (unbox p))))",
+            "E_READONLY",
+        ),
+        (
+            "(fn g ((c (box C))) void (assert true))(fn f ((c (ro (box C)))) void (g c))",
+            "E_READONLY",
+        ),
+        (
+            "(fn g ((c (shared C))) void (assert true))(fn f ((p (ro (box P)))) void (g (field p c)))",
+            "E_READONLY",
+        ),
+        (
+            "(fn g ((c (shared C))) void (assert true))(fn f ((p (ro (box P)))) void (let c (field p c)) (g c))",
+            "E_READONLY",
+        ),
+        (
+            "(fn g ((p P)) void (assert true))(fn f ((o (ro (box O)))) void (g (field o p)))",
+            "E_READONLY",
+        ),
+        // One borrow that writes still has to be the only one.
+        (
+            "(fn f ((a (ro (box C))) (b (box C))) void (assert true))(let a (box (new C 1)))(f a a)",
+            "E_ALIAS",
+        ),
+        (
+            "(fn f ((a (box C)) (b (ro (box C)))) void (assert true))(let a (box (new C 1)))(f a a)",
+            "E_ALIAS",
+        ),
+        (
+            "(fn f ((c (ro (box C)))) void (assert true))(f (shared (new P (shared (new C 1)))))",
+            "E_TYPE",
+        ),
+        (
+            "(fn f ((c (ro (box C)))) void (assert true))(f 1)",
+            "E_TYPE",
+        ),
+        (
+            "(fn f ((c (ro (box C)))) void (assert true))(f (new C 1))",
+            "E_TYPE",
+        ),
+        (
+            "(fn f ((c (ro (shared u64)))) void (assert true))",
+            "E_TYPE",
+        ),
+        ("(fn f ((c (rw (shared C)))) void (assert true))", "E_PARAM"),
+        (
+            "(fn f ((b (rw u8)) (c (ro (box C))) (i u64)) void (assert true))(buf b u8 5)(parallel 2 f b (shared (new C 0)))",
+            "E_TYPE",
+        ),
+    ] {
+        rejects(
+            &format!("(struct C (v u64))(struct P (c (shared C)))(struct O (p P)){body}"),
+            code,
+        );
+    }
+    let src = "(struct C (v u64))(fn f ((c (ro (box C)))) void (let d c) (+= (field d v) 1))";
+    let out = larp(&["check", "-"], src.as_bytes());
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("'d' is read-only"), "{text}");
+}
+
+#[test]
+fn read_only_objects_have_one_type_for_both_owners() {
+    let report = larp(
+        &["check", "-", "--json"],
+        b"(struct C (v u64))(fn f ((c (ro (shared C)))) u64 (field c v))(print (f (box (new C 1))))",
+    );
+    let v: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let f = v["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "f")
+        .unwrap();
+    assert_eq!(f["params"][0]["type"], "(ro (box C))", "{v}");
+}
+
+#[test]
 fn text_and_collection_helpers() {
     prints(
         r#"(import "std/text")(import "std/collections")

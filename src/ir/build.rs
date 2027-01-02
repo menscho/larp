@@ -526,7 +526,7 @@ impl<'a> Builder<'a> {
         let mut regs = Vec::new();
         for p in &self.functions[i].params {
             match p.mode {
-                Mode::Value => regs.extend(self.fresh(p.ty)),
+                Mode::Value | Mode::Look => regs.extend(self.fresh(p.ty)),
                 Mode::Dict => regs.push(self.reg(U64)),
                 _ => regs.extend([self.reg(U64), self.reg(U64)]),
             }
@@ -574,14 +574,14 @@ impl<'a> Builder<'a> {
         let mut at = params.iter().map(|r| Src::R(*r));
         for p in &f.params {
             let n = match p.mode {
-                Mode::Value => self.types(p.ty).len(),
+                Mode::Value | Mode::Look => self.types(p.ty).len(),
                 Mode::Dict => 1,
                 _ => 2,
             };
             let parts: Vec<_> = at.by_ref().take(n).collect();
             let (ty, base) = (p.ty, parts[0]);
             let local = match p.mode {
-                Mode::Value => Local::Val(self.value(ty, &parts), false),
+                Mode::Value | Mode::Look => Local::Val(self.value(ty, &parts), false),
                 Mode::Dict => Local::Dict(base, true),
                 Mode::Map => Local::Map(base, parts[1], ty),
                 Mode::List => Local::List(List {
@@ -2176,6 +2176,14 @@ impl<'a> Builder<'a> {
                     let v = self.pin(v, &args[i + 1..]);
                     self.keep_alive(&v);
                     out.extend(v.parts());
+                }
+                Mode::Look => {
+                    // A reader gets the address of the fields from any owner.
+                    let (ty, base) = self.borrow(a, &args[i + 1..], None)?;
+                    out.push(match ty.header() {
+                        0 => base,
+                        n => self.bin(Bin::Add, U64, base, Src::K(n)),
+                    });
                 }
                 Mode::Dict => out.push(self.dict(a)?.0),
                 Mode::Map => {

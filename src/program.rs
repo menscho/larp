@@ -441,7 +441,7 @@ pub fn compile_inner(
             .iter()
             .map(|p| {
                 let ty = match p.mode {
-                    Mode::Read => format!("(ro {})", records.name(p.ty)),
+                    Mode::Read | Mode::Look => format!("(ro {})", records.name(p.ty)),
                     Mode::Write => format!("(rw {})", records.name(p.ty)),
                     Mode::List => format!("(list {})", records.name(p.ty)),
                     Mode::Dict => "dict".into(),

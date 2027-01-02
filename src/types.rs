@@ -112,6 +112,8 @@ impl std::fmt::Display for Ty {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Value,
+    /// The address of the fields of an object that the callee can only read.
+    Look,
     Read,
     Write,
     List,
@@ -426,6 +428,19 @@ impl<'a> Function<'a> {
             let (a, t) = parameter(p, &mut names)?;
             let (ty, mode) = match &t.form {
                 Form::List(v) => match v.as_ref() {
+                    [m, t]
+                        if m.is("ro")
+                            && let Ok(("box" | "shared", [s])) = t.call() =>
+                    {
+                        (types.handle("box", types.at(s)?, t.span)?, Mode::Look)
+                    }
+                    [m, t]
+                        if m.is("rw")
+                            && let Ok(("box" | "shared", _)) = t.call() =>
+                    {
+                        let text = "(box S) and (shared S) already permit changes, leave out rw";
+                        return Err(t.span.err("E_PARAM", text));
+                    }
                     [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
                     [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),
                     [m, ty] if m.is("dict") => (stored(ty)?, Mode::Map),
@@ -437,7 +452,7 @@ impl<'a> Function<'a> {
                     _ => {
                         return Err(t.span.err(
                             "E_PARAM",
-                            "expected (ro T), (rw T), (list T), dict, (dict T), (box S) or (shared S)",
+                            "expected (ro T), (rw T), (list T), dict, (dict T), (box S), (shared S) or (ro (box S))",
                         ));
                     }
                 },

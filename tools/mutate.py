@@ -26,7 +26,7 @@ import reference
 FUEL = 100_000
 TOKEN = re.compile(r"\"(?:[^\"\\]|\\.)*\"|;[^\n]*|[()]|'(?:\\.|[^\\])'|[^\s()\";]+|\s+")
 SPARE = """0 1 -1 2.5 300 18446744073709551615 true x b "a" 'a' u8 i32 u64 f64 bool void text T main + get put set let var
-           (ro u8) (rw u8) (list u8) (!) (buf q u8 4) (list q u8) (dict d 3) (print 1) (ints) (lines) (len b) (break)
+           (ro u8) (ro (box P)) (rw u8) (list u8) (!) (buf q u8 4) (list q u8) (dict d 3) (print 1) (ints) (lines) (len b) (break)
            (return) (return 1) (slice b 0 2) (do) (chunks 3) (read b) (if true 1 2) (f32 1)"""
 
 

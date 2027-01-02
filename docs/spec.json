@@ -26,7 +26,7 @@
       "f64"
     ],
     "result": "scalar, named value, (box STRUCT), (shared STRUCT) or void",
-    "parameter": "scalar, named value, (box STRUCT), (shared STRUCT), (ro ELEMENT), (rw ELEMENT), (list ELEMENT), dict or (dict ELEMENT). ELEMENT is a scalar or named value. Only list also accepts (shared STRUCT) or a struct with shared fields. One uppercase letter that is no declared type, such as T, stands for an element type. Each call decides it from its arguments, bare numbers last.",
+    "parameter": "scalar, named value, (box STRUCT), (shared STRUCT), (ro (box STRUCT)), (ro ELEMENT), (rw ELEMENT), (list ELEMENT), dict or (dict ELEMENT). ELEMENT is a scalar or named value. Only list also accepts (shared STRUCT) or a struct with shared fields. One uppercase letter that is no declared type, such as T, stands for an element type. Each call decides it from its arguments, bare numbers last.",
     "named": [
       "struct",
       "enum",
@@ -242,7 +242,7 @@
     "extern": "(extern \"LIBRARY.dll\" (NAME [\"SYMBOL\"] ((PARAM TYPE) ...) RESULT) ...) declares functions of a Windows library. TYPE is a scalar, (ro T), (rw T), (text u8) or (text u16) for a text ending with a zero, or (len PARAM), which the call leaves out. null is no buffer. RESULT is a scalar or void, void ignores it. Effect native. A wrong declaration breaks memory safety.",
     "struct": "(struct NAME (FIELD TYPE) ...) declares 1 to 64 fields. TYPE is a scalar, an earlier named type or (shared EARLIER_STRUCT). A value holds at most 1024 scalars. Structs with shared fields, including nested ones, require explicit signatures and cannot be stored in buffers, dictionaries or result types, sent to workers or passed to externs.",
     "new": "(new NAME VALUE ...) constructs a struct in field order.",
-    "box": "(box STRUCT_VALUE) allocates an individual object with one owner. Borrow in a call or return a local owner. No copies or rebinding.",
+    "box": "(box STRUCT_VALUE) allocates an individual object with one owner. Borrow in a call or return a local owner. No copies or rebinding. A parameter (ro (box STRUCT)) reads any box or shared object, E_READONLY for a change to it or to what it refers to.",
     "shared": "(shared STRUCT_VALUE) allocates a reference-counted object. Copying its handle shares mutations. A shared field owns one reference until replaced or its parent is released. Blocks are automatically reused and count toward growing_bytes, including reachable children.",
     "unbox": "(unbox OBJECT) copies the struct value from a box or shared object. Copies retain the same shared children.",
     "field": "(field STRUCT_OR_OBJECT FIELD) reads a field by name. Object fields are writable even through let and parameter bindings.",
