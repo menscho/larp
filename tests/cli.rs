@@ -481,6 +481,56 @@ fn spec_and_compact_are_executable() {
     );
 }
 #[test]
+fn recipes_print_and_every_larp_snippet_checks() {
+    let all = invoke(&["recipes"], b"");
+    assert!(all.status.success());
+    let text = String::from_utf8(all.stdout).unwrap();
+    assert_eq!(text, include_str!("../docs/recipes.md"));
+    let filtered = invoke(&["recipes", "json"], b"");
+    assert!(filtered.status.success());
+    let filtered = String::from_utf8(filtered.stdout).unwrap();
+    assert!(filtered.contains("## JSON: parse with std/json"));
+    assert!(!filtered.contains("## Input: sum integers from stdin"));
+    let missing = invoke(&["recipes", "no such recipe"], b"");
+    assert_eq!(missing.status.code(), Some(1));
+    let help = invoke(&["--help"], b"");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("larp recipes [NAME]"));
+    let spec = invoke(&["spec"], b"");
+    let spec: Value = serde_json::from_slice(&spec.stdout).unwrap();
+    assert!(
+        spec["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str() == Some("larp recipes [NAME]"))
+    );
+    let mut inside = false;
+    let mut block = String::new();
+    let mut blocks = 0;
+    for line in include_str!("../docs/recipes.md").lines() {
+        if line == "```larp" {
+            inside = true;
+            block.clear();
+        } else if line == "```" && inside {
+            inside = false;
+            blocks += 1;
+            let report = check(&block);
+            assert_eq!(report["ok"], true, "{block}\n{report}");
+        } else if inside {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    assert!(blocks >= 30);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("recipe.larp");
+    std::fs::write(&file, "(print (sum (ints)))").unwrap();
+    let out = invoke(&["run", file.to_str().unwrap()], b"1 2 3");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"6\n");
+}
+
+#[test]
 fn deep_input_has_a_controlled_error() {
     let ok = format!(
         "(fn f () bool {}true{})",

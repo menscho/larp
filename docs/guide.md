@@ -1,6 +1,6 @@
 # Using Larp
 
-The compiler keeps the existing prefix syntax. Type declarations come first, followed by functions, tests and an optional script. `larp doc NAME` prints a single entry from the [embedded contract](spec.json). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
+The compiler keeps the existing prefix syntax. Type declarations come first, followed by functions, tests and an optional script. `larp doc NAME` prints a single entry from the [embedded contract](spec.json), and `larp recipes [NAME]` prints copy-paste patterns from [recipes.md](recipes.md). Run `larp check examples/ratio.larp --json` for function signatures and resource estimates.
 
 ## Values and modules
 

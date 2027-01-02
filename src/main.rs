@@ -32,11 +32,14 @@ use syntax::{Error, Result, Span};
 #[global_allocator]
 static HEAP: memory::Heap = memory::Heap;
 
+const RECIPES: &str = include_str!("../docs/recipes.md");
+
 const HELP: &str = concat!(
     "larp ",
     env!("CARGO_PKG_VERSION"),
     r#"   Native compiler for .larp
   larp doc [NAME]                       the language on one page, or one operation
+  larp recipes [NAME]                   copy-paste recipes for common tasks
   larp optimize FILE [--json]           report applied optimizations and suggestions
   larp gentests FILE                    record what pure functions return as tests
   larp diff OLD NEW [--json]            compare pure functions on sample inputs
@@ -183,6 +186,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     if !matches!(
         opt.cmd.as_str(),
         "doc"
+            | "recipes"
             | "optimize"
             | "gentests"
             | "diff"
@@ -204,7 +208,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
         std::mem::swap(&mut opt.file, &mut opt.other);
     }
     let takes_file = !matches!(opt.cmd.as_str(), "spec" | "serve");
-    if takes_file && opt.file.is_empty() && opt.cmd != "doc" {
+    if takes_file && opt.file.is_empty() && !matches!(opt.cmd.as_str(), "doc" | "recipes") {
         return Err(invalid("missing FILE"));
     }
     if !takes_file && !opt.file.is_empty() {
@@ -527,6 +531,37 @@ fn check_tests(
     Some(i32::from(failed != 0))
 }
 
+/// The matching recipe sections, by heading text, or every section with an empty name.
+fn recipes(name: &str) -> Result<String> {
+    let needle = name.to_lowercase();
+    let mut found = Vec::new();
+    let mut title: Option<String> = None;
+    let mut body = String::new();
+    for line in RECIPES.lines() {
+        if let Some(head) = line.strip_prefix("## ") {
+            if let Some(t) = title.take()
+                && t.to_lowercase().contains(&needle)
+            {
+                found.push(format!("## {t}\n{}", body.trim_end()));
+            }
+            title = Some(head.to_string());
+            body.clear();
+        } else if title.is_some() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some(t) = title
+        && t.to_lowercase().contains(&needle)
+    {
+        found.push(format!("## {t}\n{}", body.trim_end()));
+    }
+    if found.is_empty() {
+        return Err(failure("E_NAME", format!("unknown recipe '{name}'")));
+    }
+    Ok(found.join("\n\n"))
+}
+
 fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Result<i32> {
     match opt.cmd.as_str() {
         "serve" => return agent::serve(),
@@ -536,6 +571,14 @@ fn execute(opt: &Options, src: &str, sources: Option<&modules::Sources>) -> Resu
         }
         "doc" => {
             println!("{}", advisor::doc(&opt.file)?);
+            return Ok(0);
+        }
+        "recipes" if opt.file.is_empty() => {
+            print!("{RECIPES}");
+            return Ok(0);
+        }
+        "recipes" => {
+            println!("{}", recipes(&opt.file)?);
             return Ok(0);
         }
         "help" => {
@@ -797,7 +840,7 @@ pub fn run() -> i32 {
     let mut sources = None;
     let result = parse_args(args).and_then(|opt| {
         file.clone_from(&opt.file);
-        if !file.is_empty() && opt.cmd != "doc" {
+        if !file.is_empty() && !matches!(opt.cmd.as_str(), "doc" | "recipes") {
             src = read_source(&file)?;
             sources = modules::expand(&file, &mut src)?;
         }
