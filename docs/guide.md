@@ -140,11 +140,28 @@ Use `replace` for a small change inside a large function or a top-level script. 
 {"op":"run","cases":[{"stdin":"200 200","stdout":"2\n"}]}
 ```
 
-Every old string must be nonempty and occur exactly once, including matches in comments and literals. Add surrounding text to disambiguate. Up to 64 replacements refer to the same original document. Overlap or mixing replacements with other edit kinds fails the request. The changed names refer to the original forms touched by the edits.
+Every old string must be nonempty. Without an offset it must occur exactly once, including matches in comments and literals. Add surrounding text to disambiguate or use `at` below. Up to 64 replacements refer to the same original document. Overlap or mixing replacements with other edit kinds fails the request. The changed names refer to the original forms touched by the edits.
 
 Use `cases` instead of `run` on `open`, `apply` or a standalone `run`. One evaluator compilation serves 1 to 64 examples, each with fresh memory. Every case requires `stdout`. The defaults are empty `stdin`, empty `stderr`, no arguments and exit status zero. You can also set `args`, `encoding`, `fuel` and `max_output` per example. The entire batch has at most 10 billion steps. Output comparisons include final newlines and use exact bytes. For arbitrary bytes choose `"encoding":"latin-1"` and represent each byte by its corresponding Unicode code point.
 
 The first mismatch produces `E_CASE` with a one-based case number and, for differing streams, a zero-based byte offset. A rejected request keeps the previous revision, source and limits. A normal `run` reports a trap or an output limit as an evaluation result, so use `cases` when the result should decide whether to accept the edit.
+
+### Locate a repeated expression
+
+When the function name is known, `get` with `name` returns the definition. Otherwise `find` searches the open document for literal text. For example, to change only the second number, open this program and read the matches.
+
+```json
+{"op":"open","source":"(print 12)\n(print 12)","reply":"brief"}
+{"op":"find","text":"12"}
+```
+
+The two matches start at bytes 7 and 18. Use the second `start` as `at` and substitute the returned `rev` for `REV`. The server verifies both the revision and the old text before checking the examples.
+
+```json
+{"op":"apply","base":"REV","edits":[{"at":18,"replace":["12","345"]}],"cases":[{"stdout":"12\n345\n"}]}
+```
+
+The search includes comments, strings and overlapping occurrences. A query takes 1 to 256 UTF-8 bytes. Each match includes zero-based byte offsets `start` and `end` (exclusive), a one-based `line` and up to 80 bytes of surrounding text on each side within the line. The default page has eight matches. Set `limit` to 1 through 64. If a reply includes `next`, use it as `from` with the same query and the returned revision as `base`. On `E_STALE`, repeat the search on the current document before editing.
 
 ### Repair a file
 

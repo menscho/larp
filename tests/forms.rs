@@ -1698,6 +1698,70 @@ fn rejected_runs_leave_the_document_and_limits_intact() {
 }
 
 #[test]
+fn stored_runs_report_the_same_source_positions_as_inline_runs() {
+    let src = "; λ\r\n(buf b u8 8)\r\n(random_bytes b)";
+    let r = serve(&[
+        json!({"op":"open","source":src,"reply":"brief"}),
+        json!({"op":"run","cases":[{"stdout":""}]}),
+        json!({"op":"run","source":src,"cases":[{"stdout":""}]}),
+    ]);
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(r[2]["diagnostics"][0]["code"], "E_CASE");
+    assert_eq!(r[2]["diagnostics"][0]["line"], 3);
+    assert_eq!(r[1], r[2]);
+}
+
+#[test]
+fn find_and_edit_one_occurrence_in_the_original_revision() {
+    let src = "; λλλ\r\n(print 12)\r\n(print 12)";
+    let open = json!({"op":"open","source":src,"reply":"brief"});
+    let rev = serve(std::slice::from_ref(&open))[0]["result"]["rev"].clone();
+    let at = src.rfind("12").unwrap();
+    let change = json!({"op":"apply","base":rev,"edits":[{"at":at,"replace":["12","345"]}],
+                        "cases":[{"stdout":"12\n345\n"}]});
+    let r = serve(&[
+        open,
+        json!({"op":"find","text":"12"}),
+        json!({"op":"find","text":"λλ","limit":1}),
+        json!({"op":"find","text":"λλ","from":4,"base":rev}),
+        json!({"op":"find","text":"λ","from":3}),
+        json!({"op":"find","text":""}),
+        json!({"op":"find","text":"12","limit":65}),
+        json!({"op":"apply","edits":[{"at":at,"replace":["12","1"]}]}),
+        json!({"op":"apply","base":rev,"edits":[{"at":at,"replace":["1x","1"]}]}),
+        json!({"op":"apply","base":rev,"edits":[{"at":3,"replace":["λ","1"]}]}),
+        json!({"op":"apply","base":rev,"edits":[{"at":u64::MAX,"replace":["λ","1"]}]}),
+        json!({"op":"apply","base":rev,"edits":[{"at":at,"replace":["12","1"]},{"at":at+1,"replace":["2","4"]}]}),
+        json!({"op":"apply","base":rev,"edits":[{"at":at,"replace":["12","1"]}],"cases":[{"stdout":""}]}),
+        json!({"op":"get"}),
+        change.clone(),
+        json!({"op":"find","text":"12","base":rev}),
+        change,
+        json!({"op":"get"}),
+    ]);
+    assert_eq!(r[1]["result"]["rev"], rev);
+    assert_eq!(
+        r[1]["result"]["matches"][1],
+        json!({"start":at,"end":at+2,"line":3,"text":"(print 12)"})
+    );
+    assert_eq!(r[2]["result"]["next"], 4);
+    assert_eq!(r[3]["result"]["matches"][0]["start"], 4);
+    assert!(r[3]["result"].get("next").is_none());
+    for reply in &r[4..12] {
+        assert_eq!(reply["diagnostics"][0]["code"], "E_REQUEST", "{reply}");
+    }
+    assert_eq!(r[12]["diagnostics"][0]["code"], "E_CASE");
+    assert_eq!(r[13]["result"]["source"], src);
+    assert_eq!(r[14]["result"]["cases"]["passed"], 1);
+    assert_eq!(r[15]["diagnostics"][0]["code"], "E_STALE");
+    assert_eq!(r[16], r[14]);
+    assert_eq!(
+        r[17]["result"]["source"],
+        "; λλλ\r\n(print 12)\r\n(print 345)"
+    );
+}
+
+#[test]
 fn replacements_are_simultaneous_and_guarded_by_examples() {
     let open = json!({"op":"open","source":PAIR,"reply":"brief"});
     let rev = serve(std::slice::from_ref(&open))[0]["result"]["rev"].clone();

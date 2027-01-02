@@ -47,13 +47,16 @@ def encode(req):
     return json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
 
 
-def ask(server, **request):
-    server.stdin.write(encode(request))
+def ask(server, trace=None, **request):
+    data = encode(request)
+    server.stdin.write(data)
     server.stdin.flush()
     reply = server.stdout.readline()
     if not reply:
         raise RuntimeError("serve stopped")
-    return json.loads(reply), (len(encode(request)), len(reply))
+    if trace is not None:
+        trace.extend((data, reply))
+    return json.loads(reply), (len(data), len(reply))
 
 
 def grade(server, task, mode, model=None, counter=None):

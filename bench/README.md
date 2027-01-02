@@ -10,6 +10,7 @@ Run these commands from a Windows checkout with a release compiler at the root.
 
 ```powershell
 python bench/agents/edits.py
+python bench/agents/locate.py
 python bench/agents/latency.py --rounds 100
 python bench/agents/replay.py --fix
 ```
@@ -19,6 +20,8 @@ python bench/agents/replay.py --fix
 For a paid run, `--execute MODEL --samples 2 --output target/edits.jsonl` sends prompts through the model CLI and records one answer per task, mode and sample. Use a new output file. Invalid edits and hidden failures count toward usage. Missing usage leaves the cost in tokens per accepted answer unknown. This experiment compares two editing methods within Larp. The [multi-language matrix](agents/matrix.py) covers whole-program tasks separately.
 
 [latency.py](agents/latency.py) runs 20 warmups and measures round trips on 1,000 functions. It verifies every new revision on boundary inputs, inside the timed request for `cases` and separately for `put` and `replace`. Use `--baseline PATH` to alternate two builds supporting the same protocol. [replay.py](agents/replay.py) keeps the raw first-attempt result separate from the score after running `larp fix` without `--all` on every saved source before grading.
+
+[locate.py](agents/locate.py) counts both directions of the JSON Lines exchange on the same five tasks. Each trace opens the document, retrieves context with `get` or `find`, applies a fixed answer with public examples and runs the separate verification cases. The `get` baseline requests just the named function for the edit in `feed`. The other four edits change the top-level script. Search uses one hand-picked query per task and verifies that the response shows every old string. The warm totals exclude just the open request and reply. With `--tokens`, each line is counted separately using `o200k_base`. These counts measure protocol traffic. A model may need more searches or make mistakes.
 
 ## Historical results
 

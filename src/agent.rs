@@ -74,6 +74,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("spec", &["id", "op"]),
     ("doc", &["id", "op", "name"]),
     ("get", &["id", "op", "name"]),
+    ("find", &["id", "op", "text", "from", "limit", "base"]),
     ("close", &["id", "op"]),
     (
         "run",
@@ -340,6 +341,64 @@ fn edited(doc: &Document, edits: &[Value]) -> Result<(String, Vec<String>)> {
     Ok((out, names))
 }
 
+fn check_base(req: &Value, rev: &str) -> Result<()> {
+    if let Some(base) = req.get("base")
+        && base.as_str() != Some(rev)
+    {
+        return Err(failure(
+            "E_STALE",
+            format!("base is not current, the document is at {rev}"),
+        ));
+    }
+    Ok(())
+}
+
+// Bound both the response and the work per match even on one long line.
+fn find(doc: &Document, req: &Value) -> Result<Value> {
+    let rev = doc.rev();
+    check_base(req, &rev)?;
+    let src = &doc.source;
+    let needle = text(req, "text")?;
+    let count = limit(req, "limit")?.unwrap_or(8);
+    if !(1..=256).contains(&needle.len()) || !(1..=64).contains(&count) {
+        return Err(bad("find needs 1..256 bytes of text and a limit of 1..64"));
+    }
+    let mut at = limit(req, "from")?.unwrap_or(0) as usize;
+    if !src.is_char_boundary(at) {
+        return Err(bad("from must be a UTF-8 byte boundary in the document"));
+    }
+    let mut hits = Vec::new();
+    let mut out = json!({"rev":rev});
+    let mut line = 1usize;
+    let mut scanned = 0;
+    while let Some(i) = src[at..].find(needle) {
+        let start = at + i;
+        if hits.len() == count as usize {
+            out["next"] = json!(start);
+            break;
+        }
+        let end = start + needle.len();
+        line += memchr::memchr_iter(b'\n', &src.as_bytes()[scanned..start]).count();
+        scanned = start;
+        let before = src.ceil_char_boundary(start.saturating_sub(80));
+        let after = src.floor_char_boundary((end + 80).min(src.len()));
+        let a = src[before..start]
+            .rfind('\n')
+            .map_or(before, |p| before + p + 1);
+        let b = src[end..after].find('\n').map_or(after, |p| end + p);
+        let b = if b > end && src.as_bytes()[b - 1] == b'\r' {
+            b - 1
+        } else {
+            b
+        };
+        hits.push(json!({"start":start,"end":end,"line":line,"text":&src[a..b]}));
+        // Include overlapping matches, even for multibyte text.
+        at = src.ceil_char_boundary(start + 1);
+    }
+    out["matches"] = Value::Array(hits);
+    Ok(out)
+}
+
 // Match against the same revision, including comments and whitespace. Finding
 // the last match separately catches overlapping matches such as "aa" in "aaa".
 fn replaced(source: &str, forms: &[Item], edits: &[Value]) -> Result<(String, Vec<String>)> {
@@ -352,13 +411,29 @@ fn replaced(source: &str, forms: &[Item], edits: &[Value]) -> Result<(String, Ve
         let Some((from, to)) = pair.and_then(|a| Some((a[0].as_str()?, a[1].as_str()?))) else {
             return Err(bad("use only {replace:[OLD,NEW]} edits together"));
         };
-        known(edit.as_object().unwrap(), &["replace"], "replace edit")?;
-        let at = source
-            .find(from)
-            .ok_or_else(|| bad("replacement text not found"))?;
-        if from.is_empty() || source.rfind(from) != Some(at) {
-            return Err(bad("old text must be nonempty and occur exactly once"));
+        known(
+            edit.as_object().unwrap(),
+            &["replace", "at"],
+            "replace edit",
+        )?;
+        if from.is_empty() {
+            return Err(bad("old text must be nonempty"));
         }
+        let at = if let Some(at) = limit(edit, "at")? {
+            let at = at as usize;
+            if !source.get(at..).is_some_and(|s| s.starts_with(from)) {
+                return Err(bad("old text does not match at this byte"));
+            }
+            at
+        } else {
+            let at = source
+                .find(from)
+                .ok_or_else(|| bad("replacement text not found"))?;
+            if source.rfind(from) != Some(at) {
+                return Err(bad("old text occurs more than once, use find and at"));
+            }
+            at
+        };
         changes.push((at, at + from.len(), to));
     }
     crate::memory::sort_by(&mut changes, |a, b| a.0.cmp(&b.0));
@@ -719,19 +794,15 @@ fn apply(doc: &mut Document, req: &Value) -> Result<Value> {
         m.remove("id");
     }
     let key = key.to_string();
-    let rev = doc.rev();
-    if let Some(base) = req.get("base") {
+    if req.get("base").is_some() {
         if let Some((last, reply)) = &doc.last
             && *last == key
         {
             return Ok(reply.clone());
         }
-        if base.as_str() != Some(&rev) {
-            return Err(failure(
-                "E_STALE",
-                format!("base is not current, the document is at {rev}"),
-            ));
-        }
+        check_base(req, &doc.rev())?;
+    } else if edits.iter().any(|e| e.get("at").is_some()) {
+        return Err(bad("a replacement with at needs a base revision"));
     }
     let budget = limit(req, "max_bytes")?.or(doc.budget);
     let storage = limit(req, "max_storage")?.or(doc.storage);
@@ -863,6 +934,7 @@ fn inspect(req: &Value, source: &str, doc: &mut Document) -> Result<Value> {
     match op {
         "spec" => return Ok(crate::advisor::spec()),
         "doc" => return crate::advisor::doc(req["name"].as_str().unwrap_or("")),
+        "find" => return find(doc, req),
         "get" => {
             let Some(name) = req.get("name") else {
                 return Ok(json!({"source":doc.source,"rev":doc.rev()}));
@@ -954,7 +1026,13 @@ fn response(bytes: &[u8], encoded: &mut String, doc: &mut Document) {
         Err(err) => {
             encoded.push_str(",\"ok\":false,\"diagnostics\":[");
             let rejected = doc.rejected.take();
-            let source = rejected.as_deref().unwrap_or(src);
+            let source = if req
+                .is_some_and(|r| r["op"].as_str() == Some("run") && r.get("source").is_none())
+            {
+                &doc.source
+            } else {
+                rejected.as_deref().unwrap_or(src)
+            };
             for (i, mut diag) in crate::diagnose::all(&err, source).into_iter().enumerate() {
                 if rejected.is_some() {
                     // The client never saw this text, so quote the line.
