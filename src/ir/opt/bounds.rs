@@ -40,6 +40,56 @@ fn less(ops: &[Op], edges: &[Option<usize>], at: usize, when: bool, r: Reg, limi
     sense == when && same(a, R(r)) && same(b, limit)
 }
 
+// At a join, follow copies back to a checked value or a constant on every
+// incoming path. A cycle without a proof simply exhausts the search budget.
+fn checked(ops: &mut [Op], incoming: &[(usize, usize)], at: usize, r: Reg, k: u64) -> bool {
+    let mut pending = [(0, 0); 64];
+    pending[0] = (at, r);
+    let mut n = 1;
+    for _ in 0..64 {
+        if n == 0 {
+            return true;
+        }
+        n -= 1;
+        let (i, r) = pending[n];
+        if i == 0 {
+            return false;
+        }
+        let mut p = incoming[i].0;
+        while p != usize::MAX {
+            if n + 1 == pending.len() {
+                return false;
+            }
+            // Jumps and branches don't write registers.
+            pending[n] = (p, r);
+            n += 1;
+            p = incoming[p].1;
+        }
+        let op = &mut ops[i - 1];
+        let src = match *op {
+            Op::Jump { .. } | Op::Ret { .. } | Op::Trap { .. } | Op::Exit { .. } => continue,
+            Op::Guard {
+                op: Lt,
+                ty: U64,
+                a: R(a),
+                b: K(b),
+                ..
+            } if a == r && b <= k => continue,
+            Op::Set { d, s: K(c) } if d == r && c < k => continue,
+            Op::Set { d, s: R(s) } if d == r => s,
+            _ => {
+                if outputs(op).contains(&r) {
+                    return false;
+                }
+                r
+            }
+        };
+        pending[n] = (i - 1, src);
+        n += 1;
+    }
+    false
+}
+
 // Unsigned upper bounds. A join with an unknown forward edge forgets
 // everything. At a loop header keep only facts that survive every back edge.
 pub(super) fn bounds(m: &mut Module) {
@@ -52,6 +102,7 @@ pub(super) fn bounds(m: &mut Module) {
         epoch += 1;
         let ops = &mut f.ops;
         let mut edges = vec![None; ops.len()];
+        let mut incoming = vec![(usize::MAX, usize::MAX); ops.len()];
         let mut budget = 4 * ops.len();
         let mut safe = vec![false; ops.len()];
         for (i, op) in ops.iter_mut().enumerate() {
@@ -62,6 +113,8 @@ pub(super) fn bounds(m: &mut Module) {
             });
             if let Some(t) = target(op) {
                 let t = *t as usize;
+                incoming[i].1 = incoming[t].0;
+                incoming[t].0 = i;
                 edges[t] = Some(if t < i && edges[t].is_none() && i - t < budget {
                     budget -= i - t + 1;
                     i
@@ -240,6 +293,20 @@ pub(super) fn bounds(m: &mut Module) {
                 nz[r as usize] = if nonzero { epoch } else { 0 };
             }
         }
+        for i in 0..ops.len() {
+            if keep[i]
+                && let Op::Guard {
+                    op: Lt,
+                    ty: U64,
+                    a: R(r),
+                    b: K(k),
+                    ..
+                } = ops[i]
+                && checked(ops, &incoming, i, r, k)
+            {
+                keep[i] = false;
+            }
+        }
         super::simplify::compact(ops, &keep);
         let mut k = 0;
         safe.retain(|_| {
@@ -261,6 +328,118 @@ fn upper(high: &[(usize, u64)], epoch: usize, s: Src) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_indices_survive_a_join_only_on_every_path() {
+        let guard = |r, k, trap| Op::Guard {
+            op: Lt,
+            ty: U64,
+            a: R(r),
+            b: K(k),
+            trap,
+        };
+        for (initial, bound, needed) in [(0, 8, false), (8, 8, true), (0, 9, true)] {
+            let mut m = Module {
+                regs: vec![U64; 2],
+                funcs: vec![Func {
+                    params: vec![0],
+                    ops: vec![
+                        Op::Set {
+                            d: 1,
+                            s: K(initial),
+                        },
+                        Op::Branch {
+                            op: Eq,
+                            ty: U64,
+                            a: R(0),
+                            b: K(42),
+                            when: true,
+                            to: 4,
+                        },
+                        guard(0, bound, 0),
+                        Op::Set { d: 1, s: R(0) },
+                        guard(1, 8, 1),
+                        Op::Exit { v: R(1) },
+                    ],
+                    ..Func::default()
+                }],
+                ..Module::default()
+            };
+            bounds(&mut m);
+            assert_eq!(
+                m.funcs[0]
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Guard { trap: 1, .. })),
+                needed
+            );
+            assert!(
+                m.funcs[0]
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Guard { trap: 0, .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_must_check_the_first_iteration_and_every_new_index() {
+        let guard = |trap| Op::Guard {
+            op: Lt,
+            ty: U64,
+            a: R(0),
+            b: K(8),
+            trap,
+        };
+        for checked_update in [true, false] {
+            let mut m = Module {
+                regs: vec![U64; 2],
+                funcs: vec![Func {
+                    params: vec![0, 1],
+                    ops: vec![
+                        guard(0),
+                        Op::Branch {
+                            op: Eq,
+                            ty: U64,
+                            a: R(0),
+                            b: K(0),
+                            when: true,
+                            to: 6,
+                        },
+                        Op::Set { d: 0, s: R(1) },
+                        if checked_update {
+                            guard(1)
+                        } else {
+                            Op::Set { d: 1, s: K(9) }
+                        },
+                        Op::Branch {
+                            op: Ne,
+                            ty: U64,
+                            a: R(0),
+                            b: K(2),
+                            when: true,
+                            to: 1,
+                        },
+                        Op::Jump { to: 6 },
+                        guard(2),
+                        Op::Exit { v: R(0) },
+                    ],
+                    ..Func::default()
+                }],
+                ..Module::default()
+            };
+            bounds(&mut m);
+            let traps: Vec<_> = m.funcs[0]
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Guard { trap, .. } => Some(*trap),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(traps, if checked_update { [0, 1] } else { [0, 2] });
+        }
+    }
+
     #[test]
     fn copied_limit_must_still_equal_the_tested_length() {
         let ops = [
