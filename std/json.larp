@@ -7,16 +7,18 @@
 (result JsonF64 f64)
 
 (fn _json_skip ((text (ro u8)) (from u64)) u64
+  (let n (len text))
   (var i from)
-  (while (< i (len text))
+  (while (< i n)
     (let c (get text i))
     (if (and (!= c ' ') (!= c '\n') (!= c '\r') (!= c '\t')) (break))
     (+= i 1))
   i)
 
 (fn _json_digits ((text (ro u8)) (from u64)) u64
+  (let n (len text))
   (var i from)
-  (while (and (< i (len text)) (<= (- (get text i) '0') 9)) (+= i 1))
+  (while (and (< i n) (<= (- (get text i) '0') 9)) (+= i 1))
   i)
 
 ; The value of four hexadecimal digits, or 65536.

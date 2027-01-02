@@ -1539,7 +1539,7 @@ fn key_hash(b: &[u8]) -> u64 {
 fn cut(text: &[u8], separator: u64, index: u64) -> (usize, usize) {
     let words = separator == SPACES;
     let ends = |b: u8| match words {
-        true => matches!(b, b' ' | b'\t' | b'\r' | b'\n'),
+        true => space(b),
         false => u64::from(b) == separator,
     };
     let (mut at, mut left) = (0, index);
@@ -2523,6 +2523,9 @@ impl<'a> GuardWalk<'a> {
     /// A guard in a loop may hold on entry and be the same check as the
     /// branch that goes back to the loop start.
     fn loop_guards(&self, needed: &mut [bool]) {
+        if !needed.iter().any(|&b| b) {
+            return;
+        }
         let (pred, _) = links(self.ops);
         let mut remove = Vec::new();
         for (g, (&must, op)) in needed.iter().zip(self.ops.iter()).enumerate() {
