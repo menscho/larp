@@ -552,6 +552,19 @@ impl<'a> Plain<'a> {
         let it = self.open(source)?;
         self.drain(it, source.span, f)
     }
+    /// The same for code that cannot change a list.
+    pub fn every(
+        &mut self,
+        source: &'a Node<'a>,
+        f: &mut dyn FnMut(&mut Self, &Value) -> Result<()>,
+    ) -> Result<()> {
+        if !matches!(source.call(), Ok(("slice", _))) {
+            return self.each(source, f);
+        }
+        let v = self.glance(source)?;
+        let it = self.over(&v, source.span)?;
+        self.drain(it, source.span, f)
+    }
     fn drain(
         &mut self,
         mut it: Iter<'a>,
@@ -575,14 +588,19 @@ impl<'a> Plain<'a> {
     /// A new list with the values of a source.
     pub fn collect(&mut self, n: &'a Node<'a>) -> Result<Value> {
         let c = self.cell_at(n, "all");
-        if n.atom().is_ok() {
-            let v = self.load_at(n)?;
+        if !matches!(n.call(), Ok(("call" | "gen" | "listcomp", _))) {
+            let v = self.glance(n)?;
+            let v = self.unwrap(&v, n.span);
             if let T::List(from) = v.t {
                 self.pour(c, from, n.span)?;
                 let list = self.empty(T::List(c), 0);
                 self.lib("_extend", &[list.clone(), v], n.span)?;
                 return Ok(list);
             }
+            let list = self.empty(T::List(c), 0);
+            let it = self.over(&v, n.span)?;
+            self.drain(it, n.span, &mut |p, v| p.append(&list, v, n.span))?;
+            return Ok(list);
         }
         let list = self.empty(T::List(c), 0);
         if self.is_range(n) {

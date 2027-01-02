@@ -654,9 +654,13 @@ impl<'a> Plain<'a> {
                 Ok(if op == "is" { t } else { self.opposite(t) })
             }
             _ => {
-                let x = self.expr(a)?;
+                let x = if self.calm(b) {
+                    self.glance(a)?
+                } else {
+                    self.expr(a)?
+                };
                 let x = self.keep_over(&x, b);
-                let y = self.expr(b)?;
+                let y = self.glance(b)?;
                 self.compare(op, &x, &y, b.span)
             }
         }
@@ -1271,10 +1275,63 @@ impl<'a> Plain<'a> {
                 }
             }
         }
-        let x = self.load_at(a)?;
+        if op != "+" {
+            let x = self.load_at(a)?;
+            let x = self.keep_over(&x, b);
+            let y = self.load_at(b)?;
+            return self.arith(op, &x, &y, b.span, n);
+        }
+        let x = if self.calm(b) {
+            self.glance(a)?
+        } else {
+            self.expr(a)?
+        };
+        let x = self.unwrap(&x, a.span);
         let x = self.keep_over(&x, b);
-        let y = self.load_at(b)?;
+        let y = self.glance(b)?;
+        let y = self.unwrap(&y, b.span);
+        // Nothing else knows a list that was made for this sum.
+        let made = matches!(a.call(), Ok(("+" | "list" | "listcomp", _)));
+        if made && matches!((x.t, y.t), (T::List(_), T::List(_))) && !self.bytes_pair(&x, &y) {
+            self.extend(&x, &y, b.span)?;
+            return Ok(x);
+        }
         self.arith(op, &x, &y, b.span, n)
+    }
+    /// Whether evaluating this cannot change a list.
+    pub fn calm(&self, n: &'a Node<'a>) -> bool {
+        match n.call() {
+            Ok(("call", [f, args @ ..])) => {
+                let plain = ["len", "min", "max", "abs", "ord", "chr", "str", "int"];
+                self.path(f).is_some_and(|s| plain.contains(&s.as_str()))
+                    && args.iter().all(|n| self.calm(n))
+            }
+            Ok(("lambda" | "walrus" | "gen" | "listcomp" | "setcomp" | "dictcomp", _)) => false,
+            Ok((_, all)) => all.iter().all(|n| self.calm(n)),
+            Err(_) => n.list().is_err(),
+        }
+    }
+    /// A value for an operation that only reads it and keeps nothing. A slice
+    /// of a list then needs no copy.
+    pub fn glance(&mut self, n: &'a Node<'a>) -> Result<Value> {
+        let Ok(("slice", [c, from, to])) = n.call() else {
+            return self.expr(n);
+        };
+        let c = self.load_at(c)?;
+        let T::List(k) = c.t else {
+            return self.slice(&c, from, to, None, n.span);
+        };
+        let len = self.length(&c);
+        let (lo, hi) = self.range(len, from, to)?;
+        let data = self.load_word(U64, c.p[0], Src::K(0));
+        let skip = self.b.bin(Bin::Mul, U64, lo, Src::K(self.stride(k)));
+        let data = self.b.bin(Bin::Add, U64, data, skip);
+        let len = self.b.bin(Bin::Sub, U64, hi, lo);
+        let head = self.alloc(Src::K(32));
+        for (i, v) in [data, len, Src::K(0), Src::K(0)].into_iter().enumerate() {
+            self.store_word(head, i as u64, v);
+        }
+        Ok(Value::new(c.t, &[head]))
     }
     /// The low 64 bits of an integer expression.
     fn wrapped(&mut self, n: &'a Node<'a>) -> Result<Src> {
@@ -1321,10 +1378,11 @@ impl<'a> Plain<'a> {
                 return Ok(if t == Any { self.any() } else { self.zero(t) });
             }
             ("+", List(_), _) | ("+", _, List(_)) if self.bytes_pair(a, b) => {
-                let v = self.view(b, at)?;
                 if a.t == Bytes {
+                    let v = self.frozen(b, at)?;
                     return self.lib("_concat", &[a.clone(), v], at);
                 }
+                let v = self.view(b, at)?;
                 let r = self.new_array(n, "sum");
                 self.extend(&r, a, at)?;
                 self.extend(&r, &v, at)?;
@@ -1338,6 +1396,9 @@ impl<'a> Plain<'a> {
                 self.pour(c, x, at)?;
                 self.pour(c, y, at)?;
                 let r = self.empty(List(c), 0);
+                let (x, y) = (self.length(a), self.length(b));
+                let room = self.b.bin(Bin::Add, U64, x, y);
+                self.reserve(&r, room)?;
                 self.lib("_extend", &[r.clone(), a.clone()], at)?;
                 self.lib("_extend", &[r.clone(), b.clone()], at)?;
                 return Ok(r);

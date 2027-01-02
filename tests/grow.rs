@@ -487,3 +487,43 @@ fn conditions_select_text_and_enums_print_their_names() {
     rejects("(buf a u8 3) (wipe (if true a \"b\"))", "E_READONLY");
     rejects("(let _ 3) (print _)", "E_NAME");
 }
+
+/// Names that differ only in their last digits must not share a few chains.
+/// The same names with the digits in front show what a lookup should cost.
+#[cfg(larp_jit)]
+#[test]
+fn similar_names_spread_over_a_dict() {
+    let time = |name: &str, last: u32| {
+        let src = format!(
+            r#"(dict d 8192) (var sum 0) (buf name u8 12)
+            (copy "{name}" (slice name 0 12))
+            (for i 0 2000000
+              (var n (% (* i 5167) 8192))
+              (for k 0 4 (put name (- {last} k) (u8 (+ 48 (% n 10)))) (set n (/ n 10)))
+              (+= sum (slot d name)))
+            (print (len d) " " (> sum 0))"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (file, exe) = (dir.path().join("a.larp"), dir.path().join("a.exe"));
+        std::fs::write(&file, src).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_larp"))
+            .args([
+                "build".as_ref(),
+                file.as_os_str(),
+                "-o".as_ref(),
+                exe.as_os_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(built.status.success());
+        let once = || {
+            let start = std::time::Instant::now();
+            let out = Command::new(&exe).output().unwrap();
+            assert_eq!(out.stdout, b"8192 true\n");
+            start.elapsed()
+        };
+        (0..7).map(|_| once()).min().unwrap()
+    };
+    let (front, back) = (time("0000merchant", 3), time("merchant0000", 11));
+    assert!(back < 2 * front, "{back:?} instead of {front:?}");
+}

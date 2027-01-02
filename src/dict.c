@@ -23,7 +23,8 @@ static inline uint64_t l_load4(const uint8_t *p) {
     return v;
 }
 /* Short keys end with loads that overlap, so their length costs one
-   prediction instead of a loop over single bytes. */
+   prediction instead of a loop over single bytes. The last mix spreads the
+   top bits of a load, which hold the digits of `user_0042`, over the index. */
 static inline uint64_t l_mix(uint64_t h, uint64_t v) {
     h = (h ^ v) * 0x9e3779b97f4a7c15ULL;
     return h ^ h >> 32;
@@ -31,9 +32,9 @@ static inline uint64_t l_mix(uint64_t h, uint64_t v) {
 static inline uint64_t l_hash(const uint8_t *p, uint64_t n) {
     uint64_t h = n;
     for (; n > 16; p += 8, n -= 8) h = l_mix(h, l_load8(p));
-    if (n >= 8) return l_mix(l_mix(h, l_load8(p)), l_load8(p + n - 8));
-    if (n >= 4) return l_mix(l_mix(h, l_load4(p)), l_load4(p + n - 4));
-    if (n) h = l_mix(h, p[0] | (uint64_t)p[n >> 1] << 8 | (uint64_t)p[n - 1] << 16);
+    if (n >= 8) h = l_mix(l_mix(h, l_load8(p)), l_load8(p + n - 8));
+    else if (n >= 4) h = l_mix(l_mix(h, l_load4(p)), l_load4(p + n - 4));
+    else if (n) h = l_mix(h, p[0] | (uint64_t)p[n >> 1] << 8 | (uint64_t)p[n - 1] << 16);
     return l_mix(h, 0);
 }
 static inline _Bool l_same(const uint8_t *a, const uint8_t *b, uint64_t n) {

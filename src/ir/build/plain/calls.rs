@@ -835,7 +835,11 @@ impl<'a> Plain<'a> {
             let mut f = Fold::new(self, name, n);
             f.key = key;
             if let [x] = all[..] {
-                self.each(x, &mut |p, v| f.take(p, v, n))?;
+                if key.is_none() {
+                    self.every(x, &mut |p, v| f.take(p, v, n))?;
+                } else {
+                    self.each(x, &mut |p, v| f.take(p, v, n))?;
+                }
             } else {
                 for x in all {
                     let v = self.load_at(x)?;
@@ -855,7 +859,7 @@ impl<'a> Plain<'a> {
         if name == "sum" {
             f.begin(self, start, n)?;
         }
-        self.each(x, &mut |p, v| f.take(p, v, n))?;
+        self.every(x, &mut |p, v| f.take(p, v, n))?;
         f.finish(self, None, n)
     }
 
@@ -1878,7 +1882,7 @@ impl<'a> Plain<'a> {
                 let list = match x.call() {
                     Ok(("call" | "gen" | "listcomp", _)) => self.collect(x)?,
                     _ => {
-                        let v = self.load_at(x)?;
+                        let v = self.glance(x)?;
                         self.list_of(&v, x.span)?
                     }
                 };
