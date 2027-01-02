@@ -155,6 +155,16 @@ Casts to bool compare with zero. A float converted to an integer must fall withi
 
 `(len b)` yields a `u64` length. `(get b i)` reads a scalar. `(put b i x)` writes one, after checking the index and then evaluating `x`. `(+= (get b i) x)` and the other updates change an element in place. They evaluate `b` and `i` once, check the index, read the old value and then evaluate `x`. The index is `u64` and must be less than the length. A slice `(slice b start end)` borrows the half-open range satisfying `0 <= start <= end <= len`. Checks known to fail for literal indices on fixed buffers are diagnosed during checking. Other accesses are guarded at runtime. Zero-length slices are valid.
 
+`(swap b i j)` exchanges two elements of a writable buffer or slice in place, for any element type the buffer can hold. An index outside the buffer traps with `R_BOUNDS`, before anything changes.
+
+`(first b)` returns the first element of a nonempty buffer or slice and traps with `R_BOUNDS` when the buffer is empty.
+
+`(last b)` returns the last element of a nonempty buffer or slice and traps with `R_BOUNDS` when the buffer is empty.
+
+`(inc place)` adds one to a number in a var, a buffer element or a field, wrapping at the type's width, as with `(+= place 1)`.
+
+`(dec place)` subtracts one from a number in a var, a buffer element or a field, wrapping at the type's width, as with `(-= place 1)`.
+
 A `(ro T)` parameter can read a buffer. A `(rw T)` parameter also permits mutation. A writable argument must be the sole reference to its underlying buffer for that call. This conservative rule applies even to disjoint slices of one buffer. Borrowed buffers cannot be stored, copied as scalar values or returned. Use a name or an inline slice wherever a buffer operand is required.
 
 `(count_eq b value)` returns the number of elements equal to `value` as a `u64`. It accepts a buffer or slice of any scalar type. Empty ranges return zero. `(zero b)` fills a writable buffer with zero, as `(for i 0 (len b) (put b i 0))`; it is one call and is faster.
@@ -252,6 +262,8 @@ To list keys by value, sort a list of positions: `(sort order x y (> (get n x) (
 
 `(find_eq b value)` evaluates the buffer and value once. It returns the first matching zero-based index as `u64`, or `(len b)` if the value is absent. Indices are relative to the selected slice. Floating-point comparisons use ordinary equality. For byte buffers, speed builds can use SSE2 on x64 and wider instructions with `--native`. A recognized first-match loop also uses this search and leaves its existing destination unchanged on a miss.
 
+`(has b value)` is true when the buffer or slice `b` contains an element equal to `value`, using the comparison of `(find_eq b value)`. Only numbers, bools and enums compare.
+
 ```larp
 (buf bytes u8 256)
 (let n (read bytes))
@@ -277,6 +289,8 @@ To list keys by value, sort a list of positions: `(sort order x y (> (get n x) (
 ```
 
 `(parse T view)` reads the whole view as a number of type `T` and traps with `R_PARSE` if it cannot. `(parse Name view)` with a declared result type returns error 1 for malformed text and 2 for a value outside the type. Integers are decimal digits with an optional minus sign for signed types. Floats also take a fraction and an exponent and round once. `(is_ok r)` and `(is_err r)` read the tag without changing the result, `(unwrap r)` gives the success value and `(error r)` the code.
+
+`(unwrap_or r fallback)` returns the success value of the result `r`, or evaluates `fallback` and returns it when `r` failed. Both have the same type.
 
 Two forms take a text apart without copying it. Both count from 0, return a read-only view and give an empty view past the end.
 

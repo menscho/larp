@@ -95,6 +95,10 @@ class Generator:
         if lists and d > 0 and r.random() < .5:
             xs = r.choice(lists)
             return f"(if (> (len {xs}) 0) (get {xs} (% {self.expr('u64', d - 1, True)} (len {xs}))) {self.fresh(t, d)})"
+        if d > 0 and r.random() < .12:
+            views = [b for b in self.bufs if b[1] == t]
+            if views:
+                return f"({r.choice(['first', 'last'])} {r.choice(views)[0]})"
         return self.fresh(t, d)
 
     def generic(self, t, d, known):
@@ -239,12 +243,18 @@ class Generator:
             v = self.name("r")
             rt = r.choice(list(NUMBERS))
             return f"(do (let {v} (parse R_{rt} {json.dumps(r.choice(TEXTS))})) (is_err {v}))"
+        if t == "bool" and r.random() < .08:
+            u = self.type()
+            b = self.view(u)
+            if b:
+                return f"(has {b[0]} {self.expr(u, d - 1, True)})"
         kinds = ["op"] * 6 + ["if", "cast", "call", "get", "do", "many", "cond", "match"]
         kinds += ["field", "field"] * bool(self.structs) + ["element"] * 2 * bool(self.lists)
         if t != "bool" and r.random() < .15:
             kinds = ["parse"]
         if t == "u64":
             kinds += ["bits", "reduce", "len", "count"] + ["find", "find"] * bool(self.dicts)
+        kinds += ["first", "first"] if any(b[1] == t for b in self.bufs) else []
         kind = r.choice(kinds)
         if kind == "field":
             found = [x for x, u in self.fields() if u == t]
@@ -267,7 +277,10 @@ class Generator:
             if r.random() < self.traps * 4:
                 return f"(parse {t} {json.dumps(text)})"
             v = self.name("r")
-            return f"(do (let {v} (parse R_{t} {json.dumps(text)})) (if (is_ok {v}) (unwrap {v}) {self.expr(t, 1, True)}))"
+            fallback = self.expr(t, 1, True)
+            if r.random() < .5:
+                return f"(do (let {v} (parse R_{t} {json.dumps(text)})) (unwrap_or {v} {fallback}))"
+            return f"(do (let {v} (parse R_{t} {json.dumps(text)})) (if (is_ok {v}) (unwrap {v}) {fallback}))"
         if kind == "cond":
             rows = [f"({self.expr('bool', d - 1, True)} {self.expr(t, d - 1, known)})"]
             rows += [f"({self.expr('bool', d - 1, True)} {self.expr(t, d - 1, True)})" for _ in range(r.randrange(3))]
@@ -281,6 +294,10 @@ class Generator:
             text = self.invoke(t, d, lambda f: f[2] == t or f[2] == "T" or f[2] == "N" and t in INTS)
             if text:
                 return text
+        if kind == "first":
+            found = [b for b in self.bufs if b[1] == t]
+            if found:
+                return f"({r.choice(['first', 'last'])} {r.choice(found)[0]})"
         if kind == "get":
             b = self.view(t)
             if b and b[1]:
@@ -561,15 +578,20 @@ class Generator:
     def statement(self, d):
         r = self.r
         kind = r.choice(["let", "let", "var", "var", "set", "set", "add", "print", "print", "if", "for", "while",
-                         "put", "put", "buf", "map", "filter", "each", "assert", "assert_eq",
+                         "put", "put", "swap", "swap", "buf", "map", "filter", "each", "assert", "assert_eq",
                          "assert_ne", "sort", "copy", "write",
-                         "items", "line", "view", "update", "leave", "total", "stop",
+                         "items", "line", "view", "update", "update", "incdec", "incdec", "leave", "total", "stop",
                          "dict", "slot", "slot", "slot", "element", "element",
                          "list", "push", "push", "push", "push", "push", "field", "field", "record",
                          "zero",
                          *["parallel"] * 12 * bool(self.parts)])
-        if kind == "zero" and (b := self.view(self.type())):
+        if kind == "zero" and (b := self.view(self.type(), True)):
             return f"(zero {b[0]})"
+        if kind == "swap":
+            found = [(n, t, size) for n, t, size, w in self.bufs if w and size]
+            if found:
+                name, _, size = r.choice(found)
+                return f"(swap {name} {self.index(size)} {self.index(size)})"
         if kind == "parallel":
             text = None if self.cyclic else self.parallel()
             if text:
@@ -586,6 +608,8 @@ class Generator:
                     found += self.inside(f"(get {n} {self.index(size)})", t)
             if found:
                 place, t = r.choice(found)
+                if t in NUMBERS and r.random() < .25:
+                    return f"({r.choice(['inc', 'dec'])} {place})"
                 if t in (*self.structs, *self.enums, "bool") or r.random() < .5:
                     if place[:5] == "(get " and r.random() < .5:
                         return f"(put {place[5:-1]} {self.expr(t, 2, True)})"
@@ -615,10 +639,20 @@ class Generator:
             if found:
                 n, t = r.choice(found)
                 return f"({'set' if kind == 'set' else '+='} {n} {self.expr(t, 3, True)})"
+        if kind == "incdec":
+            found = [n for n, k, t in self.scope if k == "var" and t in NUMBERS]
+            views = [(n, t, size) for n, t, size, w in self.bufs if w and size and t in NUMBERS]
+            if views and (not found or r.random() < .5):
+                n, _, size = r.choice(views)
+                return f"({r.choice(['inc', 'dec'])} (get {n} {self.index(size)}))"
+            if found:
+                return f"({r.choice(['inc', 'dec'])} {r.choice(found)})"
         if kind == "update":
             found = [(n, t) for n, k, t in self.scope if k == "var" and t in NUMBERS]
             if found:
                 n, t = r.choice(found)
+                if r.random() < .25:
+                    return f"({r.choice(['inc', 'dec'])} {n})"
                 if t in INTS and r.random() < .5:
                     op, x = r.choice([("&", None), ("|", None), ("^", None), ("<<", 8), (">>", 8), ("/", 99), ("%", 99)])
                     return f"({op}= {n} {r.randrange(1, x) if x else self.expr(t, 2, True)})"
@@ -641,6 +675,10 @@ class Generator:
         if kind == "view" and r.random() < .3:
             v, text = self.name("v"), self.piece()
             self.bufs.append((v, "u8", 0, False))
+            for n, t, _, _ in self.bufs:
+                if t == "u8" and n != v and f" {n} " in f" {text} ":
+                    self.roots[v] = self.root(n)
+                    break
             return f"(let {v} {text}) (print {v} (len {v}))"
         if kind == "view":
             b = self.view(r.choice(["u8", "bool", self.type()]))
@@ -708,6 +746,8 @@ class Generator:
             b = self.view(t, True)
             if b and b[1]:
                 place = f"(get {b[0]} {self.index(b[1])})"
+                if t in NUMBERS and r.random() < .3:
+                    return f"({r.choice(['inc', 'dec'])} {place})"
                 if t not in NUMBERS or r.random() < .3:
                     return f"(set {place} {self.expr(t, 2, True)})"
                 if t in INTS and r.random() < .4:

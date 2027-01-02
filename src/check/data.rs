@@ -424,6 +424,14 @@ impl<'a> Check<'a> {
                     _ => U64,
                 })
             }
+            ("unwrap_or", [r, x]) => {
+                let ty = self.scalar(r, None)?;
+                let Some(Shape::Result(inner)) = types.shape(ty) else {
+                    return Err(bad());
+                };
+                self.typed(x, *inner)?;
+                Ok(*inner)
+            }
             _ => Err(bad()),
         }
     }

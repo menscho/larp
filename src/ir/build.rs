@@ -156,7 +156,7 @@ fn writes(n: &Node) -> bool {
     let Form::List(items) = &n.form else {
         return false;
     };
-    let stores = |h: &Node| matches!(&h.form, Form::Atom(s) if *s == "set" || update(s).is_some());
+    let stores = |h: &Node| matches!(&h.form, Form::Atom(s) if *s == "set" || *s == "inc" || *s == "dec" || update(s).is_some());
     items.first().is_some_and(stores) || items.iter().any(writes)
 }
 
@@ -1392,6 +1392,27 @@ impl<'a> Builder<'a> {
                 let [n] = self.host(Host::ArgCount, &[], [U64]);
                 return Ok(Val::new(U64, n));
             }
+            ("inc" | "dec", [place]) => {
+                let (ty, to) = self.place(place, &[])?;
+                let old = match &to {
+                    Place::Regs(r) => {
+                        let parts: Vec<_> = r.iter().map(|&r| Src::R(r)).collect();
+                        self.value(ty, &parts)
+                    }
+                    Place::Memory(base, at) => self.fetch(ty, *base, *at),
+                };
+                let one = match ty {
+                    Ty::F(32) => Src::K((1.0f32).to_bits().into()),
+                    Ty::F(64) => Src::K(1.0f64.to_bits()),
+                    _ => Src::K(1),
+                };
+                let op = if op == "inc" { Bin::Add } else { Bin::Sub };
+                let new = Val::new(ty, self.bin(op, ty, old.one, one));
+                match to {
+                    Place::Regs(r) => self.assign(&r, &new),
+                    Place::Memory(base, at) => self.keep(base, at, &new),
+                }
+            }
             (_, [place, x])
                 if (op == "set" || update(op).is_some())
                     && matches!(place.call(), Ok(("get", [_, _]))) =>
@@ -1609,6 +1630,16 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 return Ok(Val::new(U64, b.len));
             }
+            ("first" | "last", [a]) => {
+                let b = self.buffer(a)?;
+                self.guard(Bin::Ne, U64, b.len, Src::K(0), "R_BOUNDS", n.span.start);
+                let k = if op == "first" {
+                    Src::K(0)
+                } else {
+                    self.bin(Bin::Sub, U64, b.len, Src::K(1))
+                };
+                return Ok(self.take(b.ty, b.base, k));
+            }
             ("get", [a, i]) => {
                 let b = self.buffer(a)?;
                 let k = self.word(i)?;
@@ -1623,6 +1654,18 @@ impl<'a> Builder<'a> {
                 let v = self.typed(x, b.ty)?;
                 self.give(b.ty, b.base, k, &v);
             }
+            ("swap", [a, i, j]) => {
+                let b = self.buffer(a)?;
+                let ki = self.typed(i, U64)?;
+                let ki = self.pin(ki, std::slice::from_ref(j)).one;
+                let kj = self.typed(j, U64)?.one;
+                self.guard(Bin::Lt, U64, ki, b.len, "R_BOUNDS", i.span.start);
+                self.guard(Bin::Lt, U64, kj, b.len, "R_BOUNDS", j.span.start);
+                let vi = self.take(b.ty, b.base, ki);
+                let vj = self.take(b.ty, b.base, kj);
+                self.give(b.ty, b.base, ki, &vj);
+                self.give(b.ty, b.base, kj, &vi);
+            }
             ("zero", [a]) => {
                 let b = self.buffer(a)?;
                 let bytes = self.bin(Bin::Mul, U64, b.len, Src::K(self.records.layout(b.ty).1));
@@ -1632,6 +1675,13 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 let key = self.typed(x, b.ty)?.one;
                 return self.search(op == "count_eq", b, key);
+            }
+            ("has", [a, x]) => {
+                let b = self.buffer(a)?;
+                let key = self.typed(x, b.ty)?.one;
+                let found = self.search(false, b, key)?;
+                let below = self.bin(Bin::Lt, U64, found.one, b.len);
+                return Ok(Val::new(Ty::Bool, below));
             }
             ("popcnt" | "clz" | "ctz", [x]) => {
                 let v = self.expr(x, None)?;
@@ -1718,7 +1768,7 @@ impl<'a> Builder<'a> {
             }
             (
                 "new" | "field" | "variant" | "ok" | "err" | "is_ok" | "is_err" | "unwrap"
-                | "error",
+                | "unwrap_or" | "error",
                 _,
             ) => {
                 return self.record(op, args, n);
@@ -2691,6 +2741,28 @@ impl<'a> Builder<'a> {
                 };
                 let d = self.bin(Bin::Eq, Ty::Bool, v.one, Src::K(0));
                 Ok(Val::new(Ty::Bool, d))
+            }
+            ("unwrap_or", [r, x]) => {
+                let v = self.expr(r, None)?;
+                let Some(Shape::Result(inner)) = self.records.shape(v.ty) else {
+                    return self.no(op, n);
+                };
+                let inner = *inner;
+                let v = self.pin(v, std::slice::from_ref(x));
+                let parts: Vec<_> = v.parts().collect();
+                let last = parts.len() - 1;
+                let regs = self.fresh(inner);
+                let (done, good) = (self.label(), self.label());
+                self.branch(Bin::Ne, Ty::Bool, parts[0], Src::K(0), true, good);
+                let fallback = self.typed(x, inner)?;
+                self.assign(&regs, &fallback);
+                self.jump(done);
+                self.mark(good);
+                let payload = self.value(inner, &parts[1..last]);
+                self.assign(&regs, &payload);
+                self.mark(done);
+                let out: Vec<_> = regs.into_iter().map(Src::R).collect();
+                Ok(self.value(inner, &out))
             }
             ("is_ok" | "unwrap" | "error", [r]) => {
                 let v = self.expr(r, None)?;

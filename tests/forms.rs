@@ -1466,6 +1466,124 @@ fn the_first_part_that_traps_ends_the_program() {
 }
 
 #[test]
+fn has_swap_first_last_inc_and_dec() {
+    let src = r#"
+        (struct P (x i64) (y i64))
+        (enum E one two)
+        (buf b u8 5)
+        (put b 2 7)
+        (print (has b 7) " " (has b 9) " " (has (slice b 0 2) 7))
+        (swap b 0 2)
+        (print (get b 0) " " (get b 2) " " (first b) " " (last b))
+        (print (first "abc") " " (last "abc"))
+        (list xs u8)
+        (push xs 1) (push xs 2)
+        (swap xs 0 1)
+        (print (first xs) " " (last xs))
+        (buf ps P 2)
+        (put ps 0 (new P 1 2))
+        (put ps 1 (new P 3 4))
+        (swap ps 0 1)
+        (print (field (first ps) x) " " (field (last ps) y))
+        (buf qs P 2)
+        (put qs 0 (new P 4 5))
+        (inc (field (get qs 0) x))
+        (dec (field (get qs 0) y))
+        (print (field (get qs 0) x) " " (field (get qs 0) y))
+        (buf es E 2)
+        (put es 0 one) (put es 1 two)
+        (print (has es two) " " (first es))
+        (swap es 0 1)
+        (print (last es) " " (has es one))
+        (buf bs bool 3)
+        (put bs 0 true) (put bs 1 false) (put bs 2 true)
+        (swap bs 0 1)
+        (print (get bs 0) " " (get bs 1) " " (first bs) " " (last bs))
+        (var n 5)
+        (inc n) (dec n) (inc n)
+        (print n)
+        (var z (i8 127))
+        (inc z)
+        (print z)
+        (var f (f32 1.5))
+        (inc f) (dec f) (inc f)
+        (print (fixed f 2))
+        (var p (new P 10 20))
+        (inc (field p x)) (dec (field p y))
+        (print (field p x) " " (field p y))
+        (buf c u8 2)
+        (inc (get c 1)) (dec (get c 0))
+        (print (get c 1) " " (get c 0))
+        (buf d u8 3)
+        (put d 0 1) (put d 1 2) (put d 2 3)
+        (swap d 0 2)
+        (print (first d) " " (last d))
+    "#;
+    let expected = "\
+true false false
+7 0 7 0
+97 99
+2 1
+3 2
+5 4
+true one
+one true
+false true false true
+6
+-128
+2.50
+11 19
+1 255
+3 1
+";
+    prints(src, "", expected);
+    traps("(buf b u8 1) (print (first (slice b 0 0)))", "", "R_BOUNDS");
+    traps("(buf b u8 1) (print (last (slice b 0 0)))", "", "R_BOUNDS");
+    traps("(buf b u8 2) (var i 2) (swap b i 0)", "", "R_BOUNDS");
+    traps("(buf b u8 2) (var j 2) (swap b 0 j)", "", "R_BOUNDS");
+    traps("(buf b u8 2) (var j 3) (swap b 1 j)", "", "R_BOUNDS");
+    rejects("(buf b u8 2) (swap b 0 2)", "E_BOUNDS");
+    rejects("(buf b u8 2) (has b true)", "E_TYPE");
+    rejects("(struct P (x i64)) (buf b P 2) (has b (new P 1))", "E_TYPE");
+    rejects("(buf b u8 2) (inc b)", "E_MUT");
+    rejects("(let n 5) (inc n)", "E_MUT");
+    rejects("(var n true) (inc n)", "E_TYPE");
+    rejects("(var n 5) (inc (field n x))", "E_TYPE");
+    rejects("(buf b u8 2) (swap b true 0)", "E_TYPE");
+    rejects("(fn f ((b (ro u8))) void (swap b 0 1))", "E_READONLY");
+}
+
+#[test]
+fn unwrap_or_keeps_the_payload_or_the_fallback() {
+    let src = r#"
+        (struct P (x i64) (y i64))
+        (result Num i64)
+        (result Rp P)
+        (fn show ((r Num)) i64 (unwrap_or r -1))
+        (print (show (ok Num 7)) " " (show (err Num 3)))
+        (print (unwrap_or (parse Num "12") 0) " " (unwrap_or (parse Num "x") 9))
+        (let r (parse Num "bad"))
+        (print (unwrap_or r 5) " " (is_err r))
+        (var count 0)
+        (print (unwrap_or (ok Num 4) (do (inc count) 0)) " " count)
+        (print (unwrap_or (err Num 0) (do (inc count) 2)) " " count)
+        (print (field (unwrap_or (ok Rp (new P 3 4)) (new P 0 0)) x) " "
+               (field (unwrap_or (err Rp 7) (new P 5 6)) y))
+    "#;
+    let expected = "\
+7 -1
+12 9
+5 true
+4 0
+2 1
+3 6
+";
+    prints(src, "", expected);
+    rejects("(unwrap_or 5 1)", "E_TYPE");
+    rejects("(result Num i64) (unwrap_or (ok Num 1) true)", "E_TYPE");
+}
+
+#[test]
 fn parts_share_nothing_that_one_of_them_writes() {
     let f = "(fn f ((part (rw u8)) (x (ro u8)) (at u64)) void (put part 0 (get x 0)))";
     let main = "(buf a u8 8) (buf b u8 8)";
