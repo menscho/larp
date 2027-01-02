@@ -133,6 +133,10 @@ impl<'a> Plain<'a> {
                 same(a, b)
             }
             (T::Dict(a, b, _), T::Dict(c, d, _)) => same(a, c) && same(b, d),
+            (T::Fixed(a), T::Fixed(b)) => {
+                let (a, b) = (&self.tuples[a as usize], &self.tuples[b as usize]);
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(*a, *b))
+            }
             _ => false,
         }
     }
@@ -151,6 +155,47 @@ impl<'a> Plain<'a> {
             t: T::Row(c),
             p: list.p,
         }
+    }
+    /// The values of a list with a type for each one, as a tuple.
+    pub fn peek(&mut self, v: &Value) -> Value {
+        let T::Fixed(id) = v.t else { return v.clone() };
+        let t = T::Tuple(id);
+        let types = self.parts(t);
+        let p = self.fetch(v.p[0], 0, types);
+        Value { t, p }
+    }
+    fn fetch(&mut self, base: Src, first: usize, types: Vec<Ty>) -> Vec<Src> {
+        let mut p = Vec::new();
+        for (k, ty) in types.into_iter().enumerate() {
+            let (d, i) = (self.b.reg(ty), Src::K((first + k) as u64));
+            let ty = Self::stored(ty);
+            self.b.ops.push(Op::Load { ty, d, base, i });
+            p.push(Src::R(d));
+        }
+        p
+    }
+    pub fn fill(&mut self, list: &Value, first: usize, v: &Value) {
+        let types = self.parts(v.t);
+        for (k, (s, ty)) in v.p.iter().zip(types).enumerate() {
+            let at = Src::K((first + k) as u64);
+            self.b.store(Self::stored(ty), list.p[0], at, *s);
+        }
+    }
+    /// The type and the place of one value in such a list.
+    fn slot(&self, list: T, i: Src, at: Span) -> Result<(usize, T, usize)> {
+        let types = self.elements(list);
+        let Src::K(k) = i else {
+            let text =
+                "the values of this list have no common type, so its index must be a constant";
+            return Err(at.err("E_TYPE", text));
+        };
+        let k = k as i64;
+        let k = if k < 0 { k + types.len() as i64 } else { k };
+        let Some(t) = usize::try_from(k).ok().and_then(|k| types.get(k)) else {
+            return Err(at.err("E_BOUNDS", format!("{} has no value {k}", self.show(list))));
+        };
+        let first = types[..k as usize].iter().map(|t| self.parts(*t).len());
+        Ok((k as usize, *t, first.sum()))
     }
     /// What is behind the tag of a value that can be None.
     pub fn inside(&self, v: &Value) -> Value {
@@ -265,17 +310,41 @@ impl<'a> Plain<'a> {
                 }
                 Ok(self.pack(n, &all))
             }
+            ("list", items) if self.unlike.contains(&(std::ptr::from_ref(n) as usize)) => {
+                let mut all = Vec::new();
+                for x in items {
+                    let v = self.expr(x)?;
+                    all.push(self.keep(&v));
+                }
+                let v = self.pack(n, &all);
+                let T::Tuple(id) = v.t else { return Ok(v) };
+                let p = self.alloc(Src::K(8 * v.p.len() as u64));
+                let list = Value::new(T::Fixed(id), &[p]);
+                self.fill(&list, 0, &v);
+                Ok(list)
+            }
             ("list" | "set", items) => {
                 let c = self.cell_at(n, "");
                 let t = if op == "list" { T::List(c) } else { T::Set(c) };
                 let list = self.empty(t, items.len() as u64);
+                let (mut open, mut known) = (false, false);
                 for x in items {
                     if let Ok(("*", [source])) = x.call() {
                         self.each(source, &mut |p, v| p.add(&list, v, span))?;
                     } else {
                         let v = self.expr(x)?;
+                        open |= v.t == T::Any;
+                        known |= self.mask(v.t) == 0 && v.t != T::Any;
+                        if op == "list" && !self.agree(self.of(c), v.t, false, 0) {
+                            self.unlike.insert(std::ptr::from_ref(n) as usize);
+                        }
                         self.add(&list, &v, x.span)?;
                     }
+                }
+                if op == "list" && open && known && self.round < 8 {
+                    // The open types decide whether this is a list at all.
+                    self.changed = true;
+                    return Ok(self.any());
                 }
                 Ok(list)
             }
@@ -520,7 +589,11 @@ impl<'a> Plain<'a> {
             T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => {
                 (Bin::Ne, U64, self.length(v), zero)
             }
-            T::Tuple(_) => (Bin::Ne, I64, Src::K(self.elements(v.t).len() as u64), zero),
+            T::Found(_) => (Bin::Eq, I64, zero, zero),
+            T::Tuple(_) | T::Fixed(_) => {
+                let n = self.elements(v.t).len() as u64;
+                (Bin::Ne, I64, Src::K(n), zero)
+            }
             T::Opt(_) => {
                 let inner = self.inside(v);
                 // Only look behind the tag when it is set.
@@ -813,6 +886,10 @@ impl<'a> Plain<'a> {
                 let (x, y) = (self.list_of(&a, at)?, self.list_of(&b, at)?);
                 self.order(&x, &y, at)?
             }
+            (T::Fixed(_), T::Fixed(_)) => {
+                let (a, b) = (self.peek(&a), self.peek(&b));
+                self.order(&a, &b, at)?
+            }
             (T::Tuple(_), T::Tuple(_)) => {
                 let (ta, tb) = (self.elements(a.t), self.elements(b.t));
                 let d = self.b.reg(I64);
@@ -916,6 +993,10 @@ impl<'a> Plain<'a> {
                 let same = self.b.bin(Bin::Eq, U64, n, m);
                 let both = self.b.bin(Bin::And, Ty::Bool, r, same);
                 (Bin::Ne, Ty::Bool, both, zero)
+            }
+            (Fixed(_), Fixed(_)) => {
+                let (a, b) = (self.peek(a), self.peek(b));
+                self.equal(&a, &b, at)?
             }
             (Tuple(_), Tuple(_)) => {
                 if self.elements(a.t).len() != self.elements(b.t).len() {
@@ -1113,7 +1194,7 @@ impl<'a> Plain<'a> {
     /// Only what cannot change is a key.
     fn hashable(&self, t: T, at: Span) -> Result<()> {
         match t {
-            T::List(_) | T::Set(_) | T::Dict(..) => {
+            T::List(_) | T::Set(_) | T::Dict(..) | T::Fixed(_) => {
                 self.wrong(at, "a key that cannot change, use tuple(...)", t)
             }
             T::Row(c) | T::Opt(c) => self.hashable(self.of(c), at),
@@ -1243,7 +1324,14 @@ impl<'a> Plain<'a> {
     ) -> Result<Value> {
         if op == "%" {
             if let Form::Text(s) = &a.form {
-                return self.percent(s, b, n);
+                return self.percent(s, false, b, n);
+            }
+            if let Ok(("bytes", [text])) = a.call()
+                && let Form::Text(s) = &text.form
+                && s.is_ascii()
+            {
+                let v = self.percent(s, true, b, n)?;
+                return Ok(Value::new(T::Bytes, &v.p));
             }
             if self.constant(b) == Some(1 << 64) {
                 let v = self.wrapped(a)?;
@@ -1541,7 +1629,9 @@ impl<'a> Plain<'a> {
             "//" | "%" => self.floored(op == "%", ty, x, y, at),
             "&" | "|" | "^" => self.b.bin(Bin::parse(op).unwrap(), ty, x, y),
             _ => {
-                self.check(Bin::Ge, ty, y, Src::K(0), "R_SHIFT", at);
+                if !self.library_code() {
+                    self.check(Bin::Ge, ty, y, Src::K(0), "R_SHIFT", at);
+                }
                 let most = Src::K(63);
                 if op == ">>" {
                     let k = self.b.bin(Bin::Min, U64, y, most);
@@ -1961,7 +2051,7 @@ impl<'a> Plain<'a> {
                 let n = self.load_word(U64, v.p[0], Src::K(at));
                 self.natural(n)
             }
-            T::Tuple(_) => Src::K(self.elements(v.t).len() as u64),
+            T::Tuple(_) | T::Fixed(_) => Src::K(self.elements(v.t).len() as u64),
             _ => Src::K(0),
         }
     }
@@ -2075,6 +2165,10 @@ impl<'a> Plain<'a> {
         match v.t {
             T::List(_) => Ok(v),
             T::Row(c) => Ok(Value::new(T::List(c), &v.p)),
+            T::Fixed(_) => {
+                let v = self.peek(&v);
+                self.list_of(&v, at)
+            }
             T::Str | T::Bytes => self.lib("_chars", &[v], at),
             T::Set(_) | T::Dict(..) => self.lib("_live_keys", &[v], at),
             T::Any => {
@@ -2134,6 +2228,9 @@ impl<'a> Plain<'a> {
         self.index_of(&base, i, n)
     }
     pub fn index_of(&mut self, base: &Value, i: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
+        if let T::Found(_) = base.t {
+            return self.found_at(base, i, n);
+        }
         if let T::Tuple(_) = base.t {
             let types = self.elements(base.t);
             let Some(k) = self.constant(i) else {
@@ -2188,6 +2285,13 @@ impl<'a> Plain<'a> {
             T::Row(_) => {
                 let list = self.list_of(c, at)?;
                 self.item(&list, i, at)
+            }
+            T::Found(_) => Err(at.err("E_PLAIN", "the index of a match must be a literal")),
+            T::Fixed(_) => {
+                let (_, t, first) = self.slot(c.t, i.p[0], at)?;
+                let types = self.parts(t);
+                let p = self.fetch(c.p[0], first, types);
+                Ok(Value { t, p })
             }
             T::List(_) => {
                 let n = self.length(c);
@@ -2257,6 +2361,15 @@ impl<'a> Plain<'a> {
                 let e = self.lib("_slot", &[c.clone(), key], at)?.p[0];
                 let values = self.column(&c, 1);
                 self.set_element(&values, e, v, at)
+            }
+            T::Fixed(id) => {
+                let (k, _, _) = self.slot(c.t, i.p[0], at)?;
+                let cell = self.tuples[id as usize][k];
+                self.merge(cell, v.t, "a value", at)?;
+                let v = self.coerce(v, self.of(cell), at);
+                let (_, _, first) = self.slot(c.t, i.p[0], at)?;
+                self.fill(&c, first, &v);
+                Ok(())
             }
             T::Str => self.wrong(at, "a list, a str cannot change", c.t),
             t => self.wrong(at, "a list or dict", t),
@@ -2568,6 +2681,7 @@ impl<'a> Plain<'a> {
                 (T::List(a), T::List(b)) => {
                     self.queue(a) == self.queue(b) && self.array(a) == self.array(b)
                 }
+                (T::List(_), T::Fixed(_)) => true,
                 (a, b) => std::mem::discriminant(&a) == std::mem::discriminant(&b),
             };
             kinds |= self.mask(want);

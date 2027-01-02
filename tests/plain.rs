@@ -99,6 +99,14 @@ fn programs_print_what_cpython_prints() {
             include_str!("plain/maths.larp"),
             include_str!("plain/maths.txt"),
         ),
+        (
+            include_str!("plain/unlike.larp"),
+            include_str!("plain/unlike.txt"),
+        ),
+        (
+            include_str!("plain/patterns.larp"),
+            include_str!("plain/patterns.txt"),
+        ),
     ] {
         prints(src, "", &out.replace('\r', ""));
     }
@@ -166,7 +174,7 @@ fn a_wrong_kind_stops_the_program() {
 fn types_are_checked_before_the_start() {
     rejects("print(1)\nprint('a' + 1)\n", ":2:");
     rejects("print(y)\n", "E_NAME");
-    rejects("print([1, [2]])\n", "E_TYPE");
+    rejects("x = [1]\nx.append([2])\n", "E_TYPE");
     rejects("print([1] in {2})\n", "E_TYPE");
     rejects("s = set()\ns.add((1, [2]))\n", "E_TYPE");
     // The type of the tuple is known late here.
@@ -174,6 +182,11 @@ fn types_are_checked_before_the_start() {
                 while q:\n    name, k = q.pop()\n    if k: q.append((out, 0))\n    else: out.append(name)\n";
     rejects(late, "E_TYPE");
     rejects("print('a'.encode(''))\n", "E_PLAIN");
+    rejects(
+        "import re\nprint(re.findall(r'(?<=a)b', 'ab'))\n",
+        "E_PATTERN",
+    );
+    rejects("import re\nprint(re.sub(r'(a', '', 'ab'))\n", "E_PATTERN");
 }
 
 /// Each of these once took unbounded memory or stack.

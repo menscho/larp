@@ -59,25 +59,68 @@ def _exp2(a, b):
         a, b = _add2(a + a, b + b, s, t)
     return a, b, k
 
+# The fast ways below keep a bound of their error. Where it leaves the
+# rounding open, which is rare, the slow ones decide.
+
+# Adding 1.5 * 2 ** 52 rounds to a whole number, which the low bits then hold.
+
+# e ** (a + b) as a pair from 1 to 2 and the exponent, off by 1e-18 at most.
+def _exp_fast(a, b):
+    t = a * 369.3299304675746 + 6755399441055744.0
+    f = t - 6755399441055744.0
+    n = _signed(_bits(t)) - 4843621399236968448
+    h = a - f * 0.0027076061737716373
+    c = f * 2.906491058516789e-13
+    r = h - c
+    c = ((h - r) - c) - f * 8.18036886433622e-24 + b
+    z = r * r
+    p = r + (c + c * r + z * ((0.5 + r * 0.16666666666666666) + z * (0.041666666666666664 + r * 0.008333333333333333)))
+    i = _table(1) + 16 * (n & 255)
+    h = _float(i)
+    c = _float(i + 8) + h * p
+    r = h + c
+    return r, c - (r - h), n >> 8
+
+# The logarithm of a normal number as a pair, off by 1e-21 at most, and by
+# 1e-19 of itself.
+def _log_fast(x):
+    n = _signed(_bits(x))
+    k = (n >> 52) - 1023
+    m = _real((n & 4503599627370495) | 4607182418800017408)
+    t = _table(0) + 24 * (((n >> 45) & 127) + 1 >> 1)
+    c = _float(t)
+    p = m * c
+    g = _short(m, -4294967296)
+    e = (g * c - p) + (m - g) * c
+    r = p - 1.0
+    z = r * r
+    f = float(k)
+    a = f * 0.6931471804855391 + _float(t + 8)
+    h = a + r
+    b = (a - h) + r
+    g = _short(r, -134217728)
+    u = 0.5 * g * g
+    s = h - u
+    b = b + ((h - s) - u)
+    y = z * z
+    b = b + (((f * 7.440617110012397e-11 + _float(t + 16)) + (e - e * (r - z) - 0.5 * (r - g) * (r + g))) + r * z * (((0.3333333333333333 - r * 0.25) + z * (0.2 - r * 0.16666666666666666)) + y * ((0.14285714285714285 - r * 0.125) + z * 0.1111111111111111)))
+    h = s + b
+    return h, b - (h - s)
+
+# The first digits of a number, whose products are exact.
+def _short(x, mask): return _real(_signed(_bits(x)) & mask)
+
+def _sure(h, q, e): return h + (q - e) == h + (q + e)
+
 def _exp(x):
+    if x < 709.7 and x > -690.0:
+        h, q, k = _exp_fast(x, 0.0)
+        if _sure(h, q, 1e-18): return (h + q) * _two(k)
+    return _exp_slow(x)
+
+def _exp_slow(x):
     if x != x or x > 709.782712893384: return x if x != x else _inf()
     if x < -745.1332191019412: return 0.0
-    k = _trunc(x * 1.4426950408889634 + (0.5 if x > 0.0 else -0.5))
-    f = float(k)
-    h = x - f * 0.6931471804855391
-    c = f * 7.440617109802979e-11
-    r = h - c
-    c = ((h - r) - c) - f * 2.0941744292700725e-21
-    z = r * r
-    y = z * z
-    q = r * z * ((((0.16666666666666666 + r * 0.041666666666666664) + z * (0.008333333333333333 + r * 0.001388888888888889)) + y * ((0.0001984126984126984 + r * 2.48015873015873e-05) + z * (2.7557319223985893e-06 + r * 2.755731922398589e-07))) + y * y * (((2.505210838544172e-08 + r * 2.08767569878681e-09) + z * (1.6059043836821613e-10 + r * 1.1470745597729725e-11)) + y * 7.647163731819816e-13)) + (c + c * r + 0.5 * _lost(r, r, z))
-    # The sum 1 + r + z / 2 + q, whose error is below 5e-18.
-    a = 1.0 + r
-    s = a + 0.5 * z
-    q = ((r - (a - 1.0)) + (0.5 * z - (s - a))) + q
-    a = s + q
-    q = q - (a - s)
-    if k > -1000 and a + (q - 5e-18) == a + (q + 5e-18): return _scaled(a, k)
     a, b, k = _exp2(x, 0.0)
     a, b = _add2(1.0, 0.0, a, b)
     return _scaled(a, k)
@@ -131,32 +174,25 @@ def _log_pair(x):
 def _nan(): return _inf() - _inf()
 
 def _log(x):
+    if x >= 2.2250738585072014e-308 and x <= 1.7976931348623157e308:
+        h, q = _log_fast(x)
+        if _sure(h, q, 1e-21 + _abs(h) * 1e-19): return h
+    return _log_slow(x)
+
+def _log_slow(x):
     if not x > 0.0: return _nan()
     if x > 1.7976931348623157e308: return x
-    m, k = _parts(x)
-    if m > 1.4142135623730951:
-        m = m * 0.5
-        k += 1
-    f = m - 1.0
-    d = 2.0 + f
-    s = f / d
-    p = s * d
-    e = (((f - p) - _lost(s, d, p)) - s * (f - (d - 2.0))) / d
-    z = s * s
-    y = z * z
-    v = y * y
-    n = float(k)
-    h = n * 0.6931471804855391
-    a = h + 2.0 * s
-    q = (2.0 * s - (a - h)) + (n * 7.440617109802979e-11 + (n * 2.0941744292700725e-21 + 2.0 * (e + e * z) + z * s * ((((0.6666666666666666 + z * 0.4) + y * (0.2857142857142857 + z * 0.2222222222222222)) + v * ((0.18181818181818182 + z * 0.15384615384615385) + y * (0.13333333333333333 + z * 0.11764705882352941))) + v * v * ((0.10526315789473684 + z * 0.09523809523809523) + y * 0.08695652173913043))))
-    h = a + q
-    q = q - (h - a)
-    e = h * 8e-18
-    if h + (q - e) == h + (q + e): return h
-    a, b = _log_near(m, 0.0, k)
+    a, b = _log_pair(x)
     return a
 
 def _log_by(x, c, d):
+    if x >= 2.2250738585072014e-308 and x <= 1.7976931348623157e308:
+        a, b = _log_fast(x)
+        a, b = _mul2(a, b, c, d)
+        if _sure(a, b, 2e-21 + _abs(a) * 2e-19): return a
+    return _log_by_slow(x, c, d)
+
+def _log_by_slow(x, c, d):
     if not x > 0.0: return _nan()
     if x > 1.7976931348623157e308: return x
     a, b = _log_pair(x)
@@ -180,10 +216,19 @@ def _log1p(x):
 def _whole(x): return x - x == 0.0 and (x >= 4503599627370496.0 or x <= -4503599627370496.0 or float(_trunc(x)) == x)
 
 def _pow(x, y):
+    if x >= 2.2250738585072014e-308 and x <= 1.7976931348623157e308:
+        s, t = _log_fast(x)
+        s, t = _mul2(s, t, y, 0.0)
+        if s < 690.0 and s > -690.0:
+            r, t, k = _exp_fast(s, t)
+            if _sure(r, t, 1e-18 + _abs(y) * 1e-21 + _abs(s) * 1e-19): return (r + t) * _two(k)
+    return _pow_slow(x, y)
+
+def _pow_slow(x, y):
     if y == 0.0 or x == 1.0: return 1.0
     if x != x or y != y: return x + y
     odd = _whole(y) and y < 9007199254740992.0 and y > -9007199254740992.0 and _trunc(y) & 1 == 1
-    a = x if x > 0.0 else -x
+    a = _abs(x)
     if a == 0.0: r = 0.0 if y > 0.0 else _inf()
     elif y - y != 0.0:
         if a == 1.0: return 1.0
@@ -204,8 +249,19 @@ def _pow(x, y):
     return r
 
 def _cbrt(x):
+    a = _abs(x)
+    if a >= 2.2250738585072014e-308 and a <= 1.7976931348623157e308:
+        s, t = _log_fast(a)
+        s, t = _mul2(s, t, 0.3333333333333333, 1.850371707708594e-17)
+        s, t, k = _exp_fast(s, t)
+        if _sure(s, t, 8e-18):
+            s = (s + t) * _two(k)
+            return s if x > 0.0 else -s
+    return _cbrt_slow(x)
+
+def _cbrt_slow(x):
     if x == 0.0 or x - x != 0.0: return x
-    s, t = _log_pair(x if x > 0.0 else -x)
+    s, t = _log_pair(_abs(x))
     s, t = _mul2(s, t, 0.3333333333333333, 1.850371707708594e-17)
     s, t, k = _exp2(s, t)
     s, t = _add2(1.0, 0.0, s, t)
@@ -213,7 +269,7 @@ def _cbrt(x):
     return s if x > 0.0 else -s
 
 def _sinh(x):
-    a = x if x > 0.0 else -x
+    a = _abs(x)
     if a < 1e-290 or x - x != 0.0: return x
     if a > 711.0: return _inf() if x > 0.0 else -_inf()
     s, t, k = _exp2(a, 0.0)
@@ -231,7 +287,7 @@ def _sinh(x):
     return s * 0.5 if x > 0.0 else s * -0.5
 
 def _cosh(x):
-    a = x if x > 0.0 else -x
+    a = _abs(x)
     if x - x != 0.0: return a
     if a > 711.0: return _inf()
     s, t, k = _exp2(a, 0.0)
@@ -244,7 +300,7 @@ def _cosh(x):
     return s * 0.5
 
 def _tanh(x):
-    a = x if x > 0.0 else -x
+    a = _abs(x)
     if x != x or a < 1e-290: return x
     if a > 22.0: return 1.0 if x > 0.0 else -1.0
     s, t, k = _exp2(a + a, 0.0)
@@ -291,7 +347,7 @@ def _quarter(x):
 # The same for large numbers. The digits of 2 / pi that only add full turns
 # are left out.
 def _far(x):
-    n = _signed(_bits(x if x > 0.0 else -x))
+    n = _signed(_bits(_abs(x)))
     e = (n >> 52) - 1075
     m = (n & 4503599627370495) | 4503599627370496
     two = [10680707, 7228996, 1387004, 2578385, 16069853, 12639074, 9804092, 4427841, 16666979, 11263675, 12935607, 2387514, 4345298, 14681673, 3074569, 13734428, 16653803, 1880361, 10960616, 8533493, 3062596, 8710556, 7349940, 6258241, 3772886, 3769171, 3798172, 8675211, 12450088, 3874808, 9961438, 366607, 15675153, 9132554, 7151469, 3571407, 2607881, 12013382, 4155038, 6285869, 7677882, 13102053, 15825725, 473591, 9065106, 15363067, 6271263, 9264392, 5636912, 4652155, 7056368, 13614112, 10155062]
@@ -328,22 +384,74 @@ def _far(x):
     if x < 0.0: return -a, -b, -q & 3
     return a, b, q & 3
 
+# The sine of x + k * pi / 64 for an x that is not large, as a pair, and a bound
+# of its error. It is that of the next part in 64 of a half turn, from a table,
+# turned by the rest.
+def _wave(x, k):
+    t = x * 20.371832715762604 + 6755399441055744.0
+    n = _signed(_bits(t))
+    f = t - 6755399441055744.0
+    h = x - f * 0.04908738471567631
+    c = f * 4.966642097592455e-10
+    r = h - c
+    t = r - h
+    c = ((h - (r - t)) - (c + t)) - f * 1.9135106236677394e-18
+    h = r + c
+    c = c - (h - r)
+    r = h
+    i = _table(3) + 32 * (n + k & 127)
+    a = _float(i)
+    b = _float(i + 16)
+    z = r * r
+    g = _short(r, -134217728)
+    p = b * g
+    h = a + p
+    w = r * z * ((-0.16666666666666666 + z * 0.008333333333333333) - z * z * 0.0001984126984126984)
+    y = z * ((0.5 - z * 0.041666666666666664) + z * z * (0.001388888888888889 - z * 2.48015873015873e-05)) + r * c
+    q = ((a - h) + p) + ((_float(i + 8) + (_float(i + 24) * (r + w) + b * ((r - g) + c))) + (b * w - a * y))
+    return h, q, _abs(a) * 2e-19 + _abs(h) * 6e-19 + _abs(f) * 4e-33
+
 def _sin(x):
+    if x < 10000000.0 and x > -10000000.0:
+        h, q, e = _wave(x, 0)
+        if _sure(h, q, e): return h + q
+    return _sin_slow(x)
+
+def _sin_slow(x):
+    if _abs(x) < 1e-150: return x
     if x - x != 0.0: return _nan()
-    if x < 1e-150 and x > -1e-150: return x
     a, b, q = _quarter(x)
     a, b = _cos2(a, b) if q & 1 else _sin2(a, b)
     return -a if q & 2 else a
 
 def _cos(x):
+    if x < 10000000.0 and x > -10000000.0:
+        h, q, e = _wave(x, 32)
+        if _sure(h, q, e): return h + q
+    return _cos_slow(x)
+
+def _cos_slow(x):
     if x - x != 0.0: return _nan()
     a, b, q = _quarter(x)
     a, b = _sin2(a, b) if q & 1 else _cos2(a, b)
     return -a if (q + 1) & 2 else a
 
 def _tan(x):
-    if x - x != 0.0: return _nan()
     if x < 1e-150 and x > -1e-150: return x
+    if x < 10000000.0 and x > -10000000.0:
+        s, t, e = _wave(x, 0)
+        c, d, f = _wave(x, 32)
+        s, t = _add2(s, t, 0.0, 0.0)
+        c, d = _add2(c, d, 0.0, 0.0)
+        e = (e + _abs(s) * 1e-30) / s
+        f = f / c
+        s, t = _div2(s, t, c, d)
+        e = _abs(e) + _abs(f)
+        if _sure(s, t, _abs(s) * e): return s
+    return _tan_slow(x)
+
+def _tan_slow(x):
+    if x - x != 0.0: return _nan()
     a, b, q = _quarter(x)
     s, t = _sin2(a, b)
     c, d = _cos2(a, b)
@@ -351,9 +459,58 @@ def _tan(x):
     s, t = _div2(s, t, c, d)
     return s
 
+# The angle of a point with y >= 0 as a pair, off by 1e-18 of itself. It is
+# the angle of the next eighth, from a table, and that between the two.
+def _angle_fast(y, v, x, u):
+    w = _abs(x)
+    if x < 0.0: u = -u
+    low = y > w
+    if low: y, v, w, u = w, u, y, v
+    n = _trunc(y / w * 8.0 + 0.5)
+    g = float(n) * 0.125
+    p = _short(w, -256)
+    a = y - g * p
+    b = v - g * ((w - p) + u)
+    p = _short(y, -256)
+    q = g * p
+    d = w + q
+    f = ((w - d) + q) + (g * ((y - p) + v) + u)
+    q = 1.0 / d
+    t = _short(a * q, -536870912)
+    p = _short(d, -16777216)
+    e = (((a - t * p) - t * (d - p)) + (b - t * f)) * q
+    q = t + e
+    z = q * q
+    e = e + q * z * ((-0.3333333333333333 + z * 0.2) + z * z * ((-0.14285714285714285 + z * 0.1111111111111111) + z * z * ((-0.09090909090909091 + z * 0.07692307692307693) - z * z * 0.06666666666666667)))
+    i = _table(2) + 16 * n
+    a = _float(i)
+    e = e + _float(i + 8)
+    if low != (x < 0.0):
+        a = -a
+        e = -e
+        t = -t
+    c = 0.0
+    if low:
+        c = 1.5707963267948966
+        e = e + 6.123233995736766e-17
+    elif x < 0.0:
+        c = 3.141592653589793
+        e = e + 1.2246467991473532e-16
+    p = c + a
+    e = e + ((c - p) + a if c != 0.0 else 0.0)
+    h = p + t
+    e = e + ((p - h) + t if p != 0.0 else 0.0)
+    r = h + e
+    return r, e - (r - h)
+
 # The angle of a point with y >= 0 whose larger part is from 1 to 2.
 def _angle(y, v, x, u):
-    w = x if x > 0.0 else -x
+    a, b = _angle_fast(y, v, x, u)
+    if _sure(a, b, a * 1e-18): return a, b
+    return _angle_slow(y, v, x, u)
+
+def _angle_slow(y, v, x, u):
+    w = _abs(x)
     low = y > w
     t = w / y if low else y / w
     z = t * t
@@ -387,6 +544,7 @@ def _atan2(y, x):
         if w - w == 0.0: r = 1.5707963267948966
         else: r = 2.356194490192345 if left else 0.7853981633974483
     elif w == 0.0: r = 1.5707963267948966
+    elif y > 1e-140 and y < 1e140 and w > 1e-140 and w < 1e140: r, t = _angle(y, 0.0, -w if left else w, 0.0)
     else:
         m, k = _parts(y if y > w else w)
         if not left and y < w:
@@ -412,7 +570,7 @@ def _other(x):
     return s, e - (s - r)
 
 def _asin(x):
-    a = x if x > 0.0 else -x
+    a = _abs(x)
     if not a <= 1.0: return _nan()
     if a < 1e-150: return x
     u, v = _other(a)
@@ -422,7 +580,7 @@ def _asin(x):
 def _acos(x):
     if not (x <= 1.0 and x >= -1.0): return _nan()
     if x == 1.0: return 0.0
-    u, v = _other(x if x > 0.0 else -x)
+    u, v = _other(_abs(x))
     a, b = _angle(u, v, x, 0.0)
     return a
 
@@ -448,8 +606,8 @@ def _hypot(x, y):
 def _fmod(x, y):
     if x - x != 0.0 or y != y or y == 0.0: return _nan()
     if x == 0.0: return x
-    a = x if x > 0.0 else -x
-    b = y if y > 0.0 else -y
+    a = _abs(x)
+    b = _abs(y)
     if a >= b and b > 0.0:
         m, k = _parts(a)
         n, j = _parts(b)
@@ -467,8 +625,8 @@ def _fmod(x, y):
 def _remainder(x, y):
     if x - x != 0.0 or y != y or y == 0.0: return _nan()
     if y - y != 0.0: return x
-    a = x if x > 0.0 else -x
-    b = y if y > 0.0 else -y
+    a = _abs(x)
+    b = _abs(y)
     m = _fmod(a, b)
     c = b - m
     if m > c: m = -c
@@ -518,12 +676,12 @@ def _modf(x):
 
 def _frexp(x):
     if x == 0.0 or x - x != 0.0: return x, 0
-    m, k = _parts(x if x > 0.0 else -x)
+    m, k = _parts(_abs(x))
     return 0.5 * (m if x > 0.0 else -m), k + 1
 
 def _ldexp(x, k):
     if x == 0.0 or x - x != 0.0: return x
-    m, e = _parts(x if x > 0.0 else -x)
+    m, e = _parts(_abs(x))
     if x < 0.0: m = -m
     k = max(min(k, 5000), -5000) + e
     if k > 1023: return m * _inf()
@@ -531,7 +689,7 @@ def _ldexp(x, k):
 
 def _ulp(x):
     if x - x != 0.0: return x if x > 0.0 or x != x else -x
-    m, k = _parts(x if x > 0.0 else -x) if x != 0.0 else (1.0, -1074)
+    m, k = _parts(_abs(x)) if x != 0.0 else (1.0, -1074)
     return _scaled(1.0, max(k - 52, -1074))
 
 def _isclose(a, b, rel, most):

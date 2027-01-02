@@ -116,9 +116,12 @@ impl<'a> Plain<'a> {
                 let inner = self.inside(v);
                 self.either_text(v.p[0], &inner, true, at)
             }
-            T::Tuple(_) => {
+            T::Tuple(_) | T::Fixed(_) => {
+                let list = matches!(v.t, T::Fixed(_));
+                let v = &self.peek(v);
                 let types = self.elements(v.t);
-                let (mut pieces, mut i) = (vec![Piece::Text(b"(".to_vec())], 0);
+                let start: &[u8] = if list { b"[" } else { b"(" };
+                let (mut pieces, mut i) = (vec![Piece::Text(start.to_vec())], 0);
                 for (k, t) in types.iter().enumerate() {
                     if k > 0 {
                         pieces.push(Piece::Text(b", ".to_vec()));
@@ -128,11 +131,16 @@ impl<'a> Plain<'a> {
                     i += n;
                     pieces.push(Piece::Value(x));
                 }
-                let end: &[u8] = if types.len() == 1 { b",)" } else { b")" };
+                let end: &[u8] = match types.len() {
+                    _ if list => b"]",
+                    1 => b",)",
+                    _ => b")",
+                };
                 pieces.push(Piece::Text(end.to_vec()));
                 self.glue(pieces, at)
             }
             T::Mix(_) => self.cases(v, Some(T::Str), "", at, &mut |p, x| p.repr(x, at)),
+            T::Found(_) => Err(at.err("E_PLAIN", "print a group of the match")),
             _ => self.text(v, at),
         }
     }
@@ -420,7 +428,13 @@ impl<'a> Plain<'a> {
     }
 
     /// The old `text % values`.
-    pub fn percent(&mut self, s: &str, b: &'a Node<'a>, n: &'a Node<'a>) -> Result<Value> {
+    pub fn percent(
+        &mut self,
+        s: &str,
+        raw: bool,
+        b: &'a Node<'a>,
+        n: &'a Node<'a>,
+    ) -> Result<Value> {
         let at = n.span;
         let mut values = Vec::new();
         if let Ok(("tuple", items)) = b.call() {
@@ -474,6 +488,10 @@ impl<'a> Plain<'a> {
                 v = self.unwrap(&v, at);
             }
             match kind {
+                "s" | "b" if raw => {
+                    let view = self.view(&v, at)?;
+                    v = Value::new(T::Str, &view.p);
+                }
                 "s" => v = self.text(&v, at)?,
                 "r" => v = self.repr(&v, at)?,
                 "d" if self.mask(v.t) & mix::FLOAT != 0 => {
@@ -488,7 +506,11 @@ impl<'a> Plain<'a> {
             } else {
                 align
             };
-            let kind = if matches!(kind, "r" | "s") { "s" } else { kind };
+            let kind = if matches!(kind, "r" | "s" | "b") {
+                "s"
+            } else {
+                kind
+            };
             let spec = self.spec_of(&format!("{align}{flags}{kind}"), &dynamic, n)?;
             out.push(Piece::Text(std::mem::take(&mut text).into_bytes()));
             out.push(Piece::Value(self.format(&v, &spec, at)?));

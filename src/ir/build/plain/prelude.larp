@@ -1762,3 +1762,212 @@ def _exact_sum(xs):
         x = high + y
         if x - high == y: return x
     return high
+
+# The machine for regular expressions, whose codes regex.rs writes. It walks
+# over the n bytes at s from i and answers the end of a match or -1. Its stack
+# holds what to try next: a position in the code, one in the text, and -1, or
+# the slot of a position to restore when that is below -1, or the least end of
+# a run, which gives back one character at a time.
+def _re_run(p, pc, s, n, i, full, bar, caps, st):
+    base = len(st)
+    start = i
+    table = _byte(p + 35) + _byte(p + 36) * 256
+    if table > 0: table += p
+    while True:
+        op = _byte(p + pc)
+        good = True
+        if op == 10:
+            if i < n and _byte(s + i) == _byte(p + pc + 1):
+                i += 1
+                pc += 2
+            else: good = False
+        elif op == 2:
+            least = _byte(p + pc + 2) + _byte(p + pc + 3) * 256
+            most = _byte(p + pc + 4) + _byte(p + pc + 5) * 256
+            wide = _byte(p + pc + 6)
+            set = p + pc + 7
+            if most == 65535: most = n
+            j = i
+            low = i
+            k = 0
+            while k < most and j < n:
+                c = _byte(s + j)
+                if (_byte(set + (c >> 3)) >> (c & 7)) & 1 == 0: break
+                if wide and c >= 192:
+                    if wide > 1 and _re_letter(table, s + j) != (wide == 2): break
+                    j += 1
+                    while j < n and _byte(s + j) & 192 == 128: j += 1
+                else: j += 1
+                k += 1
+                if k == least: low = j
+            if k < least: good = False
+            else:
+                pc += 39
+                if j > low and _byte(set - 6) == 0:
+                    st.append(pc)
+                    st.append(j)
+                    st.append(low * 2 + (1 if wide else 0))
+                i = j
+        elif op == 1:
+            good = False
+            if i < n:
+                c = _byte(s + i)
+                if (_byte(p + pc + 2 + (c >> 3)) >> (c & 7)) & 1:
+                    wide = _byte(p + pc + 1)
+                    good = not (wide > 1 and c >= 192) or _re_letter(table, s + i) == (wide == 2)
+                    i += 1
+                    if wide and c >= 192:
+                        while i < n and _byte(s + i) & 192 == 128: i += 1
+                    pc += 34
+        elif op == 3:
+            to = _byte(p + pc + 2) + _byte(p + pc + 3) * 256
+            here = pc + 4
+            if _byte(p + pc + 1) == 0:
+                here = to
+                to = pc + 4
+            st.append(to)
+            st.append(i)
+            st.append(-1)
+            pc = here
+        elif op == 4: pc = _byte(p + pc + 1) + _byte(p + pc + 2) * 256
+        elif op == 5 or op == 8:
+            k = _byte(p + pc + 1)
+            if op == 8: k = len(caps) - 1 - k
+            st.append(0)
+            st.append(caps[k])
+            st.append(-2 - k)
+            caps[k] = i
+            pc += 2
+        elif op == 11:
+            if _re_edge(_byte(p + pc + 1), s, n, i, table): pc += 2
+            else: good = False
+        elif op == 9:
+            if caps[len(caps) - 1 - _byte(p + pc + 1)] == i: pc = _byte(p + pc + 2) + _byte(p + pc + 3) * 256
+            else: pc += 4
+        elif op == 6:
+            found = _re_run(p, pc + 4, s, n, i, False, -1, caps, st) >= 0
+            if found == (_byte(p + pc + 1) == 1): pc = _byte(p + pc + 2) + _byte(p + pc + 3) * 256
+            else: good = False
+        elif op == 7:
+            k = _byte(p + pc + 1)
+            size = caps[k + 1] - caps[k]
+            if caps[k + 1] < 0 or size < 0 or size > n - i or not _same(s + i, s + caps[k], size): good = False
+            else:
+                i += size
+                pc += 2
+        elif full and i != n or i == start and start == bar: good = False
+        else:
+            _setlen(st, base)
+            return i
+        while not good:
+            k = len(st) - 3
+            if k < base: return -1
+            pc = st[k]
+            i = st[k + 1]
+            low = st[k + 2]
+            good = True
+            if low < -1:
+                caps[-2 - low] = i
+                good = False
+            elif low >= 0:
+                i -= 1
+                if low & 1:
+                    while _byte(s + i) & 192 == 128: i -= 1
+                if i > low >> 1:
+                    st[k + 1] = i
+                    k += 3
+            _setlen(st, k)
+
+# Whether the longer character at s is a letter or a digit.
+def _re_letter(table, s):
+    c = _byte(s)
+    if c < 224: c = (c & 31) << 6 | _byte(s + 1) & 63
+    elif c < 240: c = (c & 15) << 12 | (_byte(s + 1) & 63) << 6 | _byte(s + 2) & 63
+    else: c = (c & 7) << 18 | (_byte(s + 1) & 63) << 12 | (_byte(s + 2) & 63) << 6 | _byte(s + 3) & 63
+    low = 0
+    high = _word(table)
+    while low < high:
+        k = (low + high) >> 1
+        pair = _word(table + 8 + 8 * k)
+        if c > pair >> 32: low = k + 1
+        elif c < pair & 4294967295: high = k
+        else: return True
+    return False
+
+def _re_word(s, n, i, table):
+    if i < 0 or i >= n: return False
+    c = _byte(s + i)
+    if c > 127 and table > 0:
+        while i > 0 and _byte(s + i) & 192 == 128: i -= 1
+        return _re_letter(table, s + i)
+    return c >= 48 and c <= 57 or c >= 65 and c <= 90 or c == 95 or c >= 97 and c <= 122
+
+def _re_edge(k, s, n, i, table):
+    if k == 0: return i == 0
+    if k == 1: return i == 0 or _byte(s + i - 1) == 10
+    if k == 2: return i == n or i == n - 1 and _byte(s + i) == 10
+    if k == 3: return i == n or _byte(s + i) == 10
+    if k == 4: return i == n
+    return (_re_word(s, n, i - 1, table) != _re_word(s, n, i, table)) == (k == 5)
+
+# The positions of a match from i on, or an empty list. `how` is 0 for a match
+# anywhere, 1 for one at i, and 2 for one that also reaches the end. A match
+# that is empty and lies at `bar` does not count.
+def _re_find(p, t, i, how, bar):
+    s = _ptr(t)
+    n = len(t)
+    slots = _byte(p)
+    caps = [-1]
+    _reserve(caps, slots)
+    _setlen(caps, 0)
+    st = [-1]
+    _setlen(st, 0)
+    while i <= n:
+        if how == 0 and _byte(p + 1) == 0:
+            while i < n:
+                c = _byte(s + i)
+                if (_byte(p + 3 + (c >> 3)) >> (c & 7)) & 1: break
+                i += 1
+            if i == n: break
+        _setlen(caps, 0)
+        for k in range(slots): caps.append(-1)
+        end = _re_run(p, 37, s, n, i, how == 2, bar, caps, st)
+        if end >= 0:
+            caps[0] = i
+            caps[1] = end
+            return caps
+        if how > 0: break
+        i += 1
+        while i < n and _byte(p + 2) and _byte(s + i) & 192 == 128: i += 1
+    _setlen(caps, 0)
+    return caps
+
+# The text of a group, or nothing.
+def _re_part(t, caps, k):
+    if caps[k] < 0 or caps[k + 1] < 0: return t[0:0]
+    return t[caps[k]:caps[k + 1]]
+
+def _crc32(t, c):
+    table = []
+    for i in range(256):
+        k = i
+        for j in range(8): k = (k >> 1) ^ (3988292384 if k & 1 else 0)
+        table.append(k)
+    c = (c & 4294967295) ^ 4294967295
+    for i in range(len(t)): c = table[(c ^ _at(t, i)) & 255] ^ (c >> 8)
+    return c ^ 4294967295
+
+def _adler32(t, v):
+    a = v & 65535
+    b = (v >> 16) & 65535
+    i = 0
+    n = len(t)
+    while i < n:
+        end = min(n, i + 5000)
+        while i < end:
+            a += _at(t, i)
+            b += a
+            i += 1
+        a = a % 65521
+        b = b % 65521
+    return b * 65536 + a

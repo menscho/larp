@@ -1,0 +1,49 @@
+import sys
+
+# A list literal whose values have no common type.
+regions = {}
+for name, product, amount in [("n", "a", 3), ("s", "b", 4), ("n", "c", 5), ("n", "a", 6)]:
+    if name not in regions:
+        regions[name] = [set(), 0]
+    regions[name][0].add(product)
+    regions[name][1] += amount
+for name in sorted(regions):
+    products, total = regions[name]
+    print(name, len(products), total, len(regions[name]))
+
+def find(all, key):
+    entry = all.get(key)
+    if entry is None:
+        entry = [[], 0.5, "x", None]
+        all[key] = entry
+    return entry
+
+every = {}
+for i in range(5):
+    e = find(every, i % 2)
+    e[0].append(i)
+    e[1] *= 2
+    e[2] += str(i)
+    e[-1] = i if i > 2 else None
+print(every[0], every[1], every[0] == every[1], every[0] == [[0, 2, 4], 4.0, "x024", 4])
+
+a = [1, [2, 3]]
+b = a
+c = a.copy()
+b[0] = 7
+b[1].append(4)
+c[0] = 9
+print(a, b, c, a == b, isinstance(a, list), bool(a), type(a) is list)
+rows = [[{i: str(i)}, -i, [i] * i] for i in range(3)]
+rows.sort(key=lambda r: r[1])
+print(rows, max(rows, key=lambda r: len(r[2])))
+print([n for d, n, xs in rows if xs], sorted([[2, "b", [1]], [2, "a", [5]], [1, "z", [0]]]))
+x, (y, z) = [1, ("p", [2])]
+print(x, y, z)
+head = [0, "total", [1.5]]
+head[0], head[1] = 5, head[1].upper()
+print(f"{head[0]} {head[1]} {head[2][0]} {head}")
+try:
+    regions["q"][0].add("z")
+except KeyError:
+    print("no q")

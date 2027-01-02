@@ -8,7 +8,7 @@ Larp is a small native language for AI agents. The compiler is one Rust binary f
 | --- | --- |
 | `src/start.rs`, `src/main.rs` | Entry point of larp.exe, library root with the commands |
 | `src/syntax.rs` | Reader, spans, parenthesis hints |
-| `src/plain.rs`, `src/ir/build/plain.rs`, `src/ir/build/plain/*` | The plain form: reader, inference and IR in one, library in `prelude.larp` |
+| `src/plain.rs`, `src/ir/build/plain.rs`, `src/ir/build/plain/*` | The plain form: reader, inference and IR in one, library in `prelude.larp` and `maths.larp` with `tables.rs`, `re` in `regex.rs`, `itertools` in `iters.rs` |
 | `src/types.rs`, `src/records.rs`, `src/program.rs` | Signatures, records, effects, reachability, limits |
 | `src/check.rs`, `src/check/*` | The type checker: types, effects, limits |
 | `src/ir.rs` | The register program: `Op`, `Host`, `Module`, and the arithmetic in `bin`, `un`, `cast` |

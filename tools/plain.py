@@ -28,7 +28,7 @@ TYPES = SCALARS + ["list[int]", "list[str]", "list[list[int]]", "dict[str, int]"
                    "dict[num, str]", "dict[any, num]", "dict[str, any]", "tuple[num, any]",
                    "bytes", "bytearray"]
 # Values whose kind is only known at run time.
-MIXED = """import math, operator
+MIXED = """import math, operator, re, zlib
 from itertools import *
 NUM = [0, 1, 2.0, 0.5, -3, -2.25, 7, 1e3, 1.0, 2]
 ANY = [0, "a", 1.0, True, "ab", 2.5, -3, "", 1, False, "12", 2.0]
@@ -138,6 +138,8 @@ class Gen:
             lambda: f"sum({self.comp('int')})",
             lambda: f"{e('list[int]')}[{self.small()}]",
             lambda: f"{e('tuple[int, str]')}[0]",
+            lambda: f"[{e('list[int]')}, {e('int')}, {e('str')}][{self.pick(1, -2)}]",
+            lambda: f"len([{e('dict[str, int]')}, {e('int')}][0])",
             lambda: f"{e('dict[str, int]')}.get({e('str')}, {self.small()})",
             lambda: f"{e('dict[str, int]')}[{e('str')}]",
             lambda: f"{e('str')}.{self.pick('find', 'rfind', 'count')}({e('str')})",
@@ -203,8 +205,12 @@ class Gen:
             if (v := self.name()) else "",
             lambda: f"{e('any')}.{self.pick('upper', 'strip')}()",
             lambda: f"({e('str')} + {e('str')})",
+            lambda: self.match(e), lambda: self.match(e),
+            lambda: f"re.sub({self.regex()[0]}, {self.literal('str')}, {e('str')}{self.pick('', ', count=1')})",
+            lambda: f"re.sub({self.regex()[0]}, lambda {v}: '<' + {v}.group() + '>', {e('str')})" if (v := self.name()) else "",
             lambda: f"({e('str')} * {r.randint(-1, 3)})",
             lambda: f"str({e(any_)})", lambda: f"repr({e(any_)})",
+            lambda: f"str([{e('list[int]')}, {e('num')}, {e('tuple[int, str]')}])",
             lambda: f"{e('str')}[{self.bound()}:{self.bound()}]",
             lambda: f"{e('str')}[::{self.pick(-1, 2, -2)}]",
             lambda: f"{e('str')}[{self.bound()}:{self.bound()}:{self.pick(-1, 2, -2, 3)}]",
@@ -239,6 +245,38 @@ class Gen:
             parts.append("{" + text + spec + "}" + self.pick("", "-", "{{", "}}"))
         return "f\"" + "".join(parts) + "\""
 
+    def pattern(self, d=0):
+        """A regular expression, mostly over the letters of WORDS."""
+        r = self.r
+        if d > 3 or r.random() < 0.35:
+            return self.pick("a", "b", "c", ".", r"\w", r"\d", r"\s", r"\W", "[ab]", "[^a]", "[a-c1-3]", " ", ",", "é", r"\b", "^", "$", r"[^\s,]")
+        p = lambda: self.pattern(d + 1)
+        x = self.pick(
+            lambda: p() + p(), lambda: p() + p(), lambda: f"(?:{p()}|{p()})", lambda: f"({p()})", lambda: f"(?:{p()})",
+            lambda: f"(?:{p()}{p()}){self.pick('*', '+', '?', '{1,2}', '{2}', '*?', '+?', '??')}",
+            lambda: f"{self.pick('a', 'b', '.', '[ab]', '[^b]', r'[0-9]', r'[^ ,]', 'é')}{self.pick('*', '+', '?', '{1,2}', '{2,}', '*?', '+?', '??')}{p()}",
+            lambda: f"(?{self.pick('=', '!')}{p()})".replace("((?", "(?:(?") if d == 0 else p(), lambda: f"{p()}|{p()}" if d == 0 else p())
+        return x()
+
+    def regex(self, groups=False):
+        """A pattern that CPython takes, as a literal."""
+        while True:
+            text = self.pattern()
+            try:
+                found = re.compile(text)
+            except re.error:
+                continue
+            if groups or not found.groups:
+                return "r" + repr(text).replace("\\\\", "\\"), found
+
+    def match(self, e):
+        text, found = self.regex(True)
+        how = self.pick("match", "search", "fullmatch", "search")
+        k = self.r.randint(0, found.groups)
+        v = self.name()
+        value = self.pick(f"{v}.group({k})", f"{v}.groups()", f"{v}.span({k})", f"{v}[{k}]", f"{v}.end()")
+        return f"str([{value} if {v} else None for {v} in [re.{how}({text}, {e('str')})]][0])"
+
     def bound(self):
         return self.pick("", "0", "1", "2", "-1", "-2", "5", "-9")
 
@@ -263,6 +301,7 @@ class Gen:
             lambda: f"{self.pick('any', 'all')}({self.comp('bool')})",
             lambda: f"({e('set[int]')} {self.pick('<=', '==', '<', '>=')} {e('set[int]')})",
             lambda: f"({e('dict[str, int]')} == {e('dict[str, int]')})",
+            lambda: f"([{e('int')}, {e('list[str]')}] {self.pick('==', '!=', '<', '>=')} [{e('int')}, {e('list[str]')}])",
             lambda: f"bool({e(self.pick(*TYPES))})",
             lambda: f"({e('bytearray')} {self.pick('==', '!=', '<', '>=')} {e(self.pick('bytes', 'bytearray'))})",
             lambda: f"({self.pick(self.literal('bytes'), '97', '0')} in {e('bytearray')})",
@@ -355,6 +394,7 @@ class Gen:
                         lambda: f"[{v} for {v} in {e('list[int]')} if {v} > {self.small()}]"]
         if ty == "list[str]":
             options += [lambda: f"{e('str')}.split({self.pick('', repr(','), repr('b'), repr(' ') + ', 1')})", lambda: f"list({e('str')})",
+                        lambda: f"re.findall({self.regex()[0]}, {e('str')})", lambda: f"re.split({self.regex()[0]}, {e('str')})",
                         lambda: f"list({e('dict[str, int]')})", lambda: f"list(map(str, {e('list[int]')}))",
                         lambda: f"sorted({e(ty)}, key=len)", lambda: f"{e('str')}.splitlines()",
                         lambda: f"sorted({e('set[str]')})"]

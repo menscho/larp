@@ -1,0 +1,34 @@
+import re
+import zlib
+
+NUMBER = re.compile(r"[+-]?[0-9]+")
+SPAN = re.compile(r"(?:([0-9]{1,9})h)?(?:([0-9]{1,9})m)?(?:([0-9]{1,9})s)?")
+DATE = re.compile(r"(?P<year>\d{4})-(?P<month>\d\d)-(?P<day>\d\d)")
+
+def seconds(text):
+    m = SPAN.fullmatch(text)
+    if m is None or all(g is None for g in m.groups()):
+        return -1
+    h, mi, s = (int(g) if g is not None else 0 for g in m.groups())
+    return h * 3600 + mi * 60 + s
+
+print([t for t in ["12", "-7", "+", "1x", "", "+05"] if NUMBER.fullmatch(t)])
+print([seconds(t) for t in ["1h2m3s", "5m", "", "3s1h", "10h7s"]])
+m = DATE.search("due 2027-01-02, or 2028-12-31")
+if m:
+    print(m.group(), m.group(1), m["month"], m.group("day"), m.groups(), m.start(), m.end(2), m.span("day"), m.groupdict())
+print(DATE.findall("2027-01-02 2028-12-31"), [d.group("year") for d in DATE.finditer("2027-01-02 2028-12-31")])
+print(DATE.sub(r"\3.\g<month>.\1", "on 2027-01-02!"), re.sub(r"\s+", " ", "a  b \n c"), re.sub("a*", "-", "baac"))
+print(re.sub(r"\d+", lambda m: str(int(m.group()) * 2), "3 apples, 12 pears"), re.sub("x", "y", "xxx", count=2))
+print(re.split(r"[,;]\s*", "a, b;c,,d"), re.split(r"\W+", "one two-three", maxsplit=1), re.split("x*", "axbc"))
+print(re.findall(r"a|b|", "abc"), re.findall(r"(a)(b)?", "abaa"), re.findall(rb"[^ \t]+", b"ab  c"))
+print(re.match(r"(a+)+$", "aaaa").group(1), re.match(r"(a*)*", "b").group(1) == "", re.search(r"(\w)\1", "hello").group())
+print(re.findall(r"^\w+$", "one\ntwo words\nthree", re.M), re.findall(r"HE.?", "hey he\n", re.IGNORECASE | re.DOTALL))
+print(re.findall(r"\bfoo\b(?! bar)", "foo bar foo, foobar foo"), re.search(r"<(.+?)>", "<a><b>").group(1), re.search("é+.", "caféé→x").group())
+print(re.match("a", "b") is None, bool(re.match("", "b")), re.search(r"q(u)?", "q").group(1))
+print(zlib.crc32(b"hello"), zlib.adler32(b"hello"), zlib.crc32(b"lo", zlib.crc32(b"hel")), f"{zlib.adler32(b'x' * 9000):08x}")
+print(b"%s: %d products, %05d%%" % (b"n\xc3", 3, 42))
+
+# Letters above ASCII, and empty matches never inside a character.
+print(re.findall(r"\w+", "é1 über, 日本語"), re.findall(r"\W", "aé-Я√"), re.sub(r"\b", "|", "çà va"))
+print(re.sub("", "-", "aé日"), re.split(r"x*", "aéxb"), re.findall(r"(?!a)", "éa"))

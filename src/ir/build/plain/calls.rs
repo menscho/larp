@@ -7,11 +7,14 @@ const MODULES: &[&str] = &[
     "collections",
     "heapq",
     "functools",
+    "binascii",
     "bisect",
     "itertools",
     "operator",
+    "re",
     "typing",
     "string",
+    "zlib",
 ];
 
 /// What a bare name means, with its module. An import of these may be missing.
@@ -71,6 +74,11 @@ fn in_maths(all: &[&'static str], name: &str) -> Option<&'static str> {
     let name = name.strip_prefix("math.")?;
     all.iter().copied().find(|s| s[1..] == *name)
 }
+/// The number of a pattern and its method, as in re:3.match.
+fn pattern_path(name: &str) -> Option<(usize, &str)> {
+    let (i, name) = name.strip_prefix("re:")?.split_once('.')?;
+    Some((i.parse().ok()?, name))
+}
 fn operator(name: &str) -> Option<&'static str> {
     Some(match name.strip_prefix("operator.")? {
         "add" | "concat" | "iadd" => "+",
@@ -117,8 +125,10 @@ impl<'a> Plain<'a> {
     pub fn path(&self, n: &Node<'a>) -> Option<String> {
         if let Ok((".", [m, name])) = n.call() {
             let m = self.path(m)?;
-            let module =
-                MODULES.contains(&m.as_str()) || m.starts_with("sys.std") || m == "itertools.chain";
+            let module = MODULES.contains(&m.as_str())
+                || m.starts_with("sys.std")
+                || m == "itertools.chain"
+                || m.starts_with("re:");
             return module.then(|| format!("{m}.{}", name.atom().unwrap_or("")));
         }
         let s = n.atom().ok()?;
@@ -140,7 +150,27 @@ impl<'a> Plain<'a> {
     }
     /// Remember a name for a function or stream, which are not values.
     pub fn rename(&mut self, target: &'a Node<'a>, value: &'a Node<'a>) -> bool {
-        let (Ok(name), Some(full)) = (target.atom(), self.path(value)) else {
+        let Ok(name) = target.atom() else {
+            return false;
+        };
+        match self.compiled(value) {
+            Err(e) => {
+                self.errors.push(e);
+                return true;
+            }
+            Ok(Some(i)) => {
+                let owner = self.owner(name).unwrap_or(self.me);
+                let full = format!("re:{i}");
+                let old = self.aliases.insert((owner, name), full.clone());
+                if old.is_some_and(|s| s != full) {
+                    let text = "a name can only stand for one pattern";
+                    self.errors.push(value.span.err("E_PLAIN", text));
+                }
+                return true;
+            }
+            Ok(None) => {}
+        }
+        let Some(full) = self.path(value) else {
             return false;
         };
         let value = matches!(
@@ -540,6 +570,9 @@ impl<'a> Plain<'a> {
             return self.call_values(i, given, f.span);
         }
         if let Some(name) = self.path(f) {
+            if let (Some((i, name)), [v]) = (pattern_path(&name), args) {
+                return self.re_match(i, name, v, f);
+            }
             return match args {
                 [v] => self.convert(&name, v, f),
                 [a, b] if name == "max" || name == "min" => self.better(&name, a, b, f),
@@ -845,6 +878,7 @@ impl<'a> Plain<'a> {
     }
     /// A tuple whose length is not known now.
     fn row(&mut self, v: &Value, at: Span) -> Result<Value> {
+        let v = &self.peek(v);
         if let T::Tuple(_) | T::Row(_) | T::Any = v.t {
             return Ok(v.clone());
         }
@@ -1028,7 +1062,20 @@ impl<'a> Plain<'a> {
                 return Err(f.span.err("E_NAME", format!("unknown function '{name}'")));
             }
         }
+        if let Ok((".", [m, name])) = f.call()
+            && let Some(i) = self.compiled(m)?
+        {
+            let args: Vec<_> = args.iter().collect();
+            return self.re_method(i, name.atom()?, &args, n);
+        }
         if let Some(name) = self.path(f) {
+            if let Some((i, name)) = pattern_path(&name) {
+                let args: Vec<_> = args.iter().collect();
+                return self.re_method(i, name, &args, n);
+            }
+            if let Some(name) = name.strip_prefix("re.") {
+                return self.re_call(name, args, n);
+            }
             return self.call_builtin(&name, f, args, n);
         }
         if let Ok((".", [m, name])) = f.call() {
@@ -1393,6 +1440,22 @@ impl<'a> Plain<'a> {
                 self.check(Bin::Eq, U64, x, y, "R_VALUE", span);
                 self.lib("_dist", &[a, b], span)
             }
+            ("zlib.crc32" | "zlib.adler32" | "binascii.crc32", [x, start @ ..])
+                if start.len() < 2 =>
+            {
+                let v = self.load_at(x)?;
+                let v = self.view(&v, x.span)?;
+                let v = self.keep(&v);
+                let (f, first) = match name {
+                    "zlib.adler32" => ("_adler32", 1),
+                    _ => ("_crc32", 0),
+                };
+                let start = match start {
+                    [s] => self.whole(s)?,
+                    _ => Self::int(first),
+                };
+                self.lib(f, &[v, start], span)
+            }
             ("math.ldexp", [x, k]) => {
                 let x = self.float_at(x)?;
                 let k = self.whole(k)?;
@@ -1566,6 +1629,9 @@ impl<'a> Plain<'a> {
     pub fn real(&mut self, f: &'a str, args: &[Value], at: Span) -> Result<Value> {
         let args: Vec<_> = args.iter().map(|v| self.coerce(v, T::Float, at)).collect();
         let r = self.lib(f, &args, at)?;
+        if !matches!(r.t, T::Float | T::Any) {
+            return self.wrong(at, "a float from the library", r.t);
+        }
         let all = args
             .iter()
             .fold(Src::K(0), |a, v| self.b.bin(Bin::Add, F64, a, v.p[0]));
@@ -1922,6 +1988,14 @@ impl<'a> Plain<'a> {
                 return Ok(v);
             }
             T::Str | T::Bytes => self.text_method(&v, name, &all, &named, n)?,
+            T::Found(_) if named.is_empty() => self.found_method(&v, name, &all, n)?,
+            T::Fixed(_) if name == "copy" && all.is_empty() => {
+                let all = self.peek(&v);
+                let p = self.alloc(Src::K(8 * all.p.len() as u64));
+                let list = Value::new(v.t, &[p]);
+                self.fill(&list, 0, &all);
+                Some(list)
+            }
             T::List(c) => {
                 let bytes = match self.array(c) {
                     true => self.array_method(&v, name, &all)?,
@@ -2621,7 +2695,15 @@ impl<'a> Plain<'a> {
                 self.b.host(Host::Copy, &[a(0), a(1), a(2)], []);
                 Ok(Value::none())
             }
+            "_float" => Ok(Value::new(T::Float, &[self.b.load(F64, a(0), Src::K(0))])),
+            "_abs" => {
+                let (d, a) = (self.b.reg(F64), a(0));
+                let (op, ty) = (Un::Abs, F64);
+                self.b.ops.push(Op::Un { op, ty, d, a });
+                Ok(Value::new(T::Float, &[Src::R(d)]))
+            }
             "_ptr" => int(a(0)),
+            "_table" => int(self.b.text(&tables::table(known(a(0)))).base),
             "_text" => text(a(0), a(1)),
             "_like" => Ok(Value::new(v[0].t, &[a(1), a(2)])),
             "_at" => int(self.b.load(Ty::U(8), a(0), a(1))),

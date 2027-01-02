@@ -16,6 +16,8 @@ mod format;
 mod iters;
 mod loops;
 mod mix;
+mod regex;
+mod tables;
 mod values;
 
 type Cell = u32;
@@ -42,6 +44,11 @@ enum T {
     Tuple(u32),
     /// A tuple of any length, kept like a list.
     Row(Cell),
+    /// A list literal of values that have no common type. It lives in memory
+    /// like a list, and only constants index it, so each part has its own type.
+    Fixed(u32),
+    /// A match of the pattern with this number: its positions and the text.
+    Found(u32),
     Opt(Cell),
     /// One of several scalars, as the kinds of mix.rs.
     Mix(u8),
@@ -291,11 +298,31 @@ struct Plain<'a> {
     leaves: bool,
     /// Names with one assignment, of a known integer.
     fixed: HashMap<&'a str, i128>,
+    /// List literals, by their nodes, whose values have no common type.
+    unlike: BTreeSet<usize>,
+    /// Regular expressions, by the nodes of their texts.
+    patterns: Vec<(usize, regex::Regex)>,
+    round: usize,
 }
 
 /// Check and build a program. The entry function comes first.
 pub fn compile(nodes: &[Node]) -> Result<Module> {
     let library = Shelved::all(PRELUDE);
+    let mut unlike = BTreeSet::new();
+    loop {
+        let before = unlike.len();
+        let r = infer(nodes, &library, &mut unlike);
+        // All types are found anew when a literal turned out to be no list.
+        if unlike.len() == before {
+            return r;
+        }
+    }
+}
+fn infer(
+    nodes: &[Node],
+    library: &HashMap<&'static str, Shelved>,
+    unlike: &mut BTreeSet<usize>,
+) -> Result<Module> {
     let (symbols, records) = (HashMap::default(), Records::default());
     let picks = Picks::default();
     let mut p = Plain {
@@ -309,7 +336,7 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         groups: HashMap::default(),
         insts: Vec::new(),
         functions: HashMap::default(),
-        library: &library,
+        library,
         instances: HashMap::default(),
         kinds: KINDS.to_vec(),
         flagged: BTreeSet::new(),
@@ -359,14 +386,24 @@ pub fn compile(nodes: &[Node]) -> Result<Module> {
         wide: false,
         leaves: false,
         fixed: HashMap::default(),
+        unlike: unlike.clone(),
+        patterns: Vec::new(),
+        round: 0,
     };
+    let known = p.unlike.len();
     p.int_cell = p.cell(T::Int);
     p.declare("main", &[], nodes, None, None);
     p.share();
     binders(nodes, &mut p.binders);
     p.fix(nodes);
-    for _ in 0..200 {
-        p.pass()?;
+    for round in 0..200 {
+        p.round = round;
+        let done = p.pass();
+        if p.unlike.len() > known {
+            *unlike = std::mem::take(&mut p.unlike);
+            return Ok(Module::default());
+        }
+        done?;
         if !p.changed {
             let mut errors = std::mem::take(&mut p.errors).into_iter();
             if let Some(mut first) = errors.next() {
@@ -921,6 +958,10 @@ impl<'a> Plain<'a> {
                 same && x.iter().zip(y).all(|(x, y)| inner(*x, *y))
                     || !same && one.is_none_or(|o| x.iter().chain(y).all(|x| inner(*o, *x)))
             }
+            (Fixed(x), Fixed(y)) => {
+                let (x, y) = (&self.tuples[x as usize], &self.tuples[y as usize]);
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| inner(*x, *y))
+            }
             (Tuple(x), Row(y)) | (Row(y), Tuple(x)) => {
                 self.tuples[x as usize].iter().all(|x| inner(*x, y))
             }
@@ -993,6 +1034,11 @@ impl<'a> Plain<'a> {
                 }
                 pairs.into_iter().all(|(x, y)| self.unify(x, y))
             }
+            (Fixed(a), Fixed(b)) => {
+                let (a, b) = (&self.tuples[a as usize], &self.tuples[b as usize]);
+                let pairs: Vec<_> = a.iter().copied().zip(b.iter().copied()).collect();
+                pairs.into_iter().all(|(x, y)| self.unify(x, y))
+            }
             (Row(a), Tuple(b)) => {
                 let cells = self.tuples[b as usize].clone();
                 cells.into_iter().all(|x| self.join(a, self.of(x)))
@@ -1056,6 +1102,7 @@ impl<'a> Plain<'a> {
             T::Float => "float".into(),
             T::Str => "str".into(),
             T::Bytes => "bytes".into(),
+            T::Found(_) => "a match".into(),
             T::List(a) if self.array(a) => "bytearray".into(),
             T::List(a) => format!("list[{}]", c(a)),
             T::Set(a) => format!("set[{}]", c(a)),
@@ -1071,6 +1118,10 @@ impl<'a> Plain<'a> {
                 let v: Vec<_> = self.tuples[id as usize].iter().map(|x| c(*x)).collect();
                 format!("tuple[{}]", v.join(", "))
             }
+            T::Fixed(id) => {
+                let v: Vec<_> = self.tuples[id as usize].iter().map(|x| c(*x)).collect();
+                format!("list of {} values, {}", v.len(), v.join(", "))
+            }
         }
     }
     /// A name for the type that tells containers with different cells apart.
@@ -1085,12 +1136,13 @@ impl<'a> Plain<'a> {
                 .iter()
                 .map(|c| format!("T{}", self.root(*c)))
                 .collect(),
+            T::Fixed(id) => format!("F{}.", self.key(T::Tuple(id))),
             _ => format!("{t:?}"),
         }
     }
     fn elements(&self, t: T) -> Vec<T> {
         match t {
-            T::Tuple(id) => self.tuples[id as usize]
+            T::Tuple(id) | T::Fixed(id) => self.tuples[id as usize]
                 .iter()
                 .map(|c| self.of(*c))
                 .collect(),
@@ -1104,9 +1156,10 @@ impl<'a> Plain<'a> {
             T::Bool => vec![Ty::Bool],
             T::Any | T::Int => vec![I64],
             T::Float => vec![Ty::F(64)],
-            T::Nat | T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) => vec![U64],
+            T::Nat | T::List(_) | T::Row(_) | T::Set(_) | T::Dict(..) | T::Fixed(_) => vec![U64],
             T::Wide => vec![U64, I64],
             T::Str | T::Bytes => vec![U64; 2],
+            T::Found(_) => vec![U64; 3],
             T::Mix(m) => vec![U64; 1 + Self::width(m)],
             T::Opt(c) => {
                 let mut v = vec![Ty::Bool];
@@ -1651,7 +1704,9 @@ impl<'a> Plain<'a> {
             params: regs,
             returns,
             group: grouped,
-            rare: library && matches!(self.insts[i].name, "_room" | "_parse_any"),
+            rare: library
+                && (matches!(self.insts[i].name, "_room" | "_parse_any")
+                    || self.insts[i].name.ends_with("_slow")),
         };
         self.made.push((place, func));
         Ok(())
@@ -1970,6 +2025,12 @@ impl<'a> Plain<'a> {
         }
     }
     fn unpack(&mut self, items: &'a [Node<'a>], v: &Value, span: Span) -> Result<()> {
+        // None has no values to unpack.
+        let v = &match v.t {
+            T::Opt(c) if matches!(self.of(c), T::Tuple(_) | T::Fixed(_)) => self.unwrap(v, span),
+            _ => v.clone(),
+        };
+        let v = &self.peek(v);
         let star = items
             .iter()
             .position(|n| matches!(n.call(), Ok(("*", [_]))));

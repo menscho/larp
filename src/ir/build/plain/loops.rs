@@ -251,7 +251,7 @@ impl<'a> Plain<'a> {
                 let i = self.start(Src::K(0));
                 Iter::List { v, i }
             }
-            T::Tuple(_) | T::Row(_) => {
+            T::Tuple(_) | T::Row(_) | T::Fixed(_) => {
                 let v = self.list_of(&v, at)?;
                 let i = self.start(Src::K(0));
                 Iter::List { v, i }
