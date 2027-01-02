@@ -92,6 +92,45 @@ fn scaled(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, u8, i32
     ))
 }
 
+/// Fuse `x + k + y` into one `lea`.
+fn sum_lea(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, Src, i32, bool)> {
+    let [first, second, ..] = ops else {
+        return None;
+    };
+    let (
+        Op::Bin {
+            op: Bin::Add,
+            ty,
+            d: tmp,
+            a,
+            b,
+        },
+        Op::Bin {
+            op: Bin::Add,
+            ty: out,
+            d,
+            a: p,
+            b: q,
+        },
+    ) = (first, second)
+    else {
+        return None;
+    };
+    if ty != out || !matches!(ty, Ty::U(32 | 64) | Ty::I(64)) || !single(*tmp) {
+        return None;
+    }
+    let (x, k) = match (a, b) {
+        (x @ Src::R(_), Src::K(k)) | (Src::K(k), x @ Src::R(_)) => (*x, *k),
+        _ => return None,
+    };
+    let y = match (p, q) {
+        (Src::R(r), y @ Src::R(s)) | (y @ Src::R(s), Src::R(r)) if r == tmp && s != tmp => *y,
+        _ => return None,
+    };
+    let k = i32::try_from(k as i64).ok()?;
+    Some((*d, x, y, k, ty.bits() == 64))
+}
+
 /// Fuse `x * (2 | 6 | 10 | 18) + y` into 1 or 2 `lea` instructions.
 fn mul_add_lea(ops: &[Op], single: impl Fn(Reg) -> bool) -> Option<(Reg, Src, Src, u64, bool)> {
     let [
@@ -2191,6 +2230,17 @@ impl Gen<'_> {
             }
             if !heads[k + 1]
                 && !dead[k + 1]
+                && let Some((d, x, y, off, wide)) = sum_lea(&ops[k..], single)
+                && let (Loc::R(xr), Loc::R(yr)) = (self.src(x), self.src(y))
+            {
+                let t = self.out(d);
+                self.a.lea(wide, t, Rm::Mem(yr, Some((xr, 0)), off));
+                self.done(d, t);
+                skip = k + 2;
+                continue;
+            }
+            if !heads[k + 1]
+                && !dead[k + 1]
                 && let Some((d, x, y, factor, wide)) = mul_add_lea(&ops[k..], single)
                 && let (Loc::R(xr), Loc::R(yr)) = (self.src(x), self.src(y))
             {
@@ -3314,6 +3364,27 @@ mod tests {
         };
         assert_eq!(displacement(&sub, &mut load, |r| r == 1), Some(-4));
         assert!(matches!(load, Op::Load { i: Src::R(0), .. }));
+    }
+
+    #[test]
+    fn fuse_two_sums_into_lea() {
+        let sum = |d, a, b| Op::Bin {
+            op: Bin::Add,
+            ty: Ty::U(64),
+            d,
+            a,
+            b,
+        };
+        let ops = |k| [sum(1, Src::K(k), Src::R(0)), sum(2, Src::R(2), Src::R(1))];
+        let one = |r| r == 1;
+        assert_eq!(
+            sum_lea(&ops(1), one),
+            Some((2, Src::R(0), Src::R(2), 1, true))
+        );
+        assert_eq!(sum_lea(&ops(1), |_| false), None);
+        assert_eq!(sum_lea(&ops(1 << 40), one), None);
+        let twice = [sum(1, Src::R(0), Src::K(1)), sum(2, Src::R(1), Src::R(1))];
+        assert_eq!(sum_lea(&twice, one), None);
     }
 
     #[test]

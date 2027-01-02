@@ -6,27 +6,27 @@ Each cell gives the median of peer cycles divided by Larp cycles, paired by roun
 
 | Program | Rust | Zig | Blood |
 | --- | ---: | ---: | ---: |
-| steps | 1.84 (1.82 to 1.85) | — | 1.83 (1.83 to 1.85) |
-| lines | 1.06 (1.04 to 1.08) | — | 1.06 (1.05 to 1.07) |
-| sieve | 3.75 (3.70 to 3.85) | — | 4.32 (4.24 to 4.40) |
-| sum | 0.85 (0.82 to 0.87) | — | 0.90 (0.88 to 0.93) |
-| steps_fast | 1.27 (1.24 to 1.30) | 1.24 (1.19 to 1.28) | 1.28 (1.24 to 1.32) |
-| sieve_fast | 2.24 (2.15 to 2.35) | — | 2.29 (2.21 to 2.34) |
-| sum_fast | 1.99 (1.97 to 2.00) | — | 2.13 (2.04 to 2.14) |
-| lines_fast | 1.06 (1.03 to 1.08) | 1.02 (0.98 to 1.03) | 1.04 (1.02 to 1.07) |
-| steps_batch | 1.01 (0.98 to 1.03) | — | 1.09 (1.07 to 1.12) |
-| sieve_words | 1.32 (1.27 to 1.36) | 1.15 (1.09 to 1.21) | 1.34 (1.26 to 1.39) |
-| sum_simd | 1.13 (1.10 to 1.16) | 1.48 (1.43 to 1.52) | — |
-| sort | 1.06 (1.02 to 1.09) | 2.95 (2.85 to 3.05) | 10.73 (10.17 to 11.18) |
-| words | 2.20 (2.11 to 2.28) | 1.30 (1.24 to 1.34) | 2.03 (2.00 to 2.14) |
-| words_fast | 1.45 (1.39 to 1.47) | — | — |
-| ledger | 0.76 (0.75 to 0.79) | — | — |
+| steps | 1.87 (1.86 to 1.88) | — | 1.87 (1.86 to 1.87) |
+| lines | 1.06 (1.04 to 1.07) | — | 1.07 (1.06 to 1.07) |
+| sieve | 2.48 (2.44 to 2.50) | — | 3.02 (2.99 to 3.07) |
+| sum | 1.27 (1.27 to 1.28) | — | 1.36 (1.35 to 1.36) |
+| steps_fast | 1.68 (1.66 to 1.70) | 1.64 (1.63 to 1.66) | 1.69 (1.68 to 1.71) |
+| sieve_fast | 2.24 (2.15 to 2.27) | — | 2.17 (2.16 to 2.23) |
+| sum_fast | 1.96 (1.93 to 1.96) | — | 2.10 (2.07 to 2.12) |
+| lines_fast | 1.06 (1.05 to 1.09) | 1.02 (1.01 to 1.05) | 1.09 (1.08 to 1.11) |
+| steps_batch | 1.09 (1.08 to 1.10) | — | 1.14 (1.13 to 1.15) |
+| sieve_words | 1.33 (1.29 to 1.36) | 1.20 (1.16 to 1.23) | 1.38 (1.33 to 1.40) |
+| sum_simd | 1.13 (1.12 to 1.15) | 1.54 (1.52 to 1.55) | — |
+| sort | 1.07 (1.07 to 1.08) | 3.11 (3.10 to 3.13) | 9.21 (9.00 to 9.67) |
+| words | 2.05 (2.01 to 2.09) | 1.20 (1.18 to 1.22) | 2.06 (2.03 to 2.08) |
+| words_fast | 1.40 (1.37 to 1.48) | — | — |
+| ledger | 1.68 (1.67 to 1.71) | — | — |
 
-**Larp loses on the handwritten digit parser against Rust and Blood, and on the ledger against Rust.** The intervals include a tie for `steps_batch` against Rust and `lines_fast` against Zig. Several variants reuse the same Larp source. Implementations differ in algorithms, memory layout and libraries. These project-maintained comparisons cannot establish a general speed advantage.
+**Larp used fewer cycles in every comparison of this table.** The closest are `lines_fast` against Zig and `lines` against Rust. That does not hold everywhere, see [the losses](#losses). Several variants reuse the same Larp source. Implementations differ in algorithms, memory layout and libraries. These project-maintained comparisons cannot establish a general speed advantage.
 
-The [ledger](held/ledger.larp) reads a million purchases and refunds, totals cents by merchant and prints the leader. A Python Counter grades both programs. Additional cases check negative balances, repeated keys, ties resolved by first appearance and a missing final newline. The [Rust peer](peers/ledger.rs) uses a buffered line reader and HashMap. Larp uses a fixed dictionary and an array. Larp used 280.2 million median cycles against Rust's 211.1 million. Median peak working sets were 3,668 and 4,948 KiB. Executables were 8,192 and 129,536 bytes.
+The [ledger](held/ledger.larp) reads a million purchases and refunds, totals cents by merchant and prints the leader. A Python Counter grades both programs. Additional cases check negative balances, repeated keys, ties resolved by first appearance and a missing final newline. The [Rust peer](peers/ledger.rs) uses a buffered line reader and HashMap. Larp uses a fixed dictionary and an array. Larp used 109.1 million median cycles against Rust's 184.8 million. Median peak working sets were 3,672 and 4,952 KiB. Executables were 6,144 and 129,536 bytes.
 
-Each workload ran once to warm up and 30 times for measurement per language. The harness rotates the processor and starting language, checks the output and records cycle counts and executable hashes. The local run used the internal drive, reused the previously built Rust executables after verifying their hashes, rebuilt all Larp programs byte for byte with the packaged compiler and checked every measured binary against the recorded hash. The intervals describe variation within this run. Other machines and workloads can change the result.
+Each workload ran once to warm up and 30 times for measurement per language. The harness rotates the processor and starting language, checks the output and records cycle counts and executable hashes. The local run used the internal drive and built every program anew. The intervals describe variation within this run. Other machines and workloads can change the result.
 
 To reproduce, use the pinned toolchains in [race.py](race.py) and copy the release compiler to the project root.
 
@@ -34,6 +34,31 @@ To reproduce, use the pinned toolchains in [race.py](race.py) and copy the relea
 python bench/race.py --langs larp rust zig blood --rounds 30 --cpus 2 4 6 8 --output target/current.json
 python bench/peers.py target/current.json
 ```
+
+## Losses
+
+**The functions of `math` take about twice the cycles of Rust's or more.** Larp rounds every result correctly. Rust calls the C library of Windows, which does not. These are cycles per call in a loop over a million arguments, the lowest of 11 runs, with the loop included.
+
+| Function | Larp | Rust | Larp / Rust |
+| --- | ---: | ---: | ---: |
+| exp | 36 | 22 | 1.6 |
+| log | 43 | 23 | 1.8 |
+| pow | 96 | 48 | 2.0 |
+| sin | 54 | 25 | 2.1 |
+| atan2 | 91 | 32 | 2.9 |
+
+**Programs that models wrote in the plain form are often slower than those they wrote in Rust.** Each task has three answers per language from the pilot, here with larger inputs and without the start of the process. The numbers are Larp cycles divided by the median of the Rust answers, so above 1 is a loss.
+
+| Task | Answers for Larp | Answers for Python |
+| --- | ---: | ---: |
+| ant | 0.99 to 1.28 | 1.02 to 1.04 |
+| primes | 0.99 to 1.22 | 1.41 to 1.67 |
+| coins | 1.20 to 1.58 | 3.47 to 3.93 |
+| queens | 2.45 to 3.59 | 1.41 to 1.51 |
+| climb | 2.09 to 3.78 | 5.94 to 6.99 |
+| orders | 10 to 95 | 52 to 54 |
+
+Algorithms explain most of `orders` and `queens`. For `orders` the Rust answers step from one permutation to the next in place, while the Larp answers build a set of texts and sort it. Nothing in the compiler turns one into the other.
 
 ## Replay of the second pilot
 
