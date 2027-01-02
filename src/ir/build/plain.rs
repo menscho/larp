@@ -1577,6 +1577,7 @@ impl<'a> Plain<'a> {
             params: regs,
             returns,
             group: grouped,
+            rare: library && matches!(self.insts[i].name, "_room" | "_parse_any"),
         };
         self.made.push((place, func));
         Ok(())

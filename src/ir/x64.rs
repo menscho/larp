@@ -2161,7 +2161,6 @@ mod tests {
     fn bit_scan_needs_the_width_only_on_a_live_zero_edge() {
         for live in [true, false] {
             let f = Func {
-                group: 0,
                 params: vec![0],
                 returns: vec![Ty::U(64)],
                 ops: vec![
@@ -2186,6 +2185,7 @@ mod tests {
                         v: Box::new([if live { Src::R(1) } else { Src::K(0) }]),
                     },
                 ],
+                ..Func::default()
             };
             let m = Module {
                 funcs: vec![f],

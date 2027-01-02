@@ -102,6 +102,15 @@ impl Live {
             || self.bits[self.words * b + k / 64] >> (k % 64) & 1 != 0
     }
 }
+fn joins(ops: &mut [Op]) -> Vec<bool> {
+    let mut joins = vec![false; ops.len() + 1];
+    for op in ops {
+        if let Some(t) = target(op) {
+            joins[*t as usize] = true;
+        }
+    }
+    joins
+}
 fn stops(op: &Op) -> bool {
     matches!(
         op,
@@ -109,27 +118,28 @@ fn stops(op: &Op) -> bool {
     )
 }
 
-// The values that a jump takes along: what its own test shows, and what was
-// copied just before.
-fn carried(ops: &[Op], heads: &[bool], i: usize) -> Vec<(Reg, bool)> {
+// The values that a jump takes along: what its own test and the ones before
+// show, and what was stored on the way.
+fn carried(ops: &mut [Op], joins: &[bool], i: usize) -> Vec<(Reg, bool)> {
     let mut known: Vec<(Reg, bool)> = Vec::new();
     known.extend(tests(&ops[i]).map(|(r, zero, when, _)| (r, zero != when)));
-    let mut written = Vec::new();
-    for k in (i.saturating_sub(4)..i).rev() {
-        let Op::Set { d, s } = ops[k] else { break };
-        if heads[k + 1] || s == R(d) || written.iter().any(|w| R(*w) == s) {
+    let mut written: Vec<Reg> = Vec::new();
+    for k in (i.saturating_sub(8)..i).rev() {
+        if joins[k + 1] || stops(&ops[k]) {
             break;
         }
-        let value = match s {
-            K(k) => Some(k != 0),
-            R(x) => known.iter().find(|v| v.0 == x).map(|v| v.1),
+        let value = |r: Reg| known.iter().find(|v| v.0 == r).map(|v| v.1);
+        let fact = match ops[k] {
+            Op::Set { d, s: K(k) } => Some((d, k != 0)),
+            Op::Set { d, s: R(x) } if !written.contains(&x) => value(x).map(|v| (d, v)),
+            _ => tests(&ops[k]).map(|(r, zero, when, _)| (r, zero == when)),
         };
-        if !written.contains(&d)
-            && let Some(v) = value
+        if let Some((r, v)) = fact
+            && !written.contains(&r)
         {
-            known.push((d, v));
+            known.push((r, v));
         }
-        written.push(d);
+        written.extend_from_slice(outputs(&mut ops[k]));
     }
     known
 }
@@ -147,7 +157,7 @@ pub(super) fn thread(m: &mut Module) -> bool {
         }
         let live = Live::new(ops, &m.regs, &mut names);
         let dead = |at: usize, r: Reg| m.regs[r as usize] == BOOL && !live.at(at, r, &names);
-        let mut heads: Vec<_> = live.blocks.iter().map(|b| *b != usize::MAX).collect();
+        let mut heads = joins(ops);
         for i in 0..ops.len() {
             let (Op::Jump { to } | Op::Branch { to, .. }) = ops[i] else {
                 continue;
@@ -200,12 +210,7 @@ pub(super) fn thread(m: &mut Module) -> bool {
             }
         }
         let mut keep = vec![true; ops.len()];
-        heads.fill(false);
-        for op in &mut *ops {
-            if let Some(t) = target(op) {
-                heads[*t as usize] = true;
-            }
-        }
+        heads = joins(ops);
         for i in 1..ops.len() {
             let Some((r, zero, when, to)) = tests(&ops[i]) else {
                 continue;

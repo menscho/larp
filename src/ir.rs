@@ -326,6 +326,8 @@ pub struct Func {
     /// Functions that can call each other share a number, others have zero.
     /// Their last parameter counts the active calls of the group, from zero.
     pub group: u32,
+    /// It runs rarely, so its code stays out of the callers.
+    pub rare: bool,
 }
 
 /// A function that the loader finds in a library.

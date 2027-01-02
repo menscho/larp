@@ -605,6 +605,7 @@ impl<'a> Builder<'a> {
             ops: self.finish(),
             params,
             group,
+            rare: false,
             returns: if f.script {
                 vec![I32]
             } else if f.ret == Ty::Unit {
@@ -636,7 +637,7 @@ impl<'a> Builder<'a> {
             ops: vec![call, Op::Ret { v: v.into() }],
             params,
             returns: self.types(self.functions[j].ret),
-            group: 0,
+            ..Func::default()
         }
     }
     /// A function that says it could not be built, when others still can.
@@ -651,7 +652,7 @@ impl<'a> Builder<'a> {
             ops: vec![Op::Trap { trap }],
             params: self.signature(i),
             group: self.groups[i],
-            returns: Vec::new(),
+            ..Func::default()
         }
     }
     fn returned(&self, v: &Val) -> Vec<Src> {
@@ -704,9 +705,8 @@ impl<'a> Builder<'a> {
         self.m.entry = self.m.funcs.len() as u32;
         self.m.funcs.push(Func {
             ops,
-            params: Vec::new(),
-            group: 0,
             returns: vec![I32],
+            ..Func::default()
         });
     }
     /// Reserve equal regions of growing memory.

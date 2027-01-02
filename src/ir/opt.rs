@@ -173,6 +173,7 @@ fn inline(m: &mut Module) {
                     .any(|op| matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Host { .. }));
             m.funcs[i].ops = out;
             eligible[i] = left[i] == 0
+                && !m.funcs[i].rare
                 && m.funcs[i].ops.len() <= if callers[i].len() == 1 { 1024 } else { 192 };
         }
         if left[i] != 0 {
@@ -330,6 +331,10 @@ mod tests {
             entry: 2,
             ..Module::default()
         };
+        let mut rare = m.clone();
+        rare.funcs[0].rare = true;
+        inline(&mut rare);
+        assert!(matches!(rare.funcs[2].ops[0], Op::Call { .. }));
         inline(&mut m);
         assert!(matches!(m.funcs[1].ops[0], Op::Call { .. }));
         assert!(matches!(m.funcs[1].ops[1], Op::Set { .. }));
