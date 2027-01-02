@@ -1759,3 +1759,97 @@ fn bench_reports_a_nonzero_exit() {
         "{v}"
     );
 }
+fn check_fix_repairs_a_file_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fix.larp");
+    let src = "(fn f () u64 (let n 3) (set n 4) n)\n(fn main () i32 (println 1) 0)\n";
+    std::fs::write(&file, src).unwrap();
+    let path = file.to_str().unwrap();
+    let out = invoke(&["check", path, "--fix", "--json"], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["applied"], 2, "{v}");
+    assert_eq!(v["remaining"], 0, "{v}");
+    assert_eq!(v["diagnostics"], serde_json::json!([]), "{v}");
+    let fixed = std::fs::read_to_string(&file).unwrap();
+    assert!(fixed.contains("(var n 3)"), "{fixed}");
+    assert!(fixed.contains("(print 1)"), "{fixed}");
+    let again = invoke(&["check", path, "--json"], b"");
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+}
+
+#[test]
+fn check_fix_dry_run_leaves_the_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("dry.larp");
+    let src = "(let n 3) (+= n 1)\n";
+    std::fs::write(&file, src).unwrap();
+    let path = file.to_str().unwrap();
+    let out = invoke(&["check", path, "--fix", "--dry-run"], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("{path}:1:2  let -> var")),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    let check = invoke(&["check", path, "--json"], b"");
+    assert_eq!(check.status.code(), Some(1));
+}
+
+#[test]
+fn check_fix_reports_an_unfixable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad.larp");
+    let src = "(fn f () u64 (/ 1 2 3))\n";
+    std::fs::write(&file, src).unwrap();
+    let path = file.to_str().unwrap();
+    let out = invoke(&["check", path, "--fix"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("E_ARITY"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    let out = invoke(&["check", path, "--fix", "--json"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["applied"], 0, "{v}");
+    assert_eq!(v["remaining"], 1, "{v}");
+    assert_eq!(v["diagnostics"][0]["code"], "E_ARITY", "{v}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+}
+
+#[test]
+fn check_fix_on_stdin_prints_the_fixed_source() {
+    let src = "(let n 3) (+= n 1)";
+    let out = invoke(&["check", "-", "--fix"], src.as_bytes());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"(var n 3) (+= n 1)");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dry = invoke(&["check", "-", "--fix", "--dry-run"], src.as_bytes());
+    assert!(dry.status.success());
+    assert!(dry.stdout.is_empty());
+    let err = String::from_utf8_lossy(&dry.stderr);
+    assert!(err.contains("-:1:2  let -> var"), "{err}");
+}
