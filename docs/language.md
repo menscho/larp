@@ -383,7 +383,7 @@ A window needs a literal title and one or more controls. Each control takes a un
 
 ## Libraries
 
-A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json` and `std/text`, they work on Windows only so far.
+A program can use modules that come with the compiler. They are written in Larp, and only the functions that a program reaches become part of it. Apart from `std/json`, `std/text` and `std/list`, they work on Windows only so far.
 
 A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and `larp test` also give the file, line, column and source line, and `larp test --json` adds them to each failure. The names of a module join those of the program, so the program cannot define them again. What a module declares with `extern`, and its functions and fields that start with an underscore, are internal. Using them from a program is an error (`E_FN`, `E_FIELD`), so no program can reach the system through a module without the effect `native`.
 
@@ -402,6 +402,34 @@ A trap inside a module names it, as in `R_BOUNDS@std/time:120`. `larp eval` and 
 - `(text_has text part)` is `bool`, the same as a place below `(len text)`.
 - `(text_lower text to)` and `(text_upper text to)` append ASCII case folding to a `u8` list.
 - `(text_trim text to)` appends the text without spaces, tabs, carriage returns and newlines at its two ends.
+- `(text_trim_start text to)` and `(text_trim_end text to)` do the same at one end.
+- `(text_repeat text count to)` appends the text `count` times.
+- `(text_pad_left text width fill to)` and `(text_pad_right text width fill to)` append the text with `fill` bytes on the chosen side until its length is `width`. A longer text is unchanged.
+- `(text_replace text old new to)` appends the text with every non-overlapping `old` replaced by `new`. An empty `old` leaves the text unchanged.
+- `(text_count text part)` is the number of non-overlapping occurrences, zero for an empty `part`.
+- `(text_equal_ignore_case a b)` is `bool` for ASCII case-insensitive byte equality.
+- `(text_index_of_any text chars)` is the first place of any byte of `chars`, or `(len text)`. `(text_has_any text chars)` is `bool`.
+- These work on every target and need no effect.
+
+### List
+
+```larp
+(import "std/list")
+(list xs u64)
+(push xs 3) (push xs 1) (push xs 2)
+(assert (== (list_sum xs) 6))
+(list_reverse xs)
+(assert (== (list_first xs) 2))
+(list_clear xs)
+(assert (== (len xs) 0))
+```
+
+- `(list_first xs)` and `(list_last xs)` return the first or last element of a nonempty list or buffer. Empty traps with `R_BOUNDS`.
+- `(list_contains xs value)` is `bool`. `(list_index xs value)` is the first index, or `(len xs)`. Both use `==`, so the element type is a scalar or an enum.
+- `(list_sum xs)` adds numeric elements in order. Unsigned wraps in `u64`, signed in `i64` and floats in `f64`.
+- `(list_min xs)` and `(list_max xs)` return the smallest or largest numeric element. Empty traps with `R_BOUNDS`.
+- `(list_reverse xs)` reverses a list, buffer or slice in place.
+- `(list_clear xs)` sets a list length to zero, as `clear`.
 - These work on every target and need no effect.
 
 ### Time

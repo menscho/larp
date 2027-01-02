@@ -4,6 +4,10 @@
 (fn _text_space ((c u8)) bool
   (or (== c ' ') (== c '\t') (== c '\r') (== c '\n')))
 
+; Lower case for one ASCII letter.
+(fn _text_lower_byte ((c u8)) u8
+  (if (and (>= c 'A') (<= c 'Z')) (+ c 32) c))
+
 ; True when the text starts with the prefix.
 (fn text_starts ((text (ro u8)) (prefix (ro u8))) bool
   (if (> (len prefix) (len text)) (return false))
@@ -44,9 +48,7 @@
 
 ; Append the text in lower case.
 (fn text_lower ((text (ro u8)) (to (list u8))) void
-  (for i 0 (len text)
-    (let c (get text i))
-    (push to (if (and (>= c 'A') (<= c 'Z')) (+ c 32) c))))
+  (for i 0 (len text) (push to (_text_lower_byte (get text i)))))
 
 ; Append the text in upper case.
 (fn text_upper ((text (ro u8)) (to (list u8))) void
@@ -61,3 +63,84 @@
   (while (and (< from to_at) (_text_space (get text from))) (+= from 1))
   (while (and (< from to_at) (_text_space (get text (- to_at 1)))) (-= to_at 1))
   (for i from to_at (push to (get text i))))
+
+; Append the text without the spaces at its start.
+(fn text_trim_start ((text (ro u8)) (to (list u8))) void
+  (var from 0)
+  (while (and (< from (len text)) (_text_space (get text from))) (+= from 1))
+  (for i from (len text) (push to (get text i))))
+
+; Append the text without the spaces at its end.
+(fn text_trim_end ((text (ro u8)) (to (list u8))) void
+  (var to_at (len text))
+  (while (and (> to_at 0) (_text_space (get text (- to_at 1)))) (-= to_at 1))
+  (for i 0 to_at (push to (get text i))))
+
+; Append the text repeated so many times.
+(fn text_repeat ((text (ro u8)) (count u64) (to (list u8))) void
+  (for _ 0 count (append to text)))
+
+; Append the text with fill on its left until it is as wide.
+(fn text_pad_left ((text (ro u8)) (width u64) (fill u8) (to (list u8))) void
+  (let room (if (> width (len text)) (- width (len text)) 0))
+  (for _ 0 room (push to fill))
+  (append to text))
+
+; Append the text with fill on its right until it is as wide.
+(fn text_pad_right ((text (ro u8)) (width u64) (fill u8) (to (list u8))) void
+  (append to text)
+  (let room (if (> width (len text)) (- width (len text)) 0))
+  (for _ 0 room (push to fill)))
+
+; Append the text with every non-overlapping old replaced by new.
+; An empty old leaves the text unchanged.
+(fn text_replace ((text (ro u8)) (old (ro u8)) (new (ro u8)) (to (list u8))) void
+  (let n (len old))
+  (if (== n 0) (do (append to text) (return)))
+  (let end (len text))
+  (var at 0)
+  (while (< at end)
+    (let hit (text_find (slice text at end) old))
+    (if (== hit (- end at))
+      (do
+        (append to (slice text at end))
+        (return)))
+    (append to (slice text at (+ at hit)))
+    (append to new)
+    (+= at (+ hit n))))
+
+; The number of non-overlapping occurrences of the part. An empty part counts zero.
+(fn text_count ((text (ro u8)) (part (ro u8))) u64
+  (let n (len part))
+  (if (== n 0) (return 0))
+  (let end (len text))
+  (var at 0)
+  (var found 0)
+  (while (<= (+ at n) end)
+    (let hit (text_find (slice text at end) part))
+    (if (== hit (- end at)) (break))
+    (+= found 1)
+    (+= at (+ hit n)))
+  found)
+
+; True when the texts are equal in ASCII case.
+(fn text_equal_ignore_case ((a (ro u8)) (b (ro u8))) bool
+  (if (!= (len a) (len b)) (return false))
+  (for i 0 (len a)
+    (if (!= (_text_lower_byte (get a i)) (_text_lower_byte (get b i))) (return false)))
+  true)
+
+; The first place of any byte of chars in the text, or (len text) when there is none.
+(fn text_index_of_any ((text (ro u8)) (chars (ro u8))) u64
+  (let end (len text))
+  (let n (len chars))
+  (if (== n 0) (return end))
+  (for i 0 end
+    (let c (get text i))
+    (for j 0 n
+      (if (== c (get chars j)) (return i))))
+  end)
+
+; True when the text contains any byte of chars.
+(fn text_has_any ((text (ro u8)) (chars (ro u8))) bool
+  (< (text_index_of_any text chars) (len text)))
