@@ -103,7 +103,7 @@ impl Walk<'_> {
         };
         for &i in members {
             s.effects |= code[i].effects;
-            s.scratch |= code[i].buffers + code[i].tables + code[i].heap != 0;
+            s.scratch |= code[i].buffers != 0 || code[i].tables != 0 || code[i].heap != 0;
         }
         for c in calls().filter(|c| !members.contains(&c.target)) {
             let child = self.state[c.target];
@@ -413,7 +413,7 @@ pub fn compile_inner(
             Goal::Probe => {
                 let own = f.module.is_none() && f.native.is_none();
                 own && s.effects == 0
-                    && f.ret.object().is_none()
+                    && !records.managed(f.ret)
                     && f.name != "main"
                     && !f.generic()
                     && f.params.iter().all(plain)
@@ -511,7 +511,9 @@ pub fn compile_inner(
         } else {
             (ir::LOCAL, ir::NEST)
         };
-        heap.bytes = heap.bytes.saturating_add(bodies[i].heap * levels);
+        heap.bytes = heap
+            .bytes
+            .saturating_add(bodies[i].heap.saturating_mul(levels));
         if group == 0 {
             for &(at, ty) in &bodies[i].sites {
                 heap.sites.insert((i, at), heap.fixed);
@@ -558,6 +560,11 @@ pub fn compile_inner(
         space = space.saturating_add(ir::region(frame * ir::NEST));
     }
     if heap.bytes != 0 {
+        if heap.bytes > ir::ARENA {
+            return Err(
+                Span::default().err("E_LENGTH", "heap objects can require more than 64 TiB")
+            );
+        }
         growing = growing.saturating_add(heap.bytes);
         space = space.saturating_add(ir::region(heap.bytes));
     }

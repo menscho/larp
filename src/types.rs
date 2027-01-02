@@ -429,7 +429,10 @@ impl<'a> Function<'a> {
                     [m, ty] if m.is("ro") => (stored(ty)?, Mode::Read),
                     [m, ty] if m.is("rw") => (stored(ty)?, Mode::Write),
                     [m, ty] if m.is("dict") => (stored(ty)?, Mode::Map),
-                    [m, ty] if m.is("list") => (stored(ty)?, Mode::List),
+                    [m, ty] if m.is("list") => (
+                        letter(ty).map_or_else(|| types.list_item(ty), Ok)?,
+                        Mode::List,
+                    ),
                     [m, _] if m.is("box") || m.is("shared") => (types.signature(t)?, Mode::Value),
                     _ => {
                         return Err(t.span.err(

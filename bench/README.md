@@ -4,6 +4,8 @@
 
 The [local native measurements](CURRENT.md) cover the built-in generator against Rust, Zig and Blood and describe the expanded agent benchmark.
 
+`python bench/objects.py --old PATH` compares the current compiler with a saved compiler that supports shared fields. Each native program runs six million iterations. The harness checks every result, warms up each executable and alternates their order on one logical processor. The speedup is the median of 15 paired ratios of old to new process cycles. The cases cover borrowing a struct, a parent with a shared child, a local box and a handle that escapes its function.
+
 ## Editing existing programs
 
 Run these commands from a Windows checkout with a release compiler at the root.

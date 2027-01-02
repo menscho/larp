@@ -778,6 +778,66 @@ fn registers(f: &Func) -> Vec<Reg> {
 }
 
 #[test]
+fn shared_list_slots_reuse_a_bounded_heap() {
+    use crate::program::{Goal, compile};
+    let nodes = crate::syntax::parse(
+        "(struct C (n u64))
+         (fn f () u64
+           (for i 0 500
+             (list xs (shared C) 2)
+             (for j 0 2
+               (let c (shared (new C j)))
+               (push xs c))
+             (assert (== (field (get xs 0) n) 0))
+             (pop xs)
+             (if (== (% i 2) 0) (continue))
+             (clear xs))
+           42)",
+    )
+    .unwrap();
+    let p = compile(&nodes, Goal::Probe, None, None).unwrap();
+    let m = p.module.unwrap().ok().unwrap();
+    // Two list slots and two distinct objects, including their counters.
+    let limits = Limits {
+        storage: m.storage + 16 + 32,
+        ..Limits::default()
+    };
+    let mut vm = Machine::new(&m, &[], &[], &limits).unwrap();
+    vm.call(0, &[], limits.fuel);
+    assert_eq!(vm.results().unwrap(), [42]);
+    assert_eq!(vm.memory.left, 0);
+}
+
+#[test]
+fn shared_fields_reuse_both_blocks_when_two_links_alias() {
+    use crate::program::{Goal, compile};
+    let nodes = crate::syntax::parse(
+        "(struct C (n u64))
+         (struct Pair (a (shared C)) (b (shared C)))
+         (fn f () u64
+           (for i 0 500
+             (let c (shared (new C i)))
+             (let p (shared (new Pair c c)))
+             (let copy (unbox p))
+             (set (field p a) (field copy b))
+             (assert (== (field (field p a) n) i)))
+           42)",
+    )
+    .unwrap();
+    let p = compile(&nodes, Goal::Probe, None, None).unwrap();
+    let m = p.module.unwrap().ok().unwrap();
+    // Exactly one C and one Pair fit, including both count words.
+    let limits = Limits {
+        storage: m.storage + 16 + 24,
+        ..Limits::default()
+    };
+    let mut vm = Machine::new(&m, &[], &[], &limits).unwrap();
+    vm.call(0, &[], limits.fuel);
+    assert_eq!(vm.results().unwrap(), [42]);
+    assert_eq!(vm.memory.left, 0);
+}
+
+#[test]
 fn object_probes_start_empty_even_after_traps() {
     use crate::program::{Goal, compile};
     let nodes = crate::syntax::parse(

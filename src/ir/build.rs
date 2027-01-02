@@ -57,6 +57,9 @@ impl Val {
     fn parts(&self) -> impl Iterator<Item = Src> + '_ {
         std::iter::once(self.one).chain(self.rest.iter().copied())
     }
+    fn part(&self, i: usize) -> Src {
+        if i == 0 { self.one } else { self.rest[i - 1] }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +85,12 @@ struct List {
     ty: Ty,
     base: Src,
     head: Src,
+}
+
+#[derive(Clone, Copy)]
+enum Held {
+    Object(Ty, Src),
+    List(List),
 }
 
 /// A variable, an element or a field of one.
@@ -144,7 +153,7 @@ pub struct Builder<'a> {
     scopes: Vec<HashMap<&'a str, Local>>,
     heap: Heap,
     sizes: Vec<u64>,
-    held: Vec<(Ty, Src)>,
+    held: Vec<Held>,
     loops: Vec<Loop>,
     active: u32,
     peak: u32,
@@ -230,6 +239,7 @@ pub fn build<'a>(
         };
         b.m.funcs.push(f);
     }
+    b.destructors();
     b.m.funcs.append(&mut b.outlined);
     match (goal, roots) {
         (Goal::Build, [main]) => b.m.entry = *main as u32,
@@ -420,14 +430,16 @@ impl<'a> Builder<'a> {
     /// Read a value from the element `k` after `base`.
     fn take(&mut self, ty: Ty, base: Src, k: Src) -> Val {
         if !matches!(ty, Ty::Named(_)) {
-            return Val::new(ty, self.load(ty, base, k));
+            let word = if matches!(ty, Ty::Shared(_)) { U64 } else { ty };
+            return Val::new(ty, self.load(word, base, k));
         }
         let at = self.element(ty, base, k);
         self.fetch(ty, at, 0)
     }
     fn give(&mut self, ty: Ty, base: Src, k: Src, v: &Val) {
         if !matches!(ty, Ty::Named(_)) {
-            return self.store(ty, base, k, v.one);
+            let word = if matches!(ty, Ty::Shared(_)) { U64 } else { ty };
+            return self.store(word, base, k, v.one);
         }
         let at = self.element(ty, base, k);
         self.keep(at, 0, v);
@@ -863,9 +875,22 @@ impl<'a> Builder<'a> {
                     self.bind(id, Local::Buf(v))?;
                     Val::unit()
                 }
-                Ok(("let", [id, init])) if let Some((ty, base, false)) = self.handle(init) => {
+                Ok(("let", [id, init])) if let Some(v) = self.fixed_owner(init) => {
                     // This alias cannot outlive or replace its owner.
-                    self.bind(id, Local::Val(Val::new(ty, base), false))?;
+                    self.bind(id, Local::Val(v.clone(), false))?;
+                    Val::unit()
+                }
+                Ok(("let" | "var", [id, init]))
+                    if let Ok((head @ ("box" | "shared"), [x])) = init.call()
+                        && !self.user(head)
+                        && !self.user("field")
+                        && !id.is("_")
+                        && objects::fields_only(&nodes[i + 1..], id.atom().unwrap(), &mut 512) =>
+                {
+                    let v = self.expr(x, None)?;
+                    let v = self.copy(&v);
+                    self.keep_alive(&v);
+                    self.bind(id, Local::Val(v, true))?;
                     Val::unit()
                 }
                 Ok((op @ ("let" | "var"), [id, init])) => {
@@ -877,11 +902,11 @@ impl<'a> Builder<'a> {
                     } else {
                         v
                     };
-                    if v.ty.object().is_some() && !fixed {
+                    if self.records.managed(v.ty) && !fixed {
                         if id.is("_") {
-                            self.release(v.ty, v.one);
+                            self.release_value(&v);
                         } else {
-                            self.held.push((v.ty, v.one));
+                            self.keep_alive(&v);
                         }
                     }
                     self.bind(id, Local::Val(v, op == "var"))?;
@@ -904,7 +929,7 @@ impl<'a> Builder<'a> {
                     Val::unit()
                 }
                 Ok(("list", [id, t, rest @ ..])) if !self.user("list") => {
-                    let Ok(ty) = self.records.stored(t) else {
+                    let Ok(ty) = self.records.list_item(t) else {
                         return self.no("list", n);
                     };
                     let size = self.records.layout(ty).1;
@@ -917,7 +942,11 @@ impl<'a> Builder<'a> {
                     let head = self.storage(16, false, id)?;
                     self.store(U64, head, Src::K(0), Src::K(0));
                     self.store(U64, head, Src::K(1), Src::K(most));
-                    self.bind(id, Local::List(List { ty, base, head }))?;
+                    let l = List { ty, base, head };
+                    if self.records.managed(ty) {
+                        self.held.push(Held::List(l));
+                    }
+                    self.bind(id, Local::List(l))?;
                     Val::unit()
                 }
                 Ok(("dict", [id, args @ ..])) if !self.user("dict") => {
@@ -1080,9 +1109,7 @@ impl<'a> Builder<'a> {
                 };
                 let v = self.expr(init, None)?;
                 let v = self.copy(&v);
-                if v.ty.object().is_some() {
-                    self.held.push((v.ty, v.one));
-                }
+                self.keep_alive(&v);
                 self.bind(id, Local::Val(v, false))?;
                 return self.choose(x, to, end);
             }
@@ -1137,6 +1164,9 @@ impl<'a> Builder<'a> {
                 return Ok(self.take(l.ty, l.base, last));
             }
             ("clear" | "release", []) => {
+                if self.records.managed(l.ty) {
+                    self.drop_items(l);
+                }
                 if op == "release" {
                     let len = self.load(U64, l.head, Src::K(0));
                     let bytes = self.element(l.ty, Src::K(0), len);
@@ -1208,6 +1238,9 @@ impl<'a> Builder<'a> {
             let to = self.element(l.ty, l.base, len);
             let bytes = self.element(l.ty, Src::K(0), b.len);
             self.host(Host::Copy, &[b.base, bytes, to], []);
+            if self.records.managed(l.ty) {
+                self.count_items(l.ty, to, b.len, true);
+            }
         }
         self.active = saved;
         Ok(())
@@ -1330,9 +1363,7 @@ impl<'a> Builder<'a> {
                 Some(Local::Val(v, mutable)) => {
                     let mut v = v.clone();
                     v.live = *mutable && !matches!(v.ty, Ty::Box(_));
-                    if matches!(v.ty, Ty::Shared(_)) {
-                        self.retain(v.one);
-                    }
+                    self.retain_value(&v);
                     Ok(v)
                 }
                 _ => match want.and_then(|t| Some((t, self.records.tag(t, s)?))) {
@@ -1351,7 +1382,8 @@ impl<'a> Builder<'a> {
         }
         match want {
             Some(Ty::Unit) if matches!(op, "copy" | "slot" | "push" | "pop") => {
-                self.expr(n, None)?;
+                let v = self.expr(n, None)?;
+                self.release_value(&v);
                 return Ok(Val::unit());
             }
             Some(ty) if ty != Ty::Unit && self.leaves(n) => {
@@ -1490,7 +1522,7 @@ impl<'a> Builder<'a> {
                     }
                     None => self.typed(x, b.ty)?,
                 };
-                self.give(b.ty, b.base, k, &v);
+                self.replace(b, k, &v);
             }
             (_, [place, x])
                 if (op == "set" || update(op).is_some())
@@ -1500,18 +1532,16 @@ impl<'a> Builder<'a> {
                 let (ty, to) = self.place(place, std::slice::from_ref(x))?;
                 let v = match update(op).and_then(Bin::parse) {
                     Some(op) => {
-                        let old = match &to {
-                            Place::Regs(r) => {
-                                let mut old = Val::new(ty, Src::R(r[0]));
-                                old.live = true;
-                                old
-                            }
-                            Place::Memory(base, at) => self.fetch(ty, *base, *at),
-                        };
+                        let old = self.read_place(ty, &to);
                         self.combine(op, old, x)?
                     }
                     None => self.typed(x, ty)?,
                 };
+                // The right operand may have replaced the field itself.
+                if self.records.managed(ty) {
+                    let old = self.read_place(ty, &to);
+                    self.release_value(&old);
+                }
                 match to {
                     Place::Regs(r) => self.assign(&r, &v),
                     Place::Memory(base, at) => self.keep(base, at, &v),
@@ -1563,9 +1593,7 @@ impl<'a> Builder<'a> {
                     Some(op) => self.binary(op, id, x, Some(v.ty))?,
                     None => self.typed(x, v.ty)?,
                 };
-                if matches!(v.ty, Ty::Shared(_)) {
-                    self.release(v.ty, v.one);
-                }
+                self.release_value(&v);
                 let regs: Vec<_> = v
                     .parts()
                     .map(|s| if let Src::R(r) = s { r } else { unreachable!() })
@@ -1706,7 +1734,9 @@ impl<'a> Builder<'a> {
                 let b = self.buffer(a)?;
                 let k = self.word(i)?;
                 self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
-                return Ok(self.take(b.ty, b.base, k));
+                let v = self.take(b.ty, b.base, k);
+                self.retain_value(&v);
+                return Ok(v);
             }
             ("put", [a, i, x]) => {
                 let b = self.buffer(a)?;
@@ -1714,7 +1744,7 @@ impl<'a> Builder<'a> {
                 let k = self.pin(k, std::slice::from_ref(x)).one;
                 self.guard(Bin::Lt, U64, k, b.len, "R_BOUNDS", i.span.start);
                 let v = self.typed(x, b.ty)?;
-                self.give(b.ty, b.base, k, &v);
+                self.replace(b, k, &v);
             }
             ("count_eq" | "find_eq", [a, x]) => {
                 let b = self.buffer(a)?;
@@ -1809,6 +1839,7 @@ impl<'a> Builder<'a> {
                 let held = self.held.len();
                 let (ty, base) = self.borrow(x, &[], None)?;
                 let v = self.fetch(ty.object().unwrap(), base, ty.header());
+                self.retain_value(&v);
                 self.close_scope(held, None);
                 return Ok(v);
             }
@@ -2139,9 +2170,11 @@ impl<'a> Builder<'a> {
                 Mode::Value if p.ty.object().is_some() => {
                     out.push(self.borrow(a, &args[i + 1..], Some(p.ty))?.1);
                 }
+                Mode::Value if let Some(v) = self.fixed_owner(a) => out.extend(v.parts()),
                 Mode::Value => {
                     let v = self.typed(a, p.ty)?;
                     let v = self.pin(v, &args[i + 1..]);
+                    self.keep_alive(&v);
                     out.extend(v.parts());
                 }
                 Mode::Dict => out.push(self.dict(a)?.0),
@@ -2713,6 +2746,18 @@ impl<'a> Builder<'a> {
         let before = fields[..k].iter().map(|f| self.types(f.1).len()).sum();
         Ok((fields[k].1, before, self.records.layout(of).0[before].1))
     }
+    fn read_place(&mut self, ty: Ty, place: &Place) -> Val {
+        match place {
+            Place::Regs(r) => Val {
+                ty,
+                one: Src::R(r[0]),
+                rest: r[1..].iter().copied().map(Src::R).collect(),
+                live: true,
+            },
+            Place::Memory(base, at) => self.fetch(ty, *base, *at),
+        }
+    }
+
     /// What an assignment to an element or a field changes.
     fn place(&mut self, n: &'a Node<'a>, later: &[Node]) -> R<(Ty, Place)> {
         if self.handle(n).is_some() {
@@ -2722,6 +2767,16 @@ impl<'a> Builder<'a> {
         match n.call() {
             Ok(("field", [object, key])) => {
                 let (of, inner) = self.place(object, later)?;
+                if let Some(record) = of.object() {
+                    let v = self.read_place(of, &inner);
+                    let base = self.pin(v, later).one;
+                    if later.iter().any(|n| matches!(n.form, Form::List(_))) {
+                        self.retain(base);
+                        self.held.push(Held::Object(of, base));
+                    }
+                    let (ty, _, at) = self.field(record, key)?;
+                    return Ok((ty, Place::Memory(base, of.header() + at)));
+                }
                 let (ty, i, at) = self.field(of, key)?;
                 let count = self.types(ty).len();
                 Ok(match inner {
@@ -2737,7 +2792,7 @@ impl<'a> Builder<'a> {
                 Ok((b.ty, Place::Memory(self.element(b.ty, b.base, k), 0)))
             }
             _ => match n.name().ok().and_then(|s| self.lookup(s)) {
-                Some(Local::Val(v, true)) => {
+                Some(Local::Val(v, _)) => {
                     let regs = v.parts().map(|s| match s {
                         Src::R(r) => r,
                         Src::K(_) => unreachable!(),
@@ -2760,10 +2815,15 @@ impl<'a> Builder<'a> {
                 let Some(Shape::Struct(fields)) = self.records.shape(t) else {
                     return self.no(op, n);
                 };
+                let held = self.held.len();
                 for (i, (v, (_, ty))) in values.iter().zip(fields).enumerate() {
                     let v = self.typed(v, *ty)?;
-                    parts.extend(self.pin(v, &values[i + 1..]).parts());
+                    let v = self.pin(v, &values[i + 1..]);
+                    self.keep_alive(&v);
+                    parts.extend(v.parts());
                 }
+                // Until the last field succeeds, early exits own the earlier fields.
+                self.held.truncate(held);
                 // A later field may assign to a variable read by an earlier one.
                 let v = self.value(t, &parts);
                 Ok(self.copy(&v))
@@ -2794,17 +2854,26 @@ impl<'a> Builder<'a> {
                 Ok(self.value(t.unwrap(), &parts))
             }
             ("field", [object, key]) => {
-                if matches!(object.call(), Ok(("get", [_, _]))) || self.handle(object).is_some() {
-                    // Read one field, not the whole element.
-                    let (ty, Place::Memory(base, at)) = self.place(n, &[])? else {
-                        unreachable!()
-                    };
-                    return Ok(self.fetch(ty, base, at));
+                // A read from a named owner can borrow the whole path. Only
+                // the selected value needs to keep any references.
+                let mut root = object;
+                while let Ok(("field", [parent, _])) = root.call() {
+                    root = parent;
+                }
+                let local = root.atom().ok().and_then(|s| self.lookup(s));
+                if matches!(root.call(), Ok(("get", [_, _])))
+                    || matches!(local, Some(Local::Val(v, _)) if self.records.managed(v.ty))
+                {
+                    let (ty, place) = self.place(n, &[])?;
+                    let out = self.read_place(ty, &place);
+                    self.retain_value(&out);
+                    return Ok(out);
                 }
                 let v = self.expr(object, None)?;
                 if let Some(inner) = v.ty.object() {
                     let (ty, _, at) = self.field(inner, key)?;
                     let out = self.fetch(ty, v.one, v.ty.header() + at);
+                    self.retain_value(&out);
                     self.release(v.ty, v.one);
                     return Ok(out);
                 }
@@ -2812,6 +2881,12 @@ impl<'a> Builder<'a> {
                 let parts: Vec<_> = v.parts().skip(i).take(self.types(ty).len()).collect();
                 let mut out = self.value(ty, &parts);
                 out.live = v.live;
+                // The selected field takes its owners. Drop only the other fields.
+                for link in self.records.links(v.ty) {
+                    if link.part < i || link.part >= i + parts.len() {
+                        self.release(link.ty, v.part(link.part));
+                    }
+                }
                 Ok(out)
             }
             ("is_ok" | "unwrap" | "error", [r]) => {

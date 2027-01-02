@@ -2770,6 +2770,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_objects_and_borrowed_list_items_need_no_heap_writes() {
+        use crate::program::{Goal, compile};
+        let nodes = crate::syntax::parse(
+            "(struct C (n u64))
+             (struct Row (child (shared C)))
+             (fn local ((i u64)) u64
+               (let c (shared (new C i))) (+= (field c n) 7) (field c n))
+             (fn value ((r Row)) u64 (field (field r child) n))
+             (fn total ((xs (list Row))) u64 (sum r xs (value r)))
+             (list rows Row 10)
+             (push rows (new Row (shared (new C (local 1)))))
+             (print (total rows))",
+        )
+        .unwrap();
+        let p = compile(&nodes, Goal::Build, None, None).unwrap();
+        let m = p.module.unwrap().ok().unwrap();
+        let mut g = generator(&m, false);
+        for i in 0..3 {
+            g.function(i).unwrap();
+            assert!(
+                !m.funcs[i]
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Store { .. }))
+            );
+        }
+        assert!(
+            !m.funcs[0]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Load { .. } | Op::Addr { .. }))
+        );
+    }
+
+    #[test]
+    fn shared_fields_borrow_named_owners_for_simple_access() {
+        use crate::program::{Goal, compile};
+        let nodes = crate::syntax::parse(
+            "(struct C (n u64))
+             (struct Branch (item (shared C)))
+             (struct Root (branch (shared Branch)))
+             (fn value ((r (shared Root))) u64 (field (field (field r branch) item) n))
+             (fn inc ((r (shared Root))) void (+= (field (field (field r branch) item) n) 1))
+             (let c (shared (new C 42)))
+             (let root (shared (new Root (shared (new Branch c)))))
+             (inc root)
+             (print (value root))",
+        )
+        .unwrap();
+        let p = compile(&nodes, Goal::Build, None, None).unwrap();
+        let m = p.module.unwrap().ok().unwrap();
+        let mut g = generator(&m, false);
+        g.function(0).unwrap();
+        g.function(1).unwrap();
+        assert!(g.calls.is_empty());
+        assert_eq!(
+            m.funcs[1]
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Store { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            m.funcs[0]
+                .ops
+                .iter()
+                .all(|op| matches!(op, Op::Load { .. } | Op::Ret { .. }))
+        );
+    }
+
+    #[test]
     fn last_owner_test_requires_the_same_word_and_no_other_users() {
         let mut ops = [
             Op::Load {

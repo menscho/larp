@@ -109,6 +109,8 @@ struct Check<'a> {
     input: Input,
     window: Option<ui::Window<'a>>,
     reassigned: HashSet<Ty>,
+    /// List elements borrowed by an index, assignment or iteration.
+    locked: Vec<Origin>,
     body: Body,
 }
 
@@ -142,13 +144,19 @@ pub fn check(
         input: Input::Free,
         window: None,
         reassigned: HashSet::default(),
+        locked: Vec::new(),
         body: Body::default(),
     };
     for (i, p) in f.params.iter().enumerate() {
         let root = Origin::Parameter(i);
         let local = match p.mode {
             Mode::Value => Local::Scalar(p.ty, false),
-            Mode::List => Local::List(root, p.ty),
+            Mode::List => {
+                if matches!(p.ty, Ty::Shared(_)) {
+                    c.reassigned.insert(p.ty);
+                }
+                Local::List(root, p.ty)
+            }
             Mode::Dict => Local::Dict(root, None),
             Mode::Map => Local::Dict(root, Some(p.ty)),
             mode => Local::Buf(Buffer {
@@ -163,11 +171,10 @@ pub fn check(
     let expected = if f.script { Ty::Unit } else { f.ret };
     let found = c.sequence(&f.body, Some(expected))?;
     found.expect(expected, f.body.last().unwrap().span)?;
-    // Handles cannot be stored inside another type. Only a return or a
-    // reassignment of the same handle type can keep a local alive.
+    // A callee can store a shared argument in a field that outlives this call.
     c.body
         .sites
-        .retain(|&(_, ty)| ty != f.ret && !c.reassigned.contains(&ty));
+        .retain(|&(_, ty)| records.fixed(ty) && ty != f.ret && !c.reassigned.contains(&ty));
     Ok(c.body)
 }
 
@@ -189,9 +196,13 @@ impl<'a> Check<'a> {
         (!f.params.iter().any(|p| n.is(p.name))).then_some(t)
     }
     fn hold(&mut self, ty: Ty) {
-        if ty.object().is_some() {
-            self.body.heap += self.records.block(ty);
-        }
+        self.body.heap = self.body.heap.saturating_add(self.records.owned(ty));
+    }
+    fn fixed_binding(&self, n: &Node) -> bool {
+        matches!(
+            n.atom().ok().and_then(|s| self.lookup(s)),
+            Some(Local::Scalar(_, false))
+        )
     }
     fn allocated(&self, n: &Node) -> bool {
         n.call().is_ok_and(|(op, _)| op == "shared" || self.own(op))
@@ -278,14 +289,13 @@ impl<'a> Check<'a> {
                 }
                 // Allocations and call results already have a block. An alias
                 // can keep an earlier iteration's object alive after a set.
-                if matches!(ty, Ty::Shared(_)) && !id.is("_") {
-                    let fixed = op == "let"
-                        && init.atom().is_ok_and(|name| {
-                            matches!(self.lookup(name), Some(Local::Scalar(_, false)))
-                        });
-                    if !fixed && !self.allocated(init) {
-                        self.hold(ty);
-                    }
+                if !id.is("_")
+                    && (!self.records.links(ty).is_empty()
+                        || matches!(ty, Ty::Shared(_))
+                            && !self.allocated(init)
+                            && !(op == "let" && self.fixed_binding(init)))
+                {
+                    self.hold(ty);
                 }
                 self.bind(id, Local::Scalar(ty, op == "var"))?;
             }
@@ -417,7 +427,13 @@ impl<'a> Check<'a> {
             }
             ("flush", []) => self.body.effects |= OUTPUT,
             (_, [place, x]) if op == "set" || update(op).is_some() => {
-                let ty = self.place(place, x)?;
+                let locked = self.locked.len();
+                let (ty, writable) = self.place(place, x)?;
+                if !writable {
+                    return Err(place
+                        .span
+                        .err("E_MUT", "only a var, an object or an element can change"));
+                }
                 if matches!(ty, Ty::Shared(_)) {
                     self.reassigned.insert(ty);
                 }
@@ -425,6 +441,7 @@ impl<'a> Check<'a> {
                     Some(base) => self.combine(base, ty, place.span, x)?,
                     None => self.typed(x, ty)?,
                 };
+                self.locked.truncate(locked);
             }
             ("push" | "pop" | "clear" | "release" | "resize" | "append", _) => {
                 return self.resizing(op, args, span);
@@ -477,9 +494,11 @@ impl<'a> Check<'a> {
                 self.input = Input::Free;
             }
             ("for", [id, source, body @ ..]) if !body.is_empty() && self.is_view(source) => {
-                let b = self.buffer(source, false)?;
+                let locked = self.locked.len();
+                let b = self.elements(source, false)?;
                 self.each(id, b.ty)?;
                 self.loop_body(body, span)?;
+                self.locked.truncate(locked);
             }
             ("for", [id, start, end, body @ ..]) if !body.is_empty() => {
                 self.range(id, start, end)?;
@@ -561,7 +580,7 @@ impl<'a> Check<'a> {
                 self.typed(x, Ty::Bool)?;
             }
             ("len", [a]) => {
-                if self.as_dict(a).is_none() {
+                if self.as_dict(a).is_none() && self.owned_list(a).is_none() {
                     self.buffer(a, false)?;
                 }
                 return Ok(U64);
@@ -571,8 +590,10 @@ impl<'a> Check<'a> {
             }
             ("get", [a, i]) => return self.access(a, i, false),
             ("put", [a, i, x]) => {
+                let locked = self.locked.len();
                 let ty = self.access(a, i, true)?;
                 self.typed(x, ty)?;
+                self.locked.truncate(locked);
             }
             ("read", [a]) => {
                 if !matches!(self.input, Input::Free) {
@@ -695,7 +716,7 @@ impl<'a> Check<'a> {
     }
 
     /// The type of what an assignment changes.
-    fn place(&mut self, n: &'a Node<'a>, right: &Node) -> Result<Ty> {
+    fn place(&mut self, n: &'a Node<'a>, right: &Node) -> Result<(Ty, bool)> {
         match n.call() {
             Ok(("field", [object, key])) => {
                 if let Some(t) = self.handle(object) {
@@ -705,12 +726,19 @@ impl<'a> Check<'a> {
                     {
                         self.hold(t);
                     }
-                    return self.field(t.object().unwrap(), key);
+                    return Ok((self.field(t.object().unwrap(), key)?, true));
                 }
-                let of = self.place(object, right)?;
-                self.field(of, key)
+                let (of, writable) = self.place(object, right)?;
+                if let Some(inner) = of.object() {
+                    // A call on the right can replace this field through an alias.
+                    if matches!(right.form, Form::List(_)) {
+                        self.hold(of);
+                    }
+                    return Ok((self.field(inner, key)?, true));
+                }
+                Ok((self.field(of, key)?, writable))
             }
-            Ok(("get", [a, i])) => self.access(a, i, true),
+            Ok(("get", [a, i])) => Ok((self.access(a, i, true)?, true)),
             Ok(_) => {
                 let text = "only a var, an element or one of their fields can change";
                 Err(n.span.err("E_MUT", text))
@@ -721,7 +749,11 @@ impl<'a> Check<'a> {
                     Some(Local::Scalar(Ty::Box(_), _)) => Err(n
                         .span
                         .err("E_MUT", "change the fields of a box, its owner is fixed")),
-                    Some(Local::Scalar(ty, true)) => Ok(ty),
+                    Some(Local::Scalar(ty, mutable))
+                        if mutable || !self.records.links(ty).is_empty() =>
+                    {
+                        Ok((ty, mutable))
+                    }
                     Some(_) => Err(n.span.err("E_MUT", format!("'{name}' is not a var"))),
                     None => Err(n.span.err("E_NAME", format!("unknown binding '{name}'"))),
                 }
@@ -731,8 +763,12 @@ impl<'a> Check<'a> {
 
     /// The type of an element.
     fn access(&mut self, a: &'a Node<'a>, i: &'a Node<'a>, write: bool) -> Result<Ty> {
-        let b = self.buffer(a, write)?;
+        let locked = self.locked.len();
+        let b = self.elements(a, write)?;
         self.typed(i, U64)?;
+        if !write {
+            self.locked.truncate(locked);
+        }
         if let (Some(v), Some(len)) = (i.atom().ok().and_then(int_literal), b.known)
             && v >= len as i128
         {
@@ -778,7 +814,7 @@ impl<'a> Check<'a> {
         let fits = match f.params.as_slice() {
             [part, rest @ .., at] => {
                 let read = |p: &Param| {
-                    p.ty.object().is_none() && matches!(p.mode, Mode::Value | Mode::Read)
+                    !self.records.managed(p.ty) && matches!(p.mode, Mode::Value | Mode::Read)
                 };
                 part.mode == Mode::Write
                     && rest.iter().all(read)
@@ -867,7 +903,7 @@ impl<'a> Check<'a> {
             }
             let ty = resolve(p.ty, &binds);
             let open = matches!(ty, Ty::Any(_));
-            if ty.object().is_some() {
+            if p.mode == Mode::Value && ty.object().is_some() {
                 if let Some(t) = self.handle(a) {
                     t.expect(ty, a.span)?;
                     let name = a.atom()?;
@@ -913,11 +949,17 @@ impl<'a> Check<'a> {
                 loans.push((root, p.mode));
                 found
             };
+            if p.mode == Mode::Value
+                && !self.records.links(found).is_empty()
+                && !self.fixed_binding(a)
+            {
+                self.hold(found);
+            }
             if let Ty::Any(c) = ty {
-                if found.object().is_some() {
+                if self.records.managed(found) {
                     return Err(a.span.err(
                         "E_TYPE",
-                        "declare an object parameter as (box S) or (shared S)",
+                        "declare the type of an object or a value with shared fields explicitly",
                     ));
                 }
                 let at = binds.partition_point(|b| b.0 < c);

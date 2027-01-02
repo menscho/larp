@@ -898,6 +898,44 @@ class Generator:
         r = self.r
         t = r.choice(["i8", "u8", "i32", "u64"])
         start, step, n = r.randrange(100), r.randrange(1, 80), r.randrange(2, 20)
+        if r.random() < .35:
+            end = r.choice(["clear", "release"])
+            slot = r.randrange(n)
+            replace = r.choice(["(get xs 0)", "(shared (new Obj 7))", "(get xs i)"])
+            return f"""(struct Obj (v {t}))
+(struct Row (tag u8) (child (shared Obj)))
+(fn fill ((out (list (shared Obj)))) void
+  (for i 0 {n} (let v (shared (new Obj ({t} (+ {start} i))))) (push out v)))
+(list xs (shared Obj) {n})
+(list rows Row {n})
+(fill xs)
+(for i 0 (len xs)
+  (push rows (new Row (u8 i) (get xs i)))
+  (put xs i {replace}))
+(for x xs (+= (field x v) {step}))
+(let saved (get rows {slot}))
+(let last (pop xs))
+({end} xs)
+(for row rows (print (field (field row child) v)))
+(set (field (get rows 0) child) last)
+({end} rows)
+(print (field (field saved child) v) " " (field last v))"""
+        if r.random() < .5:
+            side = r.choice(["left", "right"])
+            parent = r.choice(["box", "shared"])
+            child = r.choice(["(field pair left)", "(field pair right)", "(make_obj i)"])
+            return f"""(struct Obj (v {t}))
+(struct Pair (left (shared Obj)) (tag u8) (right (shared Obj)))
+(fn make_obj ((k u64)) (shared Obj) (shared (new Obj ({t} k))))
+(fn snapshot ((p Pair)) Pair (new Pair (field p right) (field p tag) (field p left)))
+(let initial (make_obj {start}))
+(let pair ({parent} (new Pair initial 3 initial)))
+(for i 0 {n}
+  (let before (snapshot (unbox pair)))
+  (let old (field pair {side}))
+  (+= (field (field pair {side}) v) (do (set (field pair {side}) {child}) {step}))
+  (print (field old v) " " (field (field before left) v) " " (field (field before right) v)))
+(print (field (field pair left) v) " " (field (field pair right) v))"""
         change = r.choice(["(set obj alias)", "(set obj (shared (unbox one)))",
                            "(set obj (if (== i 1) alias (make_obj i)))"])
         return f"""(struct Obj (tag u8) (v {t}))

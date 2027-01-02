@@ -86,6 +86,304 @@ fn shared_objects_alias_and_plain_values_copy() {
 }
 
 #[test]
+fn local_object_fields_keep_value_semantics_and_escaping_handles_keep_identity() {
+    prints(
+        r#"(struct C (n u64))
+        (struct P (item (shared C)) (v u64))
+        (fn read_p ((p P) (k u64)) u64 (+ (field (field p item) n) k))
+        (let orig (new C 3))
+        (let tmp (box orig))
+        (print (field tmp n) " " (do (set (field tmp n) 5) (field tmp n)) " " (field orig n))
+        (let c (shared (new C 9)))
+        (var pair (new P c 1))
+        (let p (shared pair))
+        (set (field p item) (shared (new C 40)))
+        (print (read_p pair (do (set (field pair item) (field p item)) 2)))
+        (let saved pair)
+        (let alias saved)
+        (set (field pair item) c)
+        (+= (field (field p item) n) 2)
+        (print (read_p alias 0) " " (field c n))
+        (let escaping (shared (new C 6)))
+        (let other (if true escaping c))
+        (set (field other n) 7)
+        (print (field escaping n))"#,
+        "",
+        "3 5 3\n11\n42 9\n7\n",
+    );
+}
+
+#[test]
+fn shared_lists_own_slots_and_transfer_popped_items() {
+    prints(
+        r#"(struct C (n u64))
+        (fn add ((xs (list (shared C))) (i u64)) void
+          (let c (shared (new C i))) (push xs c))
+        (fn make_scratch ((i u64)) u64
+          (list xs (shared C) 1) (add xs i) (pop xs) i)
+        (fn make () (shared C)
+          (list xs (shared C) 4)
+          (for i 1 5 (add xs i))
+          (let first (get xs 0))
+          (put xs 0 (get xs 1))
+          (set (get xs 1) (get xs 1))
+          (+= (field (get xs 0) n) 5)
+          (for c xs (+= (field c n) 1))
+          (print (field first n) " " (sum c xs (field c n)) " " (count c xs (== (field c n) 9)))
+          (pop xs)
+          (return (pop xs)))
+        (let saved (make))
+        (for i 0 1000 (let _ (make_scratch i)))
+        (print (field saved n))"#,
+        "",
+        "1 27 2\n4\n",
+    );
+}
+
+#[test]
+fn shared_lists_release_nested_fields_on_all_exits() {
+    prints(
+        r#"(struct C (n u64))
+        (struct P (tag u8) (child (shared C)))
+        (struct Pair (left P) (right P))
+        (fn pick ((xs (list Pair))) P (field (get xs 0) left))
+        (fn run ((i u64)) P
+          (list rows Pair 2)
+          (let p (new P 1 (shared (new C i))))
+          (push rows (new Pair p p))
+          (let saved (pick rows))
+          (set (field (field (get rows 0) left) child) (shared (new C 7)))
+          (+= (field (field (field (get rows 0) right) child) n) 1)
+          (push rows (get rows 0))
+          (if (== (% i 2) 0) (return saved))
+          (release rows)
+          (push rows (new Pair p saved))
+          (clear rows)
+          saved)
+        (var total 0)
+        (for i 0 1000
+          (list xs P 2)
+          (push xs (run i))
+          (+= total (field (field (get xs 0) child) n))
+          (if (== i 999) (break))
+          (if (== (% i 2) 0) (continue))
+          (set (get xs 0) (get xs 0)))
+        (print total)"#,
+        "",
+        "500500\n",
+    );
+}
+
+#[test]
+fn shared_lists_preserve_limits_and_bounds() {
+    let head = "(struct C (n u64))(list xs (shared C) 3)";
+    let check = |limit| {
+        larp(
+            &["check", "-", "--json", "--max-bytes", limit],
+            head.as_bytes(),
+        )
+    };
+    // Two header words, three slots and three possible 16-byte children.
+    let report: Value = serde_json::from_slice(&check("88").stdout).unwrap();
+    assert_eq!(report["growing_bytes"], 72, "{report}");
+    let report: Value = serde_json::from_slice(&check("87").stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["code"], "E_BUDGET");
+    for (body, code, at) in [
+        ("(pop xs)", "R_BOUNDS", "(pop"),
+        ("(let _ (get xs 0))", "R_BOUNDS", "0"),
+        (
+            "(for i 0 4 (push xs (shared (new C i))))",
+            "R_LIST",
+            "(push",
+        ),
+    ] {
+        let src = format!("{head}(print 42){body}");
+        let o = Program::new(&src).all(b"", &[]);
+        assert_eq!(o.status.code(), Some(101));
+        assert_eq!(o.stdout, b"42\n");
+        assert_eq!(
+            o.stderr,
+            format!("{code}@{}\n", src.rfind(at).unwrap()).as_bytes()
+        );
+    }
+}
+
+#[test]
+fn shared_lists_reject_uninitialized_slots_and_invalidating_borrows() {
+    for (body, code) in [
+        ("(list ys (shared C))", "E_TYPE"),
+        ("(list ys (box C) 1)", "E_TYPE"),
+        ("(resize xs 1)", "E_TYPE"),
+        ("(append xs xs)", "E_ALIAS"),
+        ("(let s (slice xs 0 0))", "E_TYPE"),
+        ("(sort xs)", "E_TYPE"),
+        ("(for x xs (clear xs))", "E_ALIAS"),
+        ("(for x xs (empty xs))", "E_ALIAS"),
+        ("(let _ (get xs (do (release xs) 0)))", "E_ALIAS"),
+        ("(put xs 0 (pop xs))", "E_ALIAS"),
+        ("(set (field (get xs 0) n) (do (empty xs) 1))", "E_ALIAS"),
+        ("(let _ (sum c xs (do (pop xs) (field c n))))", "E_ALIAS"),
+    ] {
+        rejects(
+            &format!(
+                "(struct C (n u64))(fn empty ((a (list (shared C)))) void (clear a))(list xs (shared C) 2){body}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn shared_fields_keep_children_through_value_copies_and_replacement() {
+    prints(
+        r#"(struct Cell (v u64))
+        (struct Pair (left (shared Cell)) (tag u8) (right (shared Cell)))
+        (struct Outer (id u8) (pair Pair))
+        (fn swap ((p Pair)) Pair (new Pair (field p right) 4 (field p left)))
+        (fn make ((n u64)) (shared Outer)
+          (let c (shared (new Cell n)))
+          (shared (new Outer 3 (new Pair c 2 c))))
+        (let root (make 41))
+        (let saved (unbox root))
+        (let other (box (new Outer 7 (swap (field saved pair)))))
+        (+= (field (field (field saved pair) left) v) 1)
+        (set (field (field root pair) left) (shared (new Cell 5)))
+        (set (field other pair) (swap (field root pair)))
+        (print (field (field (field other pair) left) v) " "
+               (field (field (field other pair) right) v) " "
+               (field (field (field saved pair) left) v))
+        (let child (field (field (make 17) pair) right))
+        (print (field child v))"#,
+        "",
+        "42 5 42\n17\n",
+    );
+}
+
+#[test]
+fn shared_fields_pin_the_selected_object_across_reentrant_updates() {
+    prints(
+        r#"(struct C (n u64))
+        (struct Parent (c (shared C)))
+        (fn replace ((p (shared Parent))) u64
+          (set (field p c) (shared (new C 90))) 2)
+        (let p (shared (new Parent (shared (new C 7)))))
+        (let old (field p c))
+        (+= (field (field p c) n) (replace p))
+        (print (field old n) " " (field (field p c) n))
+        (var q (unbox p))
+        (+= (field (field q c) n) (do (set q (new Parent old)) 1))
+        (print (field (field p c) n) " " (field (field q c) n))
+        (for i 0 1000
+          (set (field p c) (do (let _ (replace p)) (field p c)))
+          (set (field p c) (field p c))
+          (+= (field (field p c) n) (replace p)))
+        (print (field (field p c) n))"#,
+        "",
+        "9 90\n91 9\n90\n",
+    );
+}
+
+#[test]
+fn shared_fields_clean_up_partial_constructors_and_last_owners() {
+    prints(
+        r#"(struct Leaf (v u64))
+        (struct Branch (item (shared Leaf)) (tag u8))
+        (struct Root (a (shared Branch)) (b (shared Branch)))
+        (fn make ((i u64)) (shared Branch)
+          (let c (shared (new Leaf i)))
+          (shared (new Branch c 0)))
+        (fn choose ((i u64)) (shared Branch)
+          (let a (make i))
+          (let tree (box (new Root a (if (== (% i 2) 0) (return a) (make 1)))))
+          (field tree a))
+        (var last (choose 0))
+        (for i 1 2001
+          (let r (shared (new Root (choose i) last)))
+          (set last (field r a))
+          (let _ (new Root (make 4) (if (== (% i 2) 0) (continue) (make 3))))
+          (let _ (box (unbox r))))
+        (print (field (field last item) v))"#,
+        "",
+        "2000\n",
+    );
+}
+
+#[test]
+fn shared_fields_budget_includes_descendants_and_rejects_overflow() {
+    let src = b"(struct C (n u64))
+        (struct P (c (shared C)))
+        (struct Root (a (shared P)) (b (shared P)))
+        (fn copy ((r Root)) void (let saved r))";
+    // Each of two links can keep a 16-byte P and its 16-byte C alive.
+    let out = larp(&["check", "-", "--json", "--max-bytes", "64"], src);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["growing_bytes"], 64, "{report}");
+    let out = larp(&["check", "-", "--json", "--max-bytes", "63"], src);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["code"], "E_BUDGET");
+
+    let mut deep = String::from("(struct T0 (v u64))");
+    for i in 0..64 {
+        deep.push_str(&format!(
+            "(struct T{} (a (shared T{i})) (b (shared T{i})))",
+            i + 1
+        ));
+    }
+    deep.push_str("(fn f ((x T64)) void (buf b u8 5) (let saved x))");
+    rejects(&deep, "E_LENGTH");
+}
+
+#[test]
+fn shared_fields_keep_output_and_trap_position() {
+    let src = r#"(struct C (n u8))
+        (struct P (c (shared C)))
+        (let p (box (new P (shared (new C 255)))))
+        (let saved (unbox p))
+        (print (field (field saved c) n))
+        (set (field (field p c) n) (+! (field (field saved c) n) 1))"#;
+    let o = Program::new(src).all(b"", &[]);
+    let at = src.rfind('1').unwrap();
+    assert_eq!(o.status.code(), Some(101));
+    assert_eq!(o.stdout, b"255\n");
+    assert_eq!(o.stderr, format!("R_OVERFLOW@{at}\n").as_bytes());
+}
+
+#[test]
+fn shared_fields_cannot_cycle_or_escape_through_raw_storage() {
+    rejects("(struct Loop (next (shared Loop)))", "E_TYPE");
+    rejects(
+        "(struct A (b (shared B)))(struct B (a (shared A)))",
+        "E_TYPE",
+    );
+    for (body, code) in [
+        ("(struct Bad (field (box C)))", "E_TYPE"),
+        ("(struct Bad (field (shared u64)))", "E_TYPE"),
+        ("(result Bad Outer)", "E_TYPE"),
+        ("(buf b Outer 2)", "E_TYPE"),
+        ("(list b Outer)", "E_TYPE"),
+        ("(dict d Outer)", "E_TYPE"),
+        ("(fn bad ((x (ro Outer))) void (assert true))", "E_TYPE"),
+        (
+            "(fn bad ((x T)) T x)(let _ (bad (new P (shared (new C 1)))))",
+            "E_TYPE",
+        ),
+        (
+            "(let x (new P (shared (new C 1))))(set (field x c) (shared (new C 2)))",
+            "E_MUT",
+        ),
+        (
+            "(fn f ((b (rw u8)) (p P) (i u64)) void (assert true))(buf b u8 5)(parallel 2 f b (new P (shared (new C 0))))",
+            "E_TYPE",
+        ),
+    ] {
+        rejects(
+            &format!("(struct C (v u64))(struct P (c (shared C)))(struct Outer (p P)){body}"),
+            code,
+        );
+    }
+}
+
+#[test]
 fn boxes_transfer_ownership_and_borrow_without_copying() {
     prints(
         r#"(struct Pos (x i8) (y f64))

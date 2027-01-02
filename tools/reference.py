@@ -366,7 +366,7 @@ class Machine:
             if h in ("struct", "enum", "result"):
                 name = n.args[0].value
                 if h == "struct":
-                    self.types[name] = ("struct", [(f.value[0].value, f.value[1].value) for f in n.args[1:]])
+                    self.types[name] = ("struct", [(f.value[0].value, signature(f.value[1])) for f in n.args[1:]])
                 elif h == "enum":
                     self.types[name] = ("enum", [f.value for f in n.args[1:]])
                 else:
@@ -380,7 +380,7 @@ class Machine:
                     t = p.value[1]
                     params.append((p.value[0].value, "", "dict") if t.is_("dict") else
                                   (p.value[0].value, signature(t), "") if t.kind == "atom" or t.head in ("box", "shared") else
-                                  (p.value[0].value, t.value[1].value, t.value[0].value))
+                                  (p.value[0].value, signature(t.value[1]), t.value[0].value))
                 self.fns[n.args[0].value] = [params, signature(n.args[2]), body, None]
             elif h == "test":
                 name = n.args[0].value
@@ -433,6 +433,8 @@ class Machine:
 
     def layout(self, t):
         """Size and alignment of a stored value."""
+        if isinstance(t, tuple):
+            return 8, 8
         if t not in self.types:
             n = INTS[t][1] // 8 if t in INTS else int(t[1:]) // 8 if t in FLOATS else 1
             return n, n
@@ -521,7 +523,7 @@ class Machine:
         if name == "_":
             name = None  # Discarded bindings cannot shadow a parameter.
         if n.head == "list":
-            t, owner = n.args[1].value, self.current
+            t, owner = signature(n.args[1]), self.current
             cap = number(n.args[2].value) if len(n.args) > 2 else 0
             s[-1][name] = ("list", t)
             def go(e):
@@ -1396,10 +1398,13 @@ class Machine:
         """Type of an assignable form and a function that gives its reader and writer."""
         if n.head == "field":
             of, open = self.place(n.args[0], s)
-            fields = self.types[of][1]
+            fields = self.types[of[1] if isinstance(of, tuple) else of][1]
             i = [f[0] for f in fields].index(n.args[1].value)
             def part(e):
                 read, write = open(e)
+                if isinstance(of, tuple):
+                    obj = read()
+                    read, write = lambda: obj.value, lambda v: setattr(obj, "value", v)
                 def store(v):
                     old = read()
                     write(old[:i] + (v,) + old[i + 1:])
@@ -1421,7 +1426,8 @@ class Machine:
                 obj = get(e)
                 return lambda: obj.value, lambda v: setattr(obj, "value", v)
             return t[1], cell
-        assert kind == "var"
+        # A fixed struct binding can still lead to a mutable child.
+        assert kind in ("var", "let")
         return t, lambda e: (lambda: get(e), lambda v: self.store(e, n.value, v))
 
     def change(self, place, x, s, op=None):

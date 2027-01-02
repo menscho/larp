@@ -1,4 +1,4 @@
-//! Nominal value types. Scalar fields keep value size bounded and forbid escaping borrows.
+//! Nominal values. Fields can only refer to earlier types, even through shared handles.
 use crate::memory::HashMap;
 use crate::{
     syntax::{Node, Result, Span},
@@ -9,10 +9,29 @@ pub enum Shape {
     Enum(Vec<String>),
     Result(Ty),
 }
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub ty: Ty,
+    pub part: usize,
+    pub at: u64,
+}
+#[derive(Default)]
+struct Ownership {
+    links: Vec<Link>,
+    size: u64,
+    bytes: u64,
+    target: bool,
+}
+
+fn register(ty: Ty) -> Ty {
+    if ty.object().is_some() { U64 } else { ty }
+}
+
 #[derive(Default)]
 pub struct Records {
     pub items: Vec<(String, Shape)>,
     ids: HashMap<String, Ty>,
+    owners: Vec<Ownership>,
     /// How many types come from modules. They are the first ones.
     pub foreign: usize,
 }
@@ -46,13 +65,23 @@ impl Records {
                     let mut fields = Vec::new();
                     for part in parts {
                         let [key, t] = part.list()? else {
-                            return Err(part.span.err("E_TYPE", "expected (field scalar)"));
+                            return Err(part.span.err("E_TYPE", "expected (field type)"));
                         };
                         let field = key.name()?;
                         if !used.insert(field) {
                             return Err(key.span.err("E_DUP", "duplicate field"));
                         }
-                        fields.push((field.to_owned(), r.stored(t)?));
+                        let ty = match t.call() {
+                            Ok(("shared", [inner])) => r.handle("shared", r.at(inner)?, t.span)?,
+                            Ok(("box", _)) => {
+                                return Err(t.span.err(
+                                    "E_TYPE",
+                                    "a box cannot be copied into a field, use shared",
+                                ));
+                            }
+                            _ => r.value(t)?,
+                        };
+                        fields.push((field.to_owned(), ty));
                     }
                     Shape::Struct(fields)
                 }
@@ -78,9 +107,23 @@ impl Records {
             r.ids.insert(name.into(), t);
             r.items.push((name.into(), shape));
             // Nested types can double with each level.
-            if r.layout(t).0.len() > 1024 {
+            let (parts, size) = r.parts(t);
+            if parts.len() > 1024 {
                 return Err(id.span.err("E_LIMIT", "maximum 1024 scalars in one value"));
             }
+            // Count each field as a possible distinct child, even if some alias.
+            let mut owner = Ownership {
+                size,
+                ..Ownership::default()
+            };
+            for (part, (ty, at)) in parts.into_iter().enumerate() {
+                if let Ty::Shared(k) = ty {
+                    r.owners[k as usize].target = true;
+                    owner.bytes = owner.bytes.saturating_add(r.owned(ty));
+                    owner.links.push(Link { ty, part, at });
+                }
+            }
+            r.owners.push(owner);
         }
         Ok(nodes.len())
     }
@@ -110,25 +153,77 @@ impl Records {
         self.at(n)
     }
     pub fn block(&self, ty: Ty) -> u64 {
-        ty.header() + self.layout(ty.object().unwrap()).1.next_multiple_of(8)
+        let (Ty::Box(k) | Ty::Shared(k)) = ty else {
+            unreachable!()
+        };
+        ty.header() + self.owners[k as usize].size.next_multiple_of(8)
     }
-    /// A type that a field, a buffer or a list can hold.
-    pub fn stored(&self, n: &Node) -> Result<Ty> {
+    pub fn links(&self, t: Ty) -> &[Link] {
+        match t {
+            Ty::Named(k) => &self.owners[k as usize].links,
+            _ => &[],
+        }
+    }
+    pub fn managed(&self, t: Ty) -> bool {
+        t.object().is_some() || !self.links(t).is_empty()
+    }
+    /// Blocks reachable from one owner, including its own block for a handle.
+    pub fn owned(&self, t: Ty) -> u64 {
+        match t {
+            Ty::Named(k) => self.owners[k as usize].bytes,
+            Ty::Shared(k) | Ty::Box(k) => {
+                self.block(t).saturating_add(self.owners[k as usize].bytes)
+            }
+            _ => 0,
+        }
+    }
+    pub fn fixed(&self, t: Ty) -> bool {
+        self.links(t.object().unwrap()).is_empty()
+            && !matches!(t, Ty::Shared(k) if self.owners[k as usize].target)
+    }
+    fn value(&self, n: &Node) -> Result<Ty> {
         match self.at(n)? {
             Ty::Unit => Err(n.span.err("E_TYPE", "void cannot be stored")),
             t => Ok(t),
         }
     }
+    /// These types may be zeroed or copied without running cleanup.
+    pub fn stored(&self, n: &Node) -> Result<Ty> {
+        let t = self.value(n)?;
+        if !self.links(t).is_empty() {
+            return Err(n
+                .span
+                .err("E_TYPE", "a type with shared fields cannot be stored here"));
+        }
+        Ok(t)
+    }
+    pub fn list_item(&self, n: &Node) -> Result<Ty> {
+        match n.call() {
+            Ok(("shared", [_])) => self.signature(n),
+            Ok(("box", _)) => Err(n
+                .span
+                .err("E_TYPE", "a list can share an object but cannot copy a box")),
+            _ => self.value(n),
+        }
+    }
     /// The scalars of a value in order, each with its offset in memory, and
     /// the size of the whole. Everything is aligned to its own size.
     pub fn layout(&self, t: Ty) -> (Vec<(Ty, u64)>, u64) {
-        if t.object().is_some() {
-            return (vec![(U64, 0)], 8);
+        let (mut parts, size) = self.parts(t);
+        for (ty, _) in &mut parts {
+            *ty = register(*ty);
         }
+        (parts, size)
+    }
+    fn parts(&self, t: Ty) -> (Vec<(Ty, u64)>, u64) {
         let (mut parts, mut end, mut align) = (Vec::new(), 0u64, 1);
         let mut add = |t: Ty| {
-            let (inner, size) = self.layout(t);
-            let wide = inner.iter().map(|p| crate::ir::size(p.0)).max().unwrap();
+            let (inner, size) = self.parts(t);
+            let wide = inner
+                .iter()
+                .map(|p| crate::ir::size(register(p.0)))
+                .max()
+                .unwrap();
             let at = end.next_multiple_of(wide);
             parts.extend(inner.into_iter().map(|(t, k)| (t, at + k)));
             (end, align) = (at + size, wide.max(align));
@@ -137,7 +232,7 @@ impl Records {
             Some(Shape::Struct(fields)) => fields.iter().for_each(|f| add(f.1)),
             Some(Shape::Result(inner)) => [Ty::Bool, *inner, U64].into_iter().for_each(add),
             Some(Shape::Enum(_)) => return (vec![(Ty::U(8), 0)], 1),
-            None => return (vec![(t, 0)], crate::ir::size(t)),
+            None => return (vec![(t, 0)], crate::ir::size(register(t))),
         }
         (parts, end.next_multiple_of(align))
     }

@@ -203,13 +203,13 @@ For a fixed table use `(dict scores i64 100 2000)`. It stores up to 100 keys usi
 | `(clear xs)` | Set the length to zero |
 | `(release xs)` | Zero the current elements, discard whole pages where supported and set the length to zero |
 
-Everywhere else a list is a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
+A list without shared objects can also be used as a buffer of its current length. `get`, `put`, `+=`, `len`, `for`, `slice`, `sort`, `sum`, `count`, `map`, `filter`, `print`, `write`, `parse` and parameters `(ro T)` and `(rw T)` accept it. Such a view keeps the length that it started with. In `(f xs (push xs 1))` the view for `f` is made before the push, so push first. It stays valid when the list grows, and after `pop` or `clear` it still shows the old elements until new ones replace them. A list cannot be appended to itself. `(append xs 'a')` adds the text `97`, so use `push` for one byte.
 
 A list holds at most 1 GiB, or 32 MiB in a function that calls itself, where every activation has its own. `(list name T limit)` sets the largest number of elements instead, up to 1 TiB. Exceeding the limit traps with `R_LIST` at the whole form.
 
 A parameter `(xs (list T))` takes the list itself, so the function can change its length. A parameter `(d dict)` takes a dict. Both count as writable, so no other argument of the call can refer to the same one.
 
-Lists, buffers and views can hold structs, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Shorter, `(get ns i f)` and `(put ns i f v)` name the field directly, also through several levels and as a place for `set` and `+=`. Trees and graphs are lists whose elements refer to each other by position.
+Lists, buffers and views can hold structs without shared fields, enums and results. `(get ns i)` copies the whole value, `(field (get ns i) f)` reads only the field, and `(set (field (get ns i) f) v)`, `+=` and the other updates change a field in place. Shorter, `(get ns i f)` and `(put ns i f v)` name the field directly, also through several levels and as a place for `set` and `+=`. Use lists of positions for recursive trees and cyclic graphs.
 
 Recursion, lists and dicts without a size work on all console targets. Native programs reserve virtual addresses. On `wasm32-wasi`, the runtime grows linear memory as needed and saves recursive calls there. The 4 GiB address space includes static data, buffers, saved registers and earlier allocations retained for views. A program can trap with `R_MEMORY` before reaching its declared limits.
 
@@ -249,11 +249,48 @@ This prints `42 42 41`. `(unbox a)` copies the current struct value from either 
 - A `(shared S)` binding can be copied, returned or reassigned with `set` on a `var`. Each copy refers to the same object. Replacing a binding leaves other copies intact. The last owner releases the block. The compiler skips reference counting for short borrows and aliases of fixed bindings.
 - A `(box S)` has one owner. Pass its name to a function to borrow it for the call, at most once in that call. The callee can change fields. It cannot keep or return a borrowed box. Return a fresh box, use a local box as the final value of its declaring block, or use `(return name)` to transfer a local box to the caller. A box binding cannot be reassigned or copied.
 - Arguments and updates evaluate left to right. An update selects the object and reads the old field before running its right operand. If that operand replaces a shared variable, the write still goes to the original object. Field reads produce values. There are no persistent borrows of fields.
-- Object handles are local bindings, explicitly typed parameters and function results. They cannot be stored inside structs, results, lists, buffers or dictionaries, converted to integers, passed to external functions or sent to a parallel worker. These restrictions prevent reference cycles and cross-thread ownership.
+- A struct field can own a `(shared S)` reference to an earlier struct. Every field must be initialized. A field cannot own a box. Because each link points to an earlier type, cycles are impossible.
 
-Blocks are reused by size on normal scope exit, return, break and continue. For locals that cannot escape a nonrecursive function, the compiler can assign a fixed offset in the heap arena and skip allocation and release inside a loop. Reassigning a `(shared Counter)` still allows a local `(box Counter)` to use a fixed offset.
+```larp
+(struct Counter (value u64))
+(struct Pair (left (shared Counter)) (right (shared Counter)))
+(let c (shared (new Counter 41)))
+(let pair (box (new Pair c c)))
+(let saved (unbox pair))
+(+= (field (field pair left) value) 1)
+(set (field pair right) (shared (new Counter 7)))
+(print (field (field saved right) value) " " (field (field pair right) value))
+```
 
-A box uses the struct size rounded up to eight bytes. A shared object adds one eight-byte reference count. The compiler includes a conservative bound for live blocks and temporaries in `growing_bytes`, `--max-bytes` and `--max-storage`. Recursive functions count each possible activation. The arena grows on demand. Its address takes eight bytes of `storage_bytes`. Dynamic allocation also needs an eight-byte cursor and one eight-byte free list head per block size.
+This prints `42 7`. Copying a struct, including with `unbox`, copies each shared handle. Both copies refer to the same children until a field is replaced. A fixed struct value allows updates to a child's fields but keeps the same child. A `var` or heap object also allows replacement. When a parent is released, it drops its reference to each child. A child lives as long as any owner remains.
+
+Handles and structs with shared fields, including nested fields, can be local bindings, explicitly typed parameters and function results. They cannot be elements of buffers or dictionaries, payloads of result types, generic arguments, integers, arguments to external functions or values sent to a parallel worker.
+
+Blocks are reused by size on normal scope exit, return, break and continue. A local object used only through its fields can keep those fields in registers. For other locals that cannot escape a nonrecursive function, the compiler can assign a fixed offset in the heap arena and skip allocation and release inside a loop. Reassigning a `(shared Counter)` still allows a local `(box Counter)` to use a fixed offset.
+
+A box uses the struct size rounded up to eight bytes. A shared object adds one eight-byte reference count. Each shared field occupies eight bytes. The compiler includes a conservative bound for live blocks and temporaries in `growing_bytes`, `--max-bytes` and `--max-storage`. It counts each child and its descendants as potentially distinct, even if several fields refer to the same object. Recursive functions count each possible activation. The arena grows on demand. Its address takes eight bytes of `storage_bytes`. Dynamic allocation also needs an eight-byte cursor and one eight-byte free list head per block size.
+
+### Lists with shared objects
+
+Use an explicit element limit for a list of shared handles or structs with shared fields. Pass the list as `(list (shared S))` or `(list RecordName)`. Boxes have one owner and cannot be list elements.
+
+```larp
+(struct Counter (n u64))
+(fn inc_all ((xs (list (shared Counter)))) void
+  (for x xs (+= (field x n) 1)))
+(list counters (shared Counter) 8)
+(let c (shared (new Counter 40)))
+(push counters c)
+(push counters c)
+(inc_all counters)
+(let saved (pop counters))
+(clear counters)
+(print (field saved n))
+```
+
+This prints `42`. Each occupied slot owns one reference per handle. `get` copies an element, `put` and `set` replace it, and `pop` transfers it to the caller. Ignoring a pop drops the element. `clear`, `release` and leaving the scope drop all remaining elements. The memory budget includes the slots and a separate object tree for each possible element, even when elements share objects.
+
+Use `len`, `for`, `(sum x xs expression)` and `(count x xs predicate)` to inspect these lists. A loop borrows each element. It can change a shared object's fields through the loop variable. Replacing entries, changing the length or passing the list to a function during iteration gives `E_ALIAS`. The same rule protects an index during evaluation and a selected slot until its assignment completes. These lists provide no raw buffer views, slices, `resize`, `append`, `map`, `filter` or `sort`.
 
 ## Keys
 

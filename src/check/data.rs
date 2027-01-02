@@ -75,6 +75,12 @@ impl<'a> Check<'a> {
             }
             Some(Local::List(..)) => {
                 let (root, ty) = self.listed(node)?;
+                if self.records.managed(ty) {
+                    return Err(node.span.err(
+                        "E_TYPE",
+                        "a list with shared objects cannot be used as a buffer",
+                    ));
+                }
                 Ok(Buffer {
                     root,
                     ty,
@@ -259,7 +265,7 @@ impl<'a> Check<'a> {
             [id, t, limit] => (id, t, Some(limit)),
             _ => return Err(span.err("E_ARITY", "use (list name type [limit])")),
         };
-        let ty = self.records.stored(t)?;
+        let ty = self.records.list_item(t)?;
         let size = self.records.layout(ty).1;
         let most = |n: &Node| {
             let v = n.atom().ok().and_then(int_literal);
@@ -270,14 +276,59 @@ impl<'a> Check<'a> {
             let bytes = (v as u64).checked_mul(size).filter(|b| *b <= ir::LARGEST);
             bytes.ok_or_else(|| n.span.err("E_LENGTH", "a list can hold at most 1 TiB"))
         };
-        self.body.lists.push(limit.map(most).transpose()?);
+        let bytes = limit.map(most).transpose()?;
+        if self.records.managed(ty) {
+            let Some(bytes) = bytes else {
+                return Err(t.span.err(
+                    "E_TYPE",
+                    "a list with shared objects needs an element limit",
+                ));
+            };
+            let heap = self.records.owned(ty).saturating_mul(bytes / size);
+            self.body.heap = self.body.heap.saturating_add(heap);
+            // A later iteration can still find the object in this list.
+            if matches!(ty, Ty::Shared(_)) {
+                self.reassigned.insert(ty);
+            }
+        }
+        self.body.lists.push(bytes);
         self.reserve(U64, 2, span)?;
         self.bind(id, Local::List(Origin::Site(id.span.start), ty))
     }
+    pub(super) fn owned_list(&self, n: &Node) -> Option<(Origin, Ty)> {
+        match self.lookup(n.atom().ok()?)? {
+            Local::List(root, ty) if self.records.managed(ty) => Some((root, ty)),
+            _ => None,
+        }
+    }
+
+    /// A borrowed slot stays initialized until the operation finishes.
+    pub(super) fn elements(&mut self, n: &'a Node<'a>, write: bool) -> Result<Buffer> {
+        let Some((root, ty)) = self.owned_list(n) else {
+            return self.buffer(n, write);
+        };
+        if write {
+            self.listed(n)?;
+        }
+        self.locked.push(root);
+        Ok(Buffer {
+            root,
+            ty,
+            known: None,
+            writable: true,
+        })
+    }
+
     /// The list that an operation changes.
     pub(super) fn listed(&self, n: &Node) -> Result<(Origin, Ty)> {
         match self.lookup(n.name()?) {
             Some(Local::List(root, ty)) => {
+                if self.locked.contains(&root) {
+                    return Err(n.span.err(
+                        "E_ALIAS",
+                        "cannot change a list while its elements are borrowed",
+                    ));
+                }
                 if matches!(self.input, Input::Borrowed(r) if r == root) {
                     let text = "input buffer is borrowed by for_u64";
                     return Err(n.span.err("E_ALIAS", text));
@@ -311,6 +362,9 @@ impl<'a> Check<'a> {
             ("pop", []) => return Ok(ty),
             ("clear" | "release", []) => {}
             ("resize", [n]) => {
+                if self.records.managed(ty) {
+                    return Err(span.err("E_TYPE", "shared objects have no zero value, use push or pop"));
+                }
                 self.typed(n, U64)?;
             }
             ("append", [_, ..]) => {
@@ -321,6 +375,11 @@ impl<'a> Check<'a> {
                 } else {
                     let mut found = Vec::new();
                     for x in rest {
+                        if let Some((from, item)) = self.owned_list(x) {
+                            item.expect(ty, x.span)?;
+                            found.push(Some(from));
+                            continue;
+                        }
                         if !self.is_view(x) {
                             let text = "append takes buffers here, use push for one element";
                             return Err(x.span.err("E_TYPE", text));
@@ -406,9 +465,13 @@ impl<'a> Check<'a> {
                     let text = format!("expected {} values, one per field: {known}", fields.len());
                     return Err(span.err("E_ARITY", text));
                 }
-                for (v, field) in values.iter().zip(fields) {
+                for (i, (v, field)) in values.iter().zip(fields).enumerate() {
                     self.visible(ty, field, span)?;
                     self.typed(v, field.1)?;
+                    if i + 1 < values.len() && types.managed(field.1) {
+                        // Keep this value while later fields are evaluated.
+                        self.hold(field.1);
+                    }
                 }
                 Ok(ty)
             }
@@ -566,6 +629,7 @@ impl<'a> Check<'a> {
         want: Option<Ty>,
     ) -> Result<Ty> {
         let free = matches!(self.input, Input::Free);
+        let locked = self.locked.len();
         match source {
             [start, end] => self.range(id, start, end)?,
             [source] if self.stream(source) => {
@@ -574,7 +638,7 @@ impl<'a> Check<'a> {
                 self.bind(id, item)?;
             }
             _ => {
-                let ty = self.buffer(&source[0], false)?.ty;
+                let ty = self.elements(&source[0], false)?.ty;
                 self.each(id, ty)?;
             }
         }
@@ -585,6 +649,7 @@ impl<'a> Check<'a> {
         };
         self.loops -= 1;
         self.scopes.pop();
+        self.locked.truncate(locked);
         if free {
             self.input = Input::Free;
         }
