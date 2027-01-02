@@ -12,7 +12,20 @@ The primary question is how often an agent can deliver and maintain a correct pr
 | Portability | The portable library has identical behavior across supported targets. Document all OS-specific services. | Test valid and malformed input in the evaluator, native builds and WASI. Run native target binaries on matching hosts. Cross-compiling alone is insufficient. |
 | Production use | Protect source during failed repairs. Ship reproducible packages, a versioned compatibility contract and migration tests. | Test multi-file changes, pinned dependencies, upgrades, interrupted builds and a clean installation outside the checkout. Publish a support matrix and outstanding defects. |
 
-## Order of work
+## Work on the quality branch
+
+The starting point is [5a870fb](https://github.com/menscho/larp/commit/5a870fb88c29995b01b1fa9d419b22b3c4aeb5b5). Its [CI run](https://github.com/menscho/larp/actions/runs/53325609686) passed Windows x64, Linux x64 and ARM64, and macOS ARM64. The historical measurements below predate that run.
+
+| Priority | Deliverable | Evidence needed |
+| --- | --- | --- |
+| 1. Agent efficiency (40%) | Let an agent locate an unfamiliar expression, inspect limited context and change just one occurrence. Keep diagnostics accurate on the open document. | Check repeated and overlapping matches, Unicode, stale revisions, retries and failed examples. Count discovery and verification along with the edit. |
+| 2. Compiler engineering (30%) | Remove the Windows startup warning at its source. Reduce embedded data while retaining every backend. Inspect the remaining native losses. | Compare both profiles with the starting binaries. Verify runtime bytes, imports, generated programs, trap locations and paired cycles. |
+| 3. Design and tooling (20%) | Document a complete editing session and make the evaluation harness report missing usage accurately. | Exercise the documented protocol and grader offline, including failures before and after a successful stage. |
+| 4. Production readiness (10%) | Exercise a complete application against an independent oracle. Verify clean builds, upgrades, packaging and cross-platform behavior. | Preserve source and earlier output on failure. Run release tests, fuzzing, mutations, fixture checks and CI on the branch. |
+
+For the final assessment, freeze the compiler and evaluation harness before measuring new model answers. Keep independent tasks out of the tuning loop. Report results against each target above, including misses. A fixed trace, a replay or a cross-build cannot substitute for a fresh model answer, an independent workload or a native run.
+
+## Original order of work
 
 1. Reproduce editing and repair failures and preserve them in tests. Preserve failed operations as observable failures.
 2. Reduce the amount of source an agent must repeat. Verify examples in one bounded evaluator batch before accepting a change.
