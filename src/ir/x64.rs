@@ -2787,14 +2787,9 @@ mod tests {
         let p = compile(&nodes, Goal::Build, None, None).unwrap();
         let m = p.module.unwrap().ok().unwrap();
         let mut g = generator(&m, false);
-        for i in 0..3 {
+        for (i, f) in m.funcs.iter().enumerate().take(3) {
             g.function(i).unwrap();
-            assert!(
-                !m.funcs[i]
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op, Op::Store { .. }))
-            );
+            assert!(!f.ops.iter().any(|op| matches!(op, Op::Store { .. })));
         }
         assert!(
             !m.funcs[0]
